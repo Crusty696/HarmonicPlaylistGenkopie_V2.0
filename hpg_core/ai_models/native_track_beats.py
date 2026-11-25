@@ -15,7 +15,7 @@ from .native_beat_selection import (
     MAX_NATIVE_BEAT_SECONDS, MAX_NATIVE_BEAT_WINDOW_SECONDS,
     MAX_NATIVE_TRACK_JOB_SECONDS,
     configured_mode, maximum_native_beat_rows, native_beat_segment_count,
-    validate_selection, is_chunk_seam_pair,
+    validate_selection, is_chunk_seam_pair, canonical_model7_rows,
 )
 from .native_audio_reader import CONTRACT as READER_CONTRACT
 from .native_audio_reader import READABLE_CONTRACTS
@@ -214,7 +214,7 @@ def validate_snapshot(value, *, duration):
             for segment in coverage_segments:
                 selected = [row for row in model_beats
                             if segment['start_s'] <= row[0] <= segment['end_s']]
-                reference = [row for row in verification['beats']
+                reference = [row for row in canonical_model7_rows(verification['beats'])
                              if segment['start_s'] <= row[0] <= segment['end_s']]
                 if len(selected) < 8 or len(selected) != len(reference):
                     raise ValueError('Ambiguous model8/model7 window coverage')

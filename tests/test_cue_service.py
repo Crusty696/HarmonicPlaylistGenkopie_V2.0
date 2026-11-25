@@ -34,6 +34,90 @@ def test_owner_lazy():
         assert owner.model_pid is None
 
 
+def test_parallel_broker_accepts_second_job_before_first_finishes(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    entered = threading.Barrier(2)
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+
+    class Lane:
+        pid = None
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def call(self, payload, **kwargs):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                entered.wait(timeout=3)
+                header, _ = cs.decode_audio(payload)
+                return cs._json(cs._diagnostics(header['candidates'], 'parallel_probe'))
+            finally:
+                with lock:
+                    active -= 1
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cs, 'OwnedModelProcess', Lane)
+    with cs.CueServiceOwner(max_workers=2) as owner:
+        client = owner.register_generation()
+        with ThreadPoolExecutor(4) as pool:
+            jobs = [pool.submit(worker_request, client) for _ in range(4)]
+            answers = [job.result(timeout=8) for job in jobs]
+        assert peak == 2
+        assert all(answer[0]['reason'] == 'parallel_probe' for answer in answers)
+
+
+def native_parallel_probe(payload):
+    from pathlib import Path
+    parameters = json.loads(payload)
+    started = time.perf_counter()
+    Path(parameters['marker']).write_text(str(os.getpid()), encoding='ascii')
+    end = time.monotonic() + 5
+    while not Path(parameters['other']).exists():
+        if time.monotonic() >= end:
+            raise TimeoutError('second model process did not run concurrently')
+        time.sleep(.01)
+    if parameters.get('block'):
+        time.sleep(30)
+    return cs._json(dict(pid=os.getpid(), started=started, ended=time.perf_counter()))
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+def test_native_jobs_use_two_real_processes_and_reap_them(tmp_path, monkeypatch, cancel):
+    from concurrent.futures import ThreadPoolExecutor
+    import psutil
+    monkeypatch.setattr(cs, 'OwnedModelProcess', lambda *args, **kwargs:
+                        OwnedModelProcess(__name__, 'native_parallel_probe', **kwargs))
+    markers = [tmp_path / f'process-{index}' for index in range(2)]
+    with cs.CueServiceOwner(max_workers=2) as owner:
+        client = owner.register_generation()
+        with ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(client.native_beats, 'native_beat',
+                                dict(marker=str(markers[index]), other=str(markers[1-index]), block=cancel),
+                                timeout_s=10) for index in range(2)]
+            if cancel:
+                deadline = time.monotonic() + 8
+                while not all(path.exists() for path in markers):
+                    assert time.monotonic() < deadline, 'model children did not start'
+                    time.sleep(.01)
+                owner.cancel_generation(client.generation)
+            answers = [job.result(timeout=12) for job in jobs]
+        if cancel:
+            assert all(answer['status'] == 'unavailable' for answer in answers)
+        else:
+            assert len({answer['pid'] for answer in answers}) == 2
+            assert max(answer['started'] for answer in answers) < min(answer['ended'] for answer in answers)
+    assert not any(thread.is_alive() for thread in owner._threads)
+    pids = [int(path.read_text(encoding='ascii')) for path in markers]
+    assert all(not psutil.pid_exists(pid) for pid in pids)
+
+
 def probe_handler(payload):
     header, audio = cs.decode_audio(payload)
     if header['candidates'][0]['kind'] == 10:

@@ -661,7 +661,16 @@ def validate_track_dict(data: dict) -> dict:
                         or abs(native_grid['last_tick_s'] - expected_times[-1]) > 1e-9
                         or any(not any(abs(phrase[key] - stamp) <= 1e-9
                                        for stamp in expected_times)
-                               for phrase in native['phrases']
+                               and not (
+                                   key == 'end_s'
+                                   and index == len(native['phrases']) - 1
+                                   and native_grid['terminal_beat'] == len(expected_times) + 1
+                                   and abs(phrase[key] - (
+                                       native_grid['offset_ms'] / 1000
+                                       + len(expected_times) * 6000 / native_grid['bpm_hundredths']
+                                   )) <= 1e-9
+                               )
+                               for index, phrase in enumerate(native['phrases'])
                                for key in ('start_s', 'end_s'))):
                     raise ValueError('Native phrase boundaries do not follow accepted native beats')
         validate_neural_analysis(filtered["neural_analysis"], track_duration_s=filtered['duration'])

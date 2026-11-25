@@ -77,7 +77,7 @@ def test_aktive_planposition_nutzt_lokale_tonart_in_beiden_einstiegen(
     monkeypatch.setattr(pl, "_kandidaten_fuer_paar", lambda *a, **kw: [candidate])
     monkeypatch.setattr(candidate_choices, "snapshot", lambda: {})
     monkeypatch.setattr(pl, "generate_dj_recommendation",
-                        lambda *a: _dj_recommendation() if with_dj else None)
+                        lambda *a, mix_points=None: _dj_recommendation() if with_dj else None)
 
     if entrypoint == "result":
         result = pl.generate_playlist_result(tracks, "Warm-Up", 2.0)

@@ -2301,8 +2301,8 @@ class LibraryPanel(QWidget):
             "Bei einer Begrenzung erhalten laenger nicht exportierte Titel eine hoehere Auswahlchance."
         )
         left_layout.addWidget(self.playlist_length_box)
-        self.verify_audio_box = QCheckBox("Harmonic Flow: nur audiogeprüfte Übergänge")
-        self.verify_audio_box.setToolTip("Bei fester Titellänge Alternativen suchen und jeden Übergang rendern.")
+        self.verify_audio_box = QCheckBox("Nur audiogeprüfte Übergänge (alle Strategien)")
+        self.verify_audio_box.setToolTip("Für jede Strategie Übergänge rendern und bei Bedarf Alternativen suchen. Auch mit Playlist-Länge Alle.")
         left_layout.addWidget(self.verify_audio_box)
         self.three_sets_box = QCheckBox("Techno + Progressive House: 15, 30 und 100 Titel")
         self.three_sets_box.setToolTip("Alle drei Sets mit Audioprüfung, Playlist-Dateien und Screenshots erstellen.")
@@ -3168,15 +3168,10 @@ class PlaylistPanel(QWidget):
             )
         self._reorder_table_snapshot = None
         moved_table = self.table
-        table_index = self._table_layout.indexOf(moved_table)
-        try:
-            replaced = self.layout().replaceWidget(moved_table, snapshot)
-            if replaced is None:
-                raise RuntimeError("Playlist-Tabelle konnte nicht ersetzt werden")
-        except Exception:
-            if self._table_layout.indexOf(snapshot) < 0:
-                self._table_layout.insertWidget(table_index, snapshot, 3)
-                self._table_layout.removeWidget(moved_table)
+        table_index = self._table_stack.indexOf(moved_table)
+        self._table_stack.insertWidget(table_index, snapshot)
+        self._table_stack.setCurrentWidget(snapshot)
+        self._table_stack.removeWidget(moved_table)
         self.table = snapshot
         self._update_track_details()
         for action in (
@@ -4743,6 +4738,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self.init_ui()
         self.connect_signals()
         self._restore_ui_settings()
+        self._last_saved_ui_state = self._ui_settings_state()
         self._connect_ui_settings()
         self._restoring_ui_settings = False
         self.check_dependencies_and_warn()
@@ -4878,12 +4874,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         for signal in signals:
             signal.connect(self._save_ui_settings)
 
-    def _save_ui_settings(self, *_args) -> bool:
-        if self._restoring_ui_settings:
-            return False
+    def _ui_settings_state(self) -> dict:
         panel = self.library_panel
         advanced = panel.advanced_params
-        state = {
+        return {
             "version": GUI_SETTINGS_SCHEMA_VERSION,
             "folder": panel.current_folder or "",
             "strategy": panel.strategy_combo.currentText(),
@@ -4901,10 +4895,31 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             "ai_provider": "LM Studio" if advanced.lmstudio_radio.isChecked() else "Ollama",
             "ai_model": advanced.model_combo.currentText().strip(),
         }
+
+    def _save_ui_settings(self, *_args) -> bool:
+        if self._restoring_ui_settings:
+            return False
+        state = self._ui_settings_state()
+        previous = getattr(self, "_last_saved_ui_state", {})
+        changed = {key: value for key, value in state.items()
+                   if key not in previous or previous[key] != value}
+        if not changed:
+            return True
         try:
+            # Ein unveraendertes Fenster darf beim Schliessen keine neueren
+            # Werte eines anderen Fensters/Testlaufs zurueckschreiben.
+            self._settings.sync()
+            raw = self._settings.value(GUI_SETTINGS_KEY, "")
+            try:
+                stored = json.loads(raw) if raw else {}
+            except (TypeError, ValueError):
+                stored = {}
+            if not isinstance(stored, dict) or stored.get("version") != GUI_SETTINGS_SCHEMA_VERSION:
+                stored = dict(state)
+            stored.update(changed)
             self._settings.setValue(
                 GUI_SETTINGS_KEY,
-                json.dumps(state, ensure_ascii=False, separators=(",", ":")),
+                json.dumps(stored, ensure_ascii=False, separators=(",", ":")),
             )
             self._settings.sync()
             status = getattr(self._settings, "status", lambda: QSettings.Status.NoError)()
@@ -4913,6 +4928,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             get_error_reporter().log_error("gui_settings_save", str(exc), {})
             return False
+        self._last_saved_ui_state = state
         return True
 
     def check_dependencies_and_warn(self):
@@ -5044,6 +5060,9 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
     def _setup_shortcuts(self):
         """Tastenkürzel fuer Generierung, Export und Sidebar-Navigation."""
         self.menuBar().addAction("HPG-Set öffnen …", lambda: self.open_saved_set()).setShortcut(QKeySequence("Ctrl+O"))
+        self.menuBar().addAction(
+            "Geladene Playlist neu sortieren", self.regenerate_loaded_playlist
+        ).setShortcut(QKeySequence("Ctrl+R"))
         # Ctrl+G → Playlist generieren
         QShortcut(QKeySequence("Ctrl+G"), self).activated.connect(self.start_analysis)
         # Ctrl+E → Export
@@ -6272,6 +6291,34 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self.toolbar.set_info(f"Ordner: {folder_name}")
         self.toolbar.set_generate_enabled(True)
 
+    def regenerate_loaded_playlist(self):
+        """Sortiert vorhandene Analysen ohne Ordnerscan oder erneute Inferenz."""
+        if self._run_is_active():
+            self.status_bar.set_status("Ein Lauf ist bereits aktiv.")
+            return False
+        if not self.analyzed_raw_tracks:
+            self.status_bar.set_status("Zuerst Tracks analysieren oder ein HPG-Set öffnen.")
+            return False
+        try:
+            settings = deepcopy(self.library_panel.get_current_settings())
+            advanced = dict(settings["advanced_params"])
+            advanced.pop("ai_enabled", None)
+            StrategyConfig.from_mapping(advanced)
+            settings["advanced_params"] = advanced
+            settings["ai_enabled"] = False
+            settings["scoring_context"] = resolve_run_scoring_context(settings["strategy"], advanced)
+            settings["candidate_choice_snapshot"] = deepcopy(candidate_choices.snapshot())
+            settings["preserve_playlist_membership"] = bool(self.playlist)
+        except (KeyError, TypeError, ValueError) as exc:
+            self.status_bar.set_status(f"Neusortieren nicht gestartet: {exc}")
+            return False
+        self._run_settings = settings
+        self.library_panel.start_button.setEnabled(False)
+        self.toolbar.set_generate_enabled(False)
+        self.status_bar.show_progress()
+        self.on_ai_worker_finished(ai_completed=False)
+        return self.playlist_worker is not None
+
     def _set_playlist_strategy(self, mode):
         self.current_playlist_mode = mode
 
@@ -6420,10 +6467,17 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         if folder_path:
             self.library_panel.set_folder_path(folder_path)
 
-    def start_analysis(self, *_signal_args, cache_policy="reuse", _hearing_config=None):
+    def start_analysis(self, *_signal_args, cache_policy="reuse", _hearing_config=None,
+                       _library_folders=None):
         """Analyse starten — Progress in StatusBar, aktueller Content bleibt."""
-        if type(cache_policy) is not str or cache_policy not in {"reuse", "fresh"}:
-            raise ValueError("cache_policy muss 'reuse' oder 'fresh' sein")
+        if type(cache_policy) is not str or cache_policy not in {"reuse", "fresh", "only"}:
+            raise ValueError("cache_policy muss 'reuse', 'fresh' oder 'only' sein")
+        if _library_folders is not None:
+            _library_folders = tuple(os.path.abspath(path) for path in _library_folders)
+            if not _library_folders or not all(os.path.isdir(path) for path in _library_folders):
+                raise ValueError("Alle Bibliotheksordner muessen erreichbar sein")
+        elif cache_policy == "only":
+            raise ValueError("Cache-Pruefung benoetigt explizite Bibliotheksordner")
         # H2-Fix: Doppelstart-Schutz — Ctrl+G umgeht den deaktivierten Button;
         # ohne Guard wuerde der laufende Worker verwaisen (zweiter ProcessPool)
         if self._run_is_active():
@@ -6432,7 +6486,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
 
         settings = self.library_panel.get_current_settings()
 
-        if not settings["folder"]:
+        if not settings["folder"] and _library_folders is None:
             QMessageBox.warning(
                 self, "Kein Ordner ausgewählt", "Bitte zuerst einen Musikordner auswählen."
             )
@@ -6506,9 +6560,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         settings = self._run_settings
 
         if self.library_panel.three_sets_box.isChecked():
-            settings.update(strategy="Harmonic Flow", verify_audio=True, playlist_length=15,
+            settings.update(verify_audio=True, playlist_length=15,
                             collection_set_length=15)
-            settings["scoring_context"] = resolve_run_scoring_context("Harmonic Flow", advanced_params)
 
         # Buttons deaktivieren
         self.library_panel.start_button.setEnabled(False)
@@ -6534,6 +6587,11 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self._run_id += 1
         self._set_run_state(RunState.AUDIO)
         self.worker = AnalysisWorker(folder_path=settings["folder"], cache_policy=cache_policy)
+        self.worker.prepare_only = _library_folders is not None
+        if _library_folders is not None:
+            self.worker.scan_folders = _library_folders
+            logger.info("Bibliotheksvorbereitung in der App: policy=%s Ordner=%s",
+                        cache_policy, _library_folders)
         worker_count = self.library_panel.analysis_workers_box.value()
         if worker_count:
             self.worker._create_analyzer = lambda: ParallelAnalyzer(max_workers=worker_count)
@@ -6745,7 +6803,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         worker_selection = {}
         if not preserve_membership and finalize and playlist_length:
             from hpg_core.playlist_selection import (
-                empty_history, load_history, select_tracks,
+                empty_history, load_history,
             )
             history_path = self._playlist_history_file()
             try:
@@ -6761,14 +6819,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 history["last_exported"][identity] = max(timestamp, history["last_exported"].get(identity, 0))
             if recent:
                 history["last_set"] = self._last_generated_ids
-            if mode == "Harmonic Flow":
-                worker_selection = {"selection_length": playlist_length, "selection_history": history}
-                if settings.get("verify_audio"):
-                    worker_selection["verify_audio"] = True
-            else:
-                generation_tracks, self._playlist_selection_report = select_tracks(
-                    self.analyzed_raw_tracks, playlist_length, history,
-                )
+            worker_selection = {"selection_length": playlist_length, "selection_history": history}
+        worker_selection["verify_audio"] = bool(settings.get("verify_audio") and finalize)
 
         worker = PlaylistGenerationWorker(
             generation_tracks,
@@ -6783,23 +6835,24 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             **worker_selection,
         )
         self.playlist_worker = worker
-        if worker_selection.get("verify_audio"):
+        if hasattr(worker, "selection_progress"):
             panel = self.playlist_panel
+            live_target = min(playlist_length, len(generation_tracks)) if playlist_length else len(generation_tracks)
             panel.live_table.setRowCount(0)
             panel._table_stack.setCurrentWidget(panel.live_table)
             panel.quality_widget.hide()
             self.sidebar.set_active(1)
             self.content_stack.setCurrentWidget(panel)
-            self.status_bar.set_status(f"0 von {playlist_length} Titeln")
+            self.status_bar.set_status(f"Vorläufige Playlist: 0 von {live_target} Titeln")
             def show_selection(size, track):
                 if worker is not self.playlist_worker or self.run_state != RunState.PLAYLIST:
                     return
                 panel.live_table.setRowCount(size)
                 if track is not None:
-                    for column, value in enumerate((size, track.title, track.artist, f"{track.bpm:.1f}")):
+                    for column, value in enumerate((size, track.title or track.fileName, track.artist, f"{track.bpm:.1f}")):
                         panel.live_table.setItem(size-1, column, QTableWidgetItem(str(value)))
                     panel.live_table.scrollToBottom()
-                self.status_bar.set_status(f"{size} von {playlist_length} Titeln")
+                self.status_bar.set_status(f"Vorläufige Playlist: {size} von {live_target} Titeln · Übergänge werden geprüft")
             worker.selection_progress.connect(show_selection)
         worker.generation_done.connect(
             lambda result, source=worker:
@@ -6960,7 +7013,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             raise ValueError("Audiogeprüfte Sammlungsliste unvollständig")
         folder = Path.home() / "Music" / "HPG Gesamtsammlung"
         folder.mkdir(parents=True, exist_ok=True)
-        name = f"Harmonic Flow - {length} Tracks"
+        name = f"{result.mode} - {length} Tracks"
         report = M3U8Exporter().export(list(result.tracks), str(folder / (name + ".m3u8")), name)
         if report.status != "success":
             raise OSError("Playlist konnte nicht vollständig geschrieben werden")
@@ -6973,7 +7026,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         row = 0
         while row < length:
             table.scrollToItem(table.item(row, 1), QAbstractItemView.ScrollHint.PositionAtTop)
-            if not self.grab().save(str(pictures / f"{length}-{row+1:03}.png")):
+            if not self.grab().save(str(pictures / f"{result.mode}-{length}-{row+1:03}.png")):
                 raise OSError("Screenshot konnte nicht gespeichert werden")
             last = table.rowAt(table.viewport().height()-1)
             if last < 0 or last == length-1:
@@ -7106,6 +7159,16 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
 
         # Speichere die analysierten Roh-Tracks
         self.analyzed_raw_tracks = playlist
+
+        if getattr(source_worker, "prepare_only", False):
+            missing = source_worker.scan_count - len(playlist)
+            message = (f"Bibliothek: {len(playlist)}/{source_worker.scan_count} Titel bereit; "
+                       f"{source_worker.cache_hits} aus Cache, "
+                       f"{source_worker.new_analyses} neu, {missing} fehlend.")
+            logger.info(message)
+            self.library_panel.progress_widget.set_progress(100)
+            self._finish_run(RunState.PARTIAL if missing else RunState.SUCCESS, message)
+            return
 
         pending = getattr(self, "_hearing_analysis_pending", None)
         if pending is not None and pending[1] is source_worker and pending[2] == self._run_id:
@@ -7936,5 +7999,15 @@ if __name__ == "__main__":
     # Create and show main window
     window = MainWindow()
     window.show()
+
+    # Wartung nutzt denselben App-Worker, ohne gespeicherte Ordnerwahl,
+    # Strategie oder andere Bedienwerte fuer diesen Lauf umzuschreiben.
+    if len(sys.argv) >= 2 and sys.argv[1] in {"--prepare-library", "--verify-library-cache"}:
+        library_folders = tuple(sys.argv[2:])
+        if not library_folders or not all(os.path.isdir(path) for path in library_folders):
+            raise SystemExit("Bibliotheksordner fehlen oder sind nicht erreichbar")
+        library_policy = "only" if sys.argv[1] == "--verify-library-cache" else "reuse"
+        QTimer.singleShot(0, lambda: window.start_analysis(
+            cache_policy=library_policy, _library_folders=library_folders))
 
     sys.exit(app.exec())

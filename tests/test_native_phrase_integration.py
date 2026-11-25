@@ -32,6 +32,32 @@ def native_call(flags=(0, 1, 1), first_downbeat=1):
                 flags=list(flags))
 
 
+@pytest.mark.parametrize('drift,expected_offset', [(.0059, 447), (.014, None)])
+def test_native_integer_offset_checks_entire_source_grid(tmp_path, drift, expected_offset):
+    path = tmp_path / 'identity.bin'
+    path.write_bytes(b'identity only')
+    requests = []
+
+    def transport(request, **kwargs):
+        requests.append(request)
+        return dict(status='unavailable', reason='transport_probe')
+
+    times = [.44617 + i * 60 / 134 + drift * i / 972 for i in range(973)]
+    result = adapter.generate_phrases(
+        path, beat_times=times, beat_positions=[(i + 1) % 4 + 1 for i in range(973)],
+        bpm=134., duration=436., verified_grid=True, key_index=0,
+        native_flags=[0, 1, 1], transport=transport)
+    if expected_offset is None:
+        assert requests == []
+        assert result['reason'] == 'native_grid_precision_mismatch'
+    else:
+        assert requests[0]['offset_ms'] == expected_offset
+        assert requests[0]['bar_position'] == 2
+        assert max(abs(expected_offset / 1000 + i * 60 / 134 - stamp)
+                   for i, stamp in enumerate(times)) <= .006
+        assert result['reason'] == 'transport_probe'
+
+
 def test_disabled_and_existing_pssi_never_start_service(monkeypatch):
     from hpg_core.ai_models import cue_service
     monkeypatch.setenv('HPG_NATIVE_PHRASE', '0')
@@ -81,7 +107,7 @@ def test_worker_grid_changes_are_rejected_before_adoption(tmp_path):
     assert result['reason'] == 'invalid_native_header_or_grid_change'
 
 
-@pytest.mark.parametrize('terminal,expected', [(201, 100.), (65, None), (241, None)])
+@pytest.mark.parametrize('terminal,expected', [(201, 100.), (65, None), (241, 120.), (242, None)])
 def test_native_terminal_boundary_is_not_extended_to_file_end(tmp_path, terminal, expected):
     path = tmp_path/'identity.bin'
     path.write_bytes(b'identity only')

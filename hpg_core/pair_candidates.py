@@ -13,6 +13,8 @@ import logging
 import math
 import os
 import unicodedata
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields
 
 from . import candidate_choices, candidate_preferences
@@ -49,6 +51,22 @@ from .transition_features import (
 )
 
 logger = logging.getLogger(__name__)
+
+_PRELIMINARY_ORDERING = ContextVar('hpg_preliminary_ordering', default=False)
+
+
+def audio_validation_deferred():
+    return _PRELIMINARY_ORDERING.get()
+
+
+@contextmanager
+def preliminary_ordering():
+    """Score hypothetical neighbours from analysis; validate chosen edges later."""
+    token = _PRELIMINARY_ORDERING.set(True)
+    try:
+        yield
+    finally:
+        _PRELIMINARY_ORDERING.reset(token)
 
 # Nur fuer eine explizite, begrenzte Renderreserve; Standardauswahl bleibt sechs.
 MAX_RESERVE_COMBINATIONS = 30
@@ -643,6 +661,49 @@ def _candidate_context(track: Track, t: float) -> tuple[bool, str | None]:
     return covered, label
 
 
+def _known_mix_regions(track):
+    """Zusammenhängende analysierte Musikabschnitte außerhalb Intro und Outro."""
+    music = []
+    previous_end = 0.0
+    try:
+        for section in track.sections or ():
+            start, end = float(section['start_time']), float(section['end_time'])
+            if not (math.isfinite(start) and math.isfinite(end) and previous_end <= start <= end):
+                return ()
+            previous_end = end
+            if section.get('label') not in {'main', 'drop', 'breakdown', 'build'}:
+                continue
+            if music and music[-1][1] == start:
+                music[-1] = (music[-1][0], end)
+            else:
+                music.append((start, end))
+        coverage = []
+        for start, end in sorted((float(w['start']), float(w['end'])) for w in track.analysis_coverage):
+            if not (math.isfinite(start) and math.isfinite(end) and 0 <= start <= end):
+                return ()
+            if coverage and start <= coverage[-1][1]:
+                coverage[-1] = (coverage[-1][0], max(end, coverage[-1][1]))
+            else:
+                coverage.append((start, end))
+    except (KeyError, TypeError, ValueError):
+        return ()
+    return tuple((max(a, c), min(b, d)) for a, b in music for c, d in coverage
+                 if max(a, c) < min(b, d))
+
+
+def _within_mix_region(regions, start, end):
+    return any(left <= start < end <= right for left, right in regions)
+
+
+def _incoming_mix_envelope(bpm_a, bpm_b, relation, mix_in, duration):
+    # Der Renderer liest einen Takt Vorlauf. Alignment kann bis zum Anfang
+    # dieses Vorlaufs zurückreichen. Die Kickkorrektur kann B zusätzlich um
+    # höchstens eine halbe Beatperiode nach vorn schneiden (Frame-Rundung).
+    rate = _renderer_source_b_rate(bpm_a, bpm_b, relation)
+    lead = max(seconds_per_bar(bpm_a), seconds_per_bar(bpm_b))
+    return max(0., mix_in - lead), mix_in + (duration + 30. / bpm_a + .001) * rate
+
+
 def _outro_deckel(track_a: Track, out_a: MixCandidate) -> float:
     """Spaetestes Blendenende ist immer der Beginn des Outros."""
     return _get_outro_start_from_sections(track_a.sections, float(track_a.duration))
@@ -697,7 +758,7 @@ def _native_blend_supported(track, start, duration):
             start >= coverage['start_s'] and start + duration <= coverage['end_s'])
         if covered and not stable_model_window(native, start, duration):
             return False
-    if native.get('phase_method') == 'native_attack_v1':
+    if native.get('phase_method') == 'native_attack_v1' and not audio_validation_deferred():
         from .ai_models.native_track_beats import has_verified_grid
         from .ai_models.native_audio_phase import supports_window
         if has_verified_grid(track) and not supports_window(track, start, duration):
@@ -745,6 +806,10 @@ def pair_gate_reasons(track_a: Track, track_b: Track, out_a: MixCandidate,
     source_b_duration = rendered_overlap * _renderer_source_b_rate(
         track_a.bpm, track_b.bpm, relation,
     )
+    if (not _within_mix_region(_known_mix_regions(track_a), out_a.t, out_a.t + rendered_overlap)
+            or not _within_mix_region(_known_mix_regions(track_b),
+                *_incoming_mix_envelope(track_a.bpm, track_b.bpm, relation, in_b.t, rendered_overlap))):
+        reasons.append("unbestaetigter_mixabschnitt")
     if (not _native_blend_supported(track_a, out_a.t, rendered_overlap)
             or not _native_blend_supported(track_b, in_b.t, source_b_duration)):
         reasons.append("native_beat_gap")
@@ -1398,6 +1463,17 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
     outro_start_a = _get_outro_start_from_sections(
         track_a.sections, float(track_a.duration)
     )
+    # Dasselbe Quellfenster tritt fuer mehrere Partner-Mixpunkte auf. Innerhalb
+    # dieser synchronen Paarbewertung einmal pruefen; Audio-/Grid-Gates bleiben
+    # unveraendert. Der globale Fenster-Cache bleibt an die Quelldatei gebunden.
+    regions_a = _known_mix_regions(track_a)
+    regions_b = _known_mix_regions(track_b)
+    native_windows = {}
+    def native_supported(track, start, duration):
+        key = id(track), start, duration
+        if key not in native_windows:
+            native_windows[key] = _native_blend_supported(track, start, duration)
+        return native_windows[key]
     for o in outs:
         out_covered, out_section_label = out_context[id(o)]
         if not out_covered or not out_ok[id(o)]:
@@ -1420,12 +1496,15 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
                 b for b in bars_liste
                 if math.isfinite(b * spb)
                 and 0.0 < b * spb <= MAX_TRANSITION_OVERLAP_SECONDS
+                and _within_mix_region(regions_a, o.t, o.t + b * spb)
+                and _within_mix_region(regions_b, *_incoming_mix_envelope(
+                    track_a.bpm, track_b.bpm, rel, i.t, b * spb))
                 and not _blenden_gate(track_a, o, b, deckel)
                 and _blende_passt_in_b(track_b, i, b, spb)
             ]
             native_bars = [b for b in bars_ok
-                           if _native_blend_supported(track_a, o.t, b * spb)
-                           and _native_blend_supported(
+                           if native_supported(track_a, o.t, b * spb)
+                           and native_supported(
                                track_b, i.t,
                                b * spb * _renderer_source_b_rate(track_a.bpm, track_b.bpm, rel),
                            )]

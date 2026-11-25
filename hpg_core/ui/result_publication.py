@@ -245,6 +245,9 @@ class ResultPublicationMixin:
         """Publiziert genau einen vollstaendigen Result-Zustand atomar."""
         from hpg_core.playlist import legacy_transition_recommendations
 
+        from hpg_core.verified_playlist import transitions_fit
+        if not transitions_fit(result):
+            raise ValueError("Dieses Set enthält ungeplante oder zu schwache Übergänge. Bitte neu generieren.")
         playlist = list(result.tracks)
         quality = result.quality_dict()
         context = result.scoring_context_dict()

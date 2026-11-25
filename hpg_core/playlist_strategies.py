@@ -4,9 +4,24 @@ from __future__ import annotations
 import math
 import heapq
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, wraps
 from typing import Callable, List, Optional, Dict, Tuple
 from .models import Track, effective_bpm_diff
+
+
+def _report_order(order, options):
+    progress = options.get("order_progress")
+    if progress is not None:
+        progress(tuple(order))
+
+
+def _reports_final_order(sorter):
+    @wraps(sorter)
+    def report(self, tracks, bpm_tolerance, *args, **kwargs):
+        result = sorter(self, tracks, bpm_tolerance, *args, **kwargs)
+        _report_order(result, kwargs)
+        return result
+    return report
 
 
 @dataclass(frozen=True)
@@ -74,6 +89,7 @@ class PlaylistStrategies:
         finally:
             best.cache_clear()
 
+    @_reports_final_order
     def _sort_harmonic_flow(self,
         tracks: list[Track], bpm_tolerance: float, **kwargs
     ) -> list[Track]:
@@ -168,6 +184,7 @@ class PlaylistStrategies:
         # Start with a track that has good overall connectivity
         start_track = self.services._find_best_starting_track(tracks, bpm_tolerance, **compat_kwargs)
         final_playlist = [start_track]
+        _report_order(final_playlist, kwargs)
         self.services._remove_track(unprocessed, start_track)
 
         current_track = start_track
@@ -194,9 +211,12 @@ class PlaylistStrategies:
                 self.services._remove_track(unprocessed, fallback)
                 current_track = fallback
 
+            _report_order(final_playlist, kwargs)
+
         return final_playlist
 
 
+    @_reports_final_order
     def _sort_directional_bpm(self,
         tracks: list[Track],
         bpm_tolerance: float,
@@ -225,6 +245,7 @@ class PlaylistStrategies:
 
             if len(group) == 1:
                 result.extend(group)
+                _report_order(result, kwargs)
                 continue
 
             remaining = list(group)
@@ -242,6 +263,7 @@ class PlaylistStrategies:
                     ),
                 )
                 result.append(current)
+                _report_order(result, kwargs)
                 self.services._remove_track(remaining, current)
 
             while remaining:
@@ -271,6 +293,7 @@ class PlaylistStrategies:
 
                 next_track = max(remaining, key=_tie_break_score)
                 result.append(next_track)
+                _report_order(result, kwargs)
                 self.services._remove_track(remaining, next_track)
                 current = next_track
 
@@ -287,6 +310,7 @@ class PlaylistStrategies:
         return self._sort_directional_bpm(tracks, bpm_tolerance, reverse=True, **kwargs)
 
 
+    @_reports_final_order
     def _sort_energy_wave(self,
         tracks: list[Track], bpm_tolerance: float, **kwargs
     ) -> list[Track]:
@@ -322,6 +346,7 @@ class PlaylistStrategies:
 
         center_index = (count - 1) // 2
         result: list[Track] = [ordered_by_energy[center_index]]
+        _report_order(result, kwargs)
 
         # Zentrumsnaechster Kandidat steht in beiden Listen vorne
         nach_unten = list(reversed(ordered_by_energy[:center_index]))
@@ -356,11 +381,13 @@ class PlaylistStrategies:
                 ),
             )
             result.append(seite.pop(index))
+            _report_order(result, kwargs)
             take_high = not take_high
 
         return result
 
 
+    @_reports_final_order
     def _sort_peak_time(self,
         tracks: list[Track], bpm_tolerance: float, **kwargs
     ) -> list[Track]:
@@ -416,12 +443,14 @@ class PlaylistStrategies:
 
             if position < len(ordered_tracks):
                 ordered_tracks[position] = track
+                _report_order([item for item in ordered_tracks if item is not None], kwargs)
 
         # Apply harmonic smoothing pass
         result = [track for track in ordered_tracks if track is not None]
         return self.services._apply_harmonic_smoothing(result, bpm_tolerance, **kwargs)
 
 
+    @_reports_final_order
     def _sort_genre_flow(self,
         tracks: list[Track], bpm_tolerance: float, **kwargs
     ) -> list[Track]:
@@ -495,9 +524,12 @@ class PlaylistStrategies:
             if current_genre in genre_groups and current_genre not in processed_genres:
                 # Arrange tracks within current genre (pass kwargs for harmonic params)
                 genre_tracks = self._sort_consistent(
-                    genre_groups[current_genre], bpm_tolerance, **kwargs
+                    genre_groups[current_genre], bpm_tolerance,
+                    **dict(kwargs, order_progress=None)
                 )
-                result.extend(genre_tracks)
+                for track in genre_tracks:
+                    result.append(track)
+                    _report_order(result, kwargs)
                 processed_genres.add(current_genre)
 
             # Find best next genre
@@ -548,6 +580,7 @@ class PlaylistStrategies:
         return result
 
 
+    @_reports_final_order
     def _sort_consistent(self,
         tracks: list[Track], bpm_tolerance: float, **kwargs
     ) -> list[Track]:
@@ -579,6 +612,7 @@ class PlaylistStrategies:
 
         current = min(remaining, key=_center_distance)
         playlist = [current]
+        _report_order(playlist, kwargs)
         self.services._remove_track(remaining, current)
 
         while remaining:
@@ -605,12 +639,14 @@ class PlaylistStrategies:
 
             next_track = min(remaining, key=_transition_cost)
             playlist.append(next_track)
+            _report_order(playlist, kwargs)
             self.services._remove_track(remaining, next_track)
             current = next_track
 
         return playlist
 
 
+    @_reports_final_order
     def _sort_context_flow(self,
         tracks: list[Track], bpm_tolerance: float, **kwargs
     ) -> list[Track]:
@@ -704,6 +740,7 @@ class PlaylistStrategies:
         else:
             start = min(unprocessed, key=lambda t: t.energy)
         final_playlist = [start]
+        _report_order(final_playlist, kwargs)
         self.services._remove_track(unprocessed, start)
 
         while unprocessed:
@@ -779,6 +816,7 @@ class PlaylistStrategies:
                     key=lambda t: effective_bpm_diff(t.bpm, current.bpm)[0],
                 )
             final_playlist.append(best_next)
+            _report_order(final_playlist, kwargs)
             self.services._remove_track(unprocessed, best_next)
 
         return final_playlist

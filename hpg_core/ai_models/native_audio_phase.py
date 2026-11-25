@@ -82,7 +82,7 @@ def supports_window(track, start, duration):
         return False
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=8192)
 def _supports_window(path, identity, bpm, anchor, start, duration):
     # Dieselben zusammenhängenden Vier-Beat-Fenster wie im Referenzrenderer.
     # Nur boolesche Resultate cachen; keine Audio-Datei oder Audiodaten halten.

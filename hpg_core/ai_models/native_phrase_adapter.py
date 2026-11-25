@@ -161,9 +161,16 @@ def generate_phrases(path, *, beat_times, beat_positions, bpm, duration,
     # Native Eingabe kann nur Integer-BPM/100 und Integer-Millisekunden.
     # Größere kumulative Abweichungen werden nicht still durchgewunken.
     native_period = 6000.0 / bpm_hundredths
-    # Rounden kann einen Offset knapp unter der Beatperiode auf genau eine
-    # Periode schieben. Das waere im nativen Raster Phase 0 des Folgebeats,
-    # aber ohne passende Rotation von bar_position; deshalb strikt ablehnen.
+    # Der gerundete erste Beat ist nicht immer die passende Integerphase
+    # fuer das gesamte bestaetigte Raster. Waehle den naechsten Offset aus
+    # der Schnittmenge aller unveraenderten 6-ms-Toleranzintervalle.
+    phases = [stamp - index * native_period for index, stamp in enumerate(beat_times)]
+    minimum_offset = max(0, math.ceil((max(phases) - .006) * 1000))
+    maximum_offset = min(math.floor((min(phases) + .006) * 1000),
+                         math.ceil(native_period * 1000) - 1)
+    if minimum_offset > maximum_offset:
+        return unavailable('native_grid_precision_mismatch')
+    offset_ms = min(max(offset_ms, minimum_offset), maximum_offset)
     if (offset_ms >= native_period * 1000 or
             any(abs(offset_ms / 1000 + index * native_period - stamp) > .006
                 for index, stamp in enumerate(beat_times))):
@@ -228,9 +235,13 @@ def generate_phrases(path, *, beat_times, beat_positions, bpm, duration,
         return unavailable('source_duration_mismatch')
     starts = [beat_times[index-1] for index in positions]
     terminal_beat = header[6]
-    if not positions[-1] < terminal_beat <= len(beat_times):
+    if not positions[-1] < terminal_beat <= len(beat_times) + 1:
         return unavailable('invalid_native_terminal_beat')
-    terminal_s = beat_times[terminal_beat-1]
+    # Die native Schlussgrenze kann exklusiv direkt nach dem letzten Beatstart
+    # liegen. Ihr Zeitpunkt stammt aus demselben nativen Raster und muss noch
+    # innerhalb der echten Quelldauer liegen; kein Auffuellen bis Dateiende.
+    terminal_s = (beat_times[terminal_beat-1] if terminal_beat <= len(beat_times)
+                  else offset_ms / 1000 + (terminal_beat-1) * native_period)
     if not starts[-1] < terminal_s <= duration:
         return unavailable('invalid_native_terminal_time')
     phrases = [dict(start_s=start, end_s=end, kind=kind, mood=header[2], fill=fill,
@@ -400,7 +411,7 @@ def validate_snapshot(value, *, duration, grid_verified, usage_blocked):
             or not 32 <= grid['beat_count'] <= 120001
             or not 32 <= grid['source_beat_count'] <= grid['beat_count']
             or grid['origin_extension_beats'] != grid['beat_count'] - grid['source_beat_count']
-            or not 1 < grid['terminal_beat'] <= grid['beat_count']
+            or not 1 < grid['terminal_beat'] <= grid['beat_count'] + 1
             or any(not _finite_number(grid[key])
                    for key in ('first_tick_s', 'last_tick_s'))
             or not 0 <= grid['first_tick_s'] < grid['last_tick_s'] <= duration

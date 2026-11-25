@@ -196,10 +196,11 @@ TRANSITION_TYPE_COLORS = {
 
 # Gut unterscheidbare Ampelskala fuer Uebergangs-Scores.
 # Tupel: (Mindestwert, Akzentfarbe, dunkler Kartenhintergrund, Label)
+MIN_PASSEND_PERCENT = 55
 TRANSITION_SCORE_STYLES = (
   (0.85, "#22c55e", "#102c24", "Sehr gut"),
   (0.70, "#a3e635", "#263211", "Gut"),
-  (0.55, "#facc15", "#332b0b", "Passend"),
+  (MIN_PASSEND_PERCENT / 100, "#facc15", "#332b0b", "Passend"),
   (0.40, "#f97316", "#351d10", "Schwach"),
   (0.00, "#ef4444", "#34151c", "Riskant"),
 )

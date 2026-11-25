@@ -939,6 +939,51 @@ def test_product_audio_extensions_are_explicit_and_complete():
   )
 
 
+def test_library_preparation_scans_all_roots_once(tmp_path):
+  nested = tmp_path / "second"
+  nested.mkdir()
+  sources = [tmp_path / "first.wav", nested / "second.wav"]
+  for source in sources:
+    source.write_bytes(b"fixture; no audio decoding")
+  captured = []
+
+  class Analyzer:
+    def analyze_files(self, paths, **kwargs):
+      captured.extend(paths)
+      assert kwargs["cache_policy"] == "only"
+      return [SimpleNamespace(filePath=path, analysis_mode="librosa_full_or_tail",
+                              analysis_origin="cache") for path in paths]
+
+  worker = main.AnalysisWorker(str(tmp_path), cache_policy="only")
+  worker.scan_folders = (str(tmp_path), str(nested))
+  worker._create_analyzer = Analyzer
+  worker._filter_tracks = lambda tracks: tracks
+  worker._report_rekordbox_coverage = Mock()
+  worker.run()
+  assert set(captured) == {str(source) for source in sources}
+  assert len(captured) == worker.scan_count == worker.cache_hits == 2
+  assert worker.new_analyses == 0
+
+
+def test_library_preparation_does_not_generate_playlist_or_change_settings(qtbot, monkeypatch):
+  window = _window(qtbot, monkeypatch)
+  before = window.library_panel.get_current_settings()
+  worker = main.AnalysisWorker("unused", cache_policy="only")
+  worker.prepare_only = True
+  worker.scan_count = worker.cache_hits = 1
+  window.worker = worker
+  window._set_run_state(main.RunState.AUDIO)
+  generate = Mock()
+  monkeypatch.setattr(window, "on_ai_worker_finished", generate)
+  tracks = [Track(filePath="fixture.wav", fileName="fixture.wav")]
+  window.analysis_finished(tracks, {}, worker)
+  assert window.analyzed_raw_tracks == tracks
+  assert window.run_state == main.RunState.SUCCESS
+  generate.assert_not_called()
+  assert window.library_panel.get_current_settings() == before
+  window.worker = None
+
+
 def test_analysis_worker_routes_mixed_case_aif_to_parallel_analyzer(
   tmp_path, monkeypatch
 ):
@@ -1693,7 +1738,10 @@ def test_final_generation_verwendet_genau_ein_unveraenderliches_result(
     Track(filePath="C:/a.wav", fileName="a.wav", bpm=128.0),
     Track(filePath="C:/b.wav", fileName="b.wav", bpm=129.0),
   ]
-  result = SimpleNamespace(tracks=tuple(tracks))
+  # Lifecycle-Doppel erfuellt auch den inzwischen geprueften Kantenvertrag.
+  result = SimpleNamespace(tracks=tuple(tracks), recommendations=(
+    SimpleNamespace(plan=object(), compatibility_score=100),
+  ))
   generate = Mock(return_value=result)
   publish = Mock()
   monkeypatch.setattr("hpg_core.playlist.generate_playlist_result", generate)
@@ -1718,8 +1766,9 @@ def test_begrenzte_harmonic_playlist_waehlt_tracks_im_generation_worker(
   qtbot, monkeypatch
 ):
   window = _window(qtbot, monkeypatch)
+  from tests.fixtures.track_factories import make_track
   tracks = [
-    Track(filePath=f"C:/{name}.wav", fileName=f"{name}.wav", bpm=128.0)
+    make_track(filePath=f"C:/{name}.wav", fileName=f"{name}.wav", bpm=128.0)
     for name in "abcd"
   ]
   window.analyzed_raw_tracks = tracks
@@ -1826,7 +1875,7 @@ def test_playlist_generation_laeuft_im_worker_und_gui_bleibt_responsiv(
 ):
   window = _window(qtbot, monkeypatch)
   tracks = [Track(filePath="C:/a.wav", fileName="a.wav", bpm=128.0)]
-  result = SimpleNamespace(tracks=tuple(tracks), mode="Harmonic Flow")
+  result = SimpleNamespace(tracks=tuple(tracks), mode="Harmonic Flow", recommendations=())
   gestartet = threading.Event()
   freigabe = threading.Event()
   worker_thread = []
@@ -1924,7 +1973,7 @@ def test_ai_lifecycle_generiert_und_publiziert_result_erst_nach_worker_ende(
 ):
   window = _window(qtbot, monkeypatch)
   tracks = [Track(filePath="C:/a.wav", fileName="a.wav", bpm=128.0)]
-  result = SimpleNamespace(tracks=tuple(tracks))
+  result = SimpleNamespace(tracks=tuple(tracks), recommendations=())
   generate = Mock(return_value=result)
   publish = Mock()
   monkeypatch.setattr("hpg_core.playlist.generate_playlist_result", generate)
@@ -2446,10 +2495,11 @@ def test_current_ai_pull_result_keeps_success_and_error_paths(
 
 
 def test_mainwindow_m3u8_and_partial_xml_export(qtbot, monkeypatch, tmp_path):
+  from hpg_core.playlist import generate_playlist_result
   window = _window(qtbot, monkeypatch)
-  window.playlist = [Track(filePath="C:/a.wav", fileName="a.wav")]
+  window.playlist = [Track(filePath="C:/a.wav", fileName="a.wav", bpm=128., duration=300.)]
   window.current_playlist_mode = "Harmonic Flow"
-  window.current_generation_result = SimpleNamespace(mode="Warm-Up")
+  window.current_generation_result = generate_playlist_result(window.playlist, "Warm-Up")
   m3u8_exporter = Mock()
   # Beide Exporter liefern denselben Typ: ExportReport (nicht None, nicht dict).
   m3u8_exporter.export.return_value = ExportReport(
@@ -2468,6 +2518,7 @@ def test_mainwindow_m3u8_and_partial_xml_export(qtbot, monkeypatch, tmp_path):
   assert m3u8_exporter.export.call_args.args[2] == "HPG - Warm-Up"
   info.assert_called_once()
   assert "Titel: 1" in info.call_args.args[2]
+  assert (tmp_path / "set.hpgset").is_file()
 
   report = SimpleNamespace(
     status="partial",
@@ -3878,14 +3929,15 @@ def test_result_reorder_publish_error_does_not_republish_old_result(
   qtbot, monkeypatch, failure_stage
 ):
   from hpg_core.playlist import generate_playlist_result
+  from tests.fixtures.track_factories import make_track
 
   reporter = Mock()
   monkeypatch.setattr(main, "get_error_reporter", lambda: reporter)
   window = _window(qtbot, monkeypatch)
   old_result = generate_playlist_result(
     [
-      Track(filePath="C:/a.wav", fileName="a.wav", bpm=128.0, duration=300.0),
-      Track(filePath="C:/b.wav", fileName="b.wav", bpm=129.0, duration=300.0),
+      make_track(filePath="C:/a.wav", fileName="a.wav", bpm=128.0, duration=300.0),
+      make_track(filePath="C:/b.wav", fileName="b.wav", bpm=129.0, duration=300.0),
     ],
     "Harmonic Flow",
     2.0,
@@ -4125,6 +4177,18 @@ def test_gui_settings_roundtrip_validiert_und_wird_weitergeleitet(
   assert second._run_settings["advanced_params"]["harmonic_strictness"] == 9
 
 
+def test_unchanged_window_does_not_overwrite_newer_strategy(qtbot, monkeypatch, tmp_path):
+  path = str(tmp_path / "shared.ini")
+  first = _window(qtbot, monkeypatch, QSettings(path, QSettings.Format.IniFormat))
+  first.library_panel.strategy_combo.setCurrentText("Consistent")
+  second = _window(qtbot, monkeypatch, QSettings(path, QSettings.Format.IniFormat))
+  assert second.library_panel.strategy_combo.currentText() == "Consistent"
+  first.library_panel.strategy_combo.setCurrentText("Genre Flow")
+  second.close()
+  stored = json.loads(QSettings(path, QSettings.Format.IniFormat).value(main.GUI_SETTINGS_KEY))
+  assert stored["strategy"] == "Genre Flow"
+
+
 def test_gui_state_target_energy_validiert_bool_und_bereich():
   state = main.MainWindow._validated_ui_state({
     "version": main.GUI_SETTINGS_SCHEMA_VERSION,
@@ -4279,6 +4343,7 @@ def test_laufsnapshot_bleibt_bis_generate_und_publish_unveraendert(
     generated["context"] = deepcopy(scoring_context)
     return SimpleNamespace(
       tracks=tuple(tracks),
+      recommendations=(),
       scoring_context_dict=lambda: deepcopy(scoring_context),
     )
 

@@ -29,6 +29,17 @@ def is_chunk_seam_pair(previous, current):
     return abs(previous - seam) <= tolerance and abs(current - seam) <= tolerance
 
 
+def canonical_model7_rows(rows):
+    """Compare each observed model7 seam beat once, retaining raw provenance."""
+    result = []
+    for row in rows:
+        if (result and row[1] == result[-1][1]
+                and is_chunk_seam_pair(result[-1][0], row[0])):
+            continue
+        result.append(row)
+    return result
+
+
 def native_track_job_timeout_seconds(duration):
     """Bound native beat/phrase work by source duration, up to seven minutes."""
     import math
@@ -81,9 +92,11 @@ def full_model_disagrees(bpm, rows):
     return stable >= .75 * len(intervals) and abs(median - 60 / bpm) > .04 * (60 / bpm)
 
 
-def stable_full_window_start(rows, frames):
+def stable_full_window_start(rows, frames, *, require_bar_sequence=False):
     """Vollständiges 60-s-Fenster mit geringster Modell-Intervallstreuung."""
     import statistics
+    if require_bar_sequence:
+        rows = canonical_model7_rows(rows)
     if len(rows) < 65:
         return None
     period = statistics.median(b[0] - a[0] for a, b in zip(rows, rows[1:]))
@@ -91,6 +104,10 @@ def stable_full_window_start(rows, frames):
         return None
     candidates = []
     for start in range(max(0, math.floor(frames / 44100 - 60))):
+        if require_bar_sequence:
+            observed = [row for row in rows if start <= row[0] <= start + 60]
+            if any(b[1] != a[1] % 4 + 1 for a, b in zip(observed, observed[1:])):
+                continue
         times = [row[0] for row in rows if start <= row[0] <= start + 60]
         if (len(times) >= 64 and times[0] - start <= period
                 and start + 60 - times[-1] <= period

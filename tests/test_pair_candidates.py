@@ -14,6 +14,46 @@ KANDIDATEN_GEWICHTE = (
 )
 
 
+def test_preliminary_ordering_defers_audio_but_restores_strict_gate(monkeypatch):
+    from types import SimpleNamespace
+    from hpg_core import pair_candidates as pc
+    from hpg_core.ai_models import native_audio_phase, native_track_beats
+    track = SimpleNamespace(native_beat_analysis=dict(status='ok', phase_method='native_attack_v1'))
+    monkeypatch.setattr(native_track_beats, 'has_verified_grid', lambda track: True)
+    audio = Mock(return_value=False)
+    monkeypatch.setattr(native_audio_phase, 'supports_window', audio)
+    with pc.preliminary_ordering():
+        assert pc._native_blend_supported(track, 10., 15.)
+        audio.assert_not_called()
+    assert not pc._native_blend_supported(track, 10., 15.)
+    audio.assert_called_once_with(track, 10., 15.)
+    with pytest.raises(RuntimeError):
+        with pc.preliminary_ordering():
+            raise RuntimeError('interrupted ordering')
+    assert not pc.audio_validation_deferred()
+
+
+def test_preliminary_pair_cache_cannot_supply_final_unvalidated_candidates(monkeypatch):
+    from hpg_core import pair_candidates as pc, playlist
+    from tests.fixtures.track_factories import make_track
+    a, b = make_track(filePath='a.wav'), make_track(filePath='b.wav')
+    calls = []
+    provisional = object()
+    def rank(*args, **kwargs):
+        deferred = pc.audio_validation_deferred()
+        calls.append(deferred)
+        return [provisional] if deferred else []
+    monkeypatch.setattr(pc, 'rank_pair_candidates', rank)
+    playlist.reset_pair_candidate_cache()
+    try:
+        with pc.preliminary_ordering():
+            assert playlist._kandidaten_fuer_paar(a, b, 2., None, {}) == [provisional]
+        assert playlist._kandidaten_fuer_paar(a, b, 2., None, {}) == []
+        assert calls == [True, False]
+    finally:
+        playlist.reset_pair_candidate_cache()
+
+
 def test_kandidaten_gewichte_je_genre_summe_eins():
     for genre in CANONICAL_GENRES:
         w = GENRE_TRANSITION_TOLERANCES[genre]

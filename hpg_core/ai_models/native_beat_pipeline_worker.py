@@ -19,7 +19,7 @@ from .native_audio_reader import (
 )
 from .native_beat_selection import (
     MAX_NATIVE_BEAT_WINDOW_SECONDS, select_model, is_chunk_seam_pair, full_model_disagrees,
-    stable_full_window_start,
+    stable_full_window_start, canonical_model7_rows,
 )
 from .native_grid_processor import NativeGridProcessor
 
@@ -104,7 +104,8 @@ def _verify_model8_window(model8_rows, model7_rows, start_s, end_s):
     """Bestätigt das native 60-s-Modell8-Fenster unabhängig mit Modell7."""
     # Der native Boundary-Vertrag erlaubt Aktivierungen exakt am Fensterende.
     selected = [row for row in model8_rows if start_s <= row[0] <= end_s]
-    reference = [row for row in model7_rows if start_s <= row[0] <= end_s]
+    reference = [row for row in canonical_model7_rows(model7_rows)
+                 if start_s <= row[0] <= end_s]
     if len(selected) < 8 or len(selected) != len(reference):
         raise NativeContractError('Ambiguous model8/model7 window coverage')
     for model8, model7 in zip(selected, reference):
@@ -172,32 +173,6 @@ def _segmented_pipeline(image, reader, selection, first_processor=None):
             raise NativeContractError('Native segment BPM outside supported range')
 
         previous_end = ranges[index - 1][1] if index else None
-        coverage_frame_range = None
-        if not selection['chunked']:
-            coverage_start_frame = start + round(coverage['start_s'] * _SAMPLE_RATE)
-            coverage_end_frame = start + round(coverage['end_s'] * _SAMPLE_RATE)
-            coverage_frame_range = (coverage_start_frame, coverage_end_frame)
-        if index:
-            merged_grid = _join_overlapping_rows(
-                merged_grid, grid, start, previous_end, grid_rows=True)
-            if selection['chunked']:
-                merged_model_beats = _join_overlapping_rows(
-                    merged_model_beats, model_rows, start, previous_end,
-                    grid_rows=False)
-        else:
-            merged_grid = [dict(row) for row in grid]
-            if selection['chunked']:
-                merged_model_beats = [
-                    [row[0], row[1]] for row in model_rows]
-        if not selection['chunked']:
-            # Sekunden bleiben abwaertskompatibel; die Addition geschieht in
-            # ganzzahligen Quellframes, damit Segmentgrenzen exakt gebunden sind.
-            coverage_start_frame, coverage_end_frame = coverage_frame_range
-            coverage_start = coverage_start_frame / _SAMPLE_RATE
-            coverage_end = coverage_end_frame / _SAMPLE_RATE
-            selected_coverage_segments.append(dict(start_s=coverage_start,
-                                                   end_s=coverage_end))
-
         if not selection['chunked']:
             _, _, verification_rows, verification_coverage = correct_boundaries(
                 image, window, select_model(4), 0)
@@ -210,10 +185,44 @@ def _segmented_pipeline(image, reader, selection, first_processor=None):
                     previous_end, grid_rows=False)
             else:
                 merged_verification_beats = [list(row) for row in verification_rows]
-            _verify_model8_window(model_rows, verification_rows,
-                                  coverage['start_s'], coverage['end_s'])
+            try:
+                _verify_model8_window(model_rows, verification_rows,
+                                      coverage['start_s'], coverage['end_s'])
+            except NativeContractError:
+                # The short intro window can contradict the already observed
+                # full sequence. Automatic mode may observe one stable window;
+                # explicit model8 and a contradictory replacement still fail.
+                stable_start = (stable_full_window_start(
+                                    verification_rows, window.frames, require_bar_sequence=True)
+                                if selection['configuration'] == 2 else None)
+                if stable_start is None:
+                    raise
+                grid, bpm_hundredths, model_rows, coverage = correct_boundaries(
+                    image, window, selection, stable_start)
+                replacement = NativeGridProcessor(image, window)
+                grid, final_bpm = replacement.refine(grid, int(bpm_hundredths), False)
+                if not 5500 <= int(round(final_bpm)) <= 21500:
+                    raise NativeContractError('Native segment BPM outside supported range')
+                _verify_model8_window(model_rows, verification_rows,
+                                      coverage['start_s'], coverage['end_s'])
             merged_model_beats = _merge_model8_rows(
                 merged_model_beats, model_rows, start)
+            # Keep source-frame-exact coverage of the actually selected window.
+            selected_coverage_segments.append(dict(
+                start_s=(start + round(coverage['start_s'] * _SAMPLE_RATE)) / _SAMPLE_RATE,
+                end_s=(start + round(coverage['end_s'] * _SAMPLE_RATE)) / _SAMPLE_RATE))
+
+        if index:
+            merged_grid = _join_overlapping_rows(
+                merged_grid, grid, start, previous_end, grid_rows=True)
+            if selection['chunked']:
+                merged_model_beats = _join_overlapping_rows(
+                    merged_model_beats, model_rows, start, previous_end,
+                    grid_rows=False)
+        else:
+            merged_grid = [dict(row) for row in grid]
+            if selection['chunked']:
+                merged_model_beats = [[row[0], row[1]] for row in model_rows]
 
     merged_grid.sort(key=lambda row: row['pos'])
     if any(right['numBar'] != left['numBar'] % 4 + 1

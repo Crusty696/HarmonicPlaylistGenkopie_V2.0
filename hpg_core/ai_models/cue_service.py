@@ -448,7 +448,7 @@ class CueClient:
         return result
 
     def _path_job(self, job, parameters, *, timeout_s):
-        """Pfadauftrag am seriellen Broker, eigener Einmalprozess ohne PCM-Wire."""
+        """Pfadauftrag am begrenzten Broker, eigener Einmalprozess ohne PCM-Wire."""
         if self.error:
             return dict(status='unavailable', reason=self.error)
         track_deadline = getattr(_local, 'deadline', None) or float('inf')
@@ -459,7 +459,7 @@ class CueClient:
         timeout_limit = _path_job_timeout_limit(job, parameters)
         execution_timeout = min(float(timeout_s), timeout_limit)
         # Das Trackbudget begrenzt die Queue. Die Laufzeit des einzelnen
-        # Modells beginnt erst, wenn der serielle Broker READY meldet.
+        # Modells beginnt erst, wenn eine freie Broker-Lane READY meldet.
         deadline = (track_deadline if math.isfinite(track_deadline)
                     else time.monotonic() + execution_timeout)
         request = uuid.uuid4().hex
@@ -554,12 +554,20 @@ class CueClient:
 
 
 class CueServiceOwner:
-    def __init__(self, config=None):
+    def __init__(self, config=None, *, max_workers=1):
+        # Scheduling changes neither model semantics nor cache identity.
+        # Two lanes bound total model-job memory to 2 x the existing 4 GiB.
+        if type(max_workers) is not int or not 1 <= max_workers <= 2:
+            raise ValueError('max_workers muss 1 oder 2 sein')
         self.config = dict(model_config(), **(config or {}))
+        self.max_workers = max_workers
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._generations = {}
-        self._lane = self._thread = self._listener = self._active = None
+        self._thread = self._listener = None
+        self._threads = []
+        self._lanes = [None] * max_workers
+        self._active = [None] * max_workers
         self._error = None
         self._token = secrets.token_hex(32)
         self._seen = {}
@@ -567,7 +575,11 @@ class CueServiceOwner:
 
     @property
     def model_pid(self):
-        return self._lane.pid if self._lane else None
+        return self._lanes[0].pid if self._lanes[0] else None
+
+    @property
+    def model_pids(self):
+        return tuple(lane.pid for lane in self._lanes if lane and lane.pid is not None)
 
     def register_generation(self):
         generation = uuid.uuid4().hex
@@ -586,8 +598,13 @@ class CueServiceOwner:
                     listener.listen(4)
                     listener.settimeout(.05)
                     self._listener = listener
-                    self._thread = threading.Thread(target=self._serve, daemon=True, name='hpg-cue-broker')
-                    self._thread.start()
+                    self._threads = [threading.Thread(
+                        target=self._serve, args=(index,), daemon=True,
+                        name=f'hpg-cue-broker-{index}') for index in range(self.max_workers)]
+                    self._thread = self._threads[0]
+                    for thread in self._threads:
+                        thread.start()
+                    logger.info('Cue-Service: %d parallele Modellprozesse maximal', self.max_workers)
                 except OSError as error:
                     if listener is not None:
                         listener.close()
@@ -602,7 +619,7 @@ class CueServiceOwner:
             if event:
                 event.set()
 
-    def _serve(self):
+    def _serve(self, index):
         while not self._stop.is_set():
             try:
                 sock, _ = self._listener.accept()
@@ -612,7 +629,7 @@ class CueServiceOwner:
                 break
             with sock:
                 with self._lock:
-                    self._active = sock
+                    self._active[index] = sock
                 sock.settimeout(.05)
                 try:
                     auth = _load(_receive(sock, MAX_HEADER, time.monotonic()+2, self._stop))
@@ -654,9 +671,9 @@ class CueServiceOwner:
                             raise ValueError('Native request too large')
                         # Vor dem nativen Aufruf ONNX/TF freigeben: kein zweites
                         # gleichzeitig residentes Modellbudget von 4 GiB.
-                        if self._lane is not None:
-                            self._lane.close()
-                            self._lane = None
+                        if self._lanes[index] is not None:
+                            self._lanes[index].close()
+                            self._lanes[index] = None
                         from ..config import MODEL_PROCESS_MEMORY_LIMIT_BYTES
                         module = {
                             'native_phrase': 'hpg_core.ai_models.native_phrase_worker',
@@ -681,12 +698,12 @@ class CueServiceOwner:
                         raise ValueError('Owner header exceeds payload bound')
                     payload = _pack(header, audio.tobytes())
                     _check(deadline, cancel)
-                    if self._lane is None:
+                    if self._lanes[index] is None:
                         from ..config import MODEL_PROCESS_MEMORY_LIMIT_BYTES
-                        self._lane = OwnedModelProcess(
+                        self._lanes[index] = OwnedModelProcess(
                             __name__, 'handle_models',
                             memory_limit_bytes=MODEL_PROCESS_MEMORY_LIMIT_BYTES)
-                    response = self._lane.call(payload, deadline=deadline, cancel_event=cancel)
+                    response = self._lanes[index].call(payload, deadline=deadline, cancel_event=cancel)
                     results = _load(response)
                     if is_beat:
                         _validate_beat_window(results)
@@ -700,13 +717,13 @@ class CueServiceOwner:
                     logger.warning('Cue-Auftrag beendet: %s', type(error).__name__)
                 finally:
                     with self._lock:
-                        self._active = None
+                        self._active[index] = None
 
     def close(self):
         with self._lock:
             self._closed = True
             self._stop.set()
-            sockets = (self._active, self._listener)
+            sockets = (*self._active, self._listener)
         for sock in sockets:
             if sock:
                 try:
@@ -714,16 +731,19 @@ class CueServiceOwner:
                 except OSError:
                     pass
                 sock.close()
-        if self._thread:
-            self._thread.join(3.5)
-        if self._thread and self._thread.is_alive():
+        end = time.monotonic() + 3.5
+        for thread in self._threads:
+            thread.join(max(0., end - time.monotonic()))
+        if any(thread.is_alive() for thread in self._threads):
             self._error = 'service_cleanup_unconfirmed'
             _terminal_failure.set()
             logger.error('Cue-Broker-Ende unbestätigt; Owner bleibt geschlossen')
             return
-        if self._lane:
+        for lane in self._lanes:
+            if lane is None:
+                continue
             try:
-                self._lane.close()
+                lane.close()
             except Exception:
                 self._error = 'service_cleanup_unconfirmed'
                 _terminal_failure.set()

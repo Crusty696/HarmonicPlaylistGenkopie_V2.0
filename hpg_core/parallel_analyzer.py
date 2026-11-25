@@ -256,8 +256,8 @@ class ParallelAnalyzer:
         Returns:
             List of Track objects (None entries for failed analyses)
         """
-        if type(cache_policy) is not str or cache_policy not in {"reuse", "fresh"}:
-            raise ValueError("cache_policy muss 'reuse' oder 'fresh' sein")
+        if type(cache_policy) is not str or cache_policy not in {"reuse", "fresh", "only"}:
+            raise ValueError("cache_policy muss 'reuse', 'fresh' oder 'only' sein")
         if not file_paths:
             return []
 
@@ -287,7 +287,7 @@ class ParallelAnalyzer:
 
         from concurrent.futures.process import BrokenProcessPool
 
-        with cue_service.CueServiceOwner() as cue_owner:
+        with cue_service.CueServiceOwner(max_workers=min(worker_count, 2)) as cue_owner:
             # Process in batches
             for batch_start in range(0, total_files, BATCH_SIZE):
                 batch_paths = file_paths[batch_start : batch_start + BATCH_SIZE]
@@ -416,7 +416,8 @@ class ParallelAnalyzer:
                                         finished_count += 1
                                         if _is_successful_analysis_result(track):
                                             completed_count += 1
-                                            status_msg = f"Analysiert: {os.path.basename(file_path)}"
+                                            action = "Aus Analyse-Cache geladen" if getattr(track, "analysis_origin", None) == "cache" else "Neu analysiert"
+                                            status_msg = f"{action}: {os.path.basename(file_path)}"
                                         else:
                                             track = None
                                             batch_results[idx] = None
@@ -544,7 +545,8 @@ class ParallelAnalyzer:
                                         raise TimeoutError()
                                 if _is_successful_analysis_result(track):
                                     completed_count += 1
-                                    status_msg = f"Analysiert (Wiederherstellung): {os.path.basename(file_path)}"
+                                    action = "Aus Analyse-Cache geladen" if getattr(track, "analysis_origin", None) == "cache" else "Neu analysiert"
+                                    status_msg = f"{action} (Wiederherstellung): {os.path.basename(file_path)}"
                                 else:
                                     track = None
                                     status_msg = f"[FAILED] {os.path.basename(file_path)}"

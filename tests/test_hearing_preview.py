@@ -5,7 +5,7 @@ import json
 import wave
 
 import pytest
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import QSettings, QTimer
 
 import main
 from hpg_core.hearing_preview import HearingPreviewDialog, load_candidate_preview
@@ -146,7 +146,9 @@ def test_native_dialog_play_button_starts_valid_wav(tmp_path, qtbot):
 def test_quality_panel_opens_existing_preview_without_server(tmp_path, qtbot, monkeypatch):
     folder = _set(tmp_path)
     monkeypatch.setattr(main.MainWindow, "check_dependencies_and_warn", lambda _self: None)
-    window = main.MainWindow()
+    window = main.MainWindow(settings=QSettings(
+        str(tmp_path / "gui.ini"), QSettings.Format.IniFormat
+    ))
     qtbot.addWidget(window)
     window._hearing_set_path = str(folder)
     window._update_hearing_buttons()

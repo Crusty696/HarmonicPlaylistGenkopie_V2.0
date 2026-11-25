@@ -95,4 +95,9 @@ class NativeGridProcessor:
         output = (Triple * count)()
         image.function(0x11db8c0, None, ct.c_void_p, ct.POINTER(Triple))(storage, output)
         rows = [dict(pos=r.pos, numBar=r.numBar, bpm=r.bpm) for r in output]
+        # Der native Refiner kann eine letzte Zeile exakt am exklusiven
+        # Dateiende liefern. Dort existiert kein Audiosample mehr; nur diese
+        # Endzeile auslassen, keine inneren Fehler oder Überläufe kaschieren.
+        if rows and rows[-1]['pos'] == self.frames:
+            rows.pop()
         return rows, final_bpm

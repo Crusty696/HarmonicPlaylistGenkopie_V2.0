@@ -273,14 +273,17 @@ def _enhanced_cache_key(
     energy_direction: Optional[EnergyDirection],
     kwargs: Dict,
 ) -> tuple:
+    from .pair_candidates import audio_validation_deferred
     normalized_direction = _normalize_energy_direction(energy_direction)
     direction = normalized_direction.value if normalized_direction is not None else None
     options = _stable_fingerprint({
-        key: value for key, value in kwargs.items() if key != "cancel_check"
+        key: value for key, value in kwargs.items()
+        if key not in {"cancel_check", "order_progress"}
     })
     return (
         _track_cache_key(track1),
         _track_cache_key(track2),
+        audio_validation_deferred(),
         float(bpm_tolerance),
         direction,
         options,
@@ -423,6 +426,7 @@ def _kandidaten_fuer_paar(
     from .pair_candidates import (
         _embedding_ablation_weight,
         _stem_bass_ablation_weight,
+        audio_validation_deferred,
         rank_pair_candidates,
     )
 
@@ -440,6 +444,7 @@ def _kandidaten_fuer_paar(
 
     key = (
         id(track1), id(track2), _track_cache_key(track1), _track_cache_key(track2),
+        audio_validation_deferred(),
         tolerance, direction.value if direction is not None else None,
         _embedding_ablation_weight(), _stem_bass_ablation_weight(),
         _deep_feature_key(track1), _deep_feature_key(track2),
@@ -451,6 +456,7 @@ def _kandidaten_fuer_paar(
                 "candidate_schema_ranks_by_genre",
                 "candidate_choice_snapshot",
                 "cancel_check",
+                "order_progress",
             }
         }),
         _stable_fingerprint(tolerances),
@@ -1563,6 +1569,7 @@ def _build_transition_description(
 def _process_dj_brain_recommendations(
     current: Track,
     upcoming: Track,
+    *, mix_points=None,
 ) -> tuple["DJRecommendation | None", list[str], float | None]:
     """
     Processes DJ Brain recommendations and returns the updated transition details.
@@ -1583,7 +1590,9 @@ def _process_dj_brain_recommendations(
 
     if has_dj_data:
         try:
-            dj_rec = generate_dj_recommendation(current, upcoming)
+            dj_rec = generate_dj_recommendation(current, upcoming, **(
+                {} if mix_points is None else {"mix_points": mix_points}
+            ))
             notes_parts = format_dj_notes(dj_rec)
 
             # DJ Brain Transition-Laenge uebernehmen
@@ -2553,6 +2562,7 @@ def _rank_fixed_boundaries(
     context: dict,
     choice_snapshot: Mapping,
     cancel_check=None,
+    max_combinations=None,
 ) -> tuple[
     tuple[tuple["CandidateSnapshot", ...], ...],
     tuple[dict[tuple, object], ...],
@@ -2582,6 +2592,7 @@ def _rank_fixed_boundaries(
             genre, schema_profiles.get("Unknown", [])
         ) if isinstance(schema_profiles, Mapping) else None
         rejection_reasons = []
+        reserve = {} if max_combinations is None else {"max_combinations": max_combinations}
         mutable = rank_pair_candidates(
             track_a,
             track_b,
@@ -2595,7 +2606,8 @@ def _rank_fixed_boundaries(
             wahl=persisted,
             schema_rang=schema_rank,
             rejection_reasons=rejection_reasons,
-        )[:12]
+            **reserve,
+        )[:12 if max_combinations is None else max_combinations]
         _check_cancel(cancel_check)
         snapshots = tuple(
             CandidateSnapshot.from_pair_candidate(candidate, original_ordinal=ordinal)
@@ -2621,6 +2633,7 @@ def _recommendation_snapshot(
     mutable_by_key: Mapping,
     bpm_tolerance: float,
     context: dict,
+    include_dj_notes: bool = True,
 ) -> ImmutableRecommendationSnapshot:
     current = occurrences[index]
     upcoming = occurrences[index + 1]
@@ -2693,9 +2706,10 @@ def _recommendation_snapshot(
     dj_rec = None
     dj_notes: list[str] = []
     try:
-        dj_rec, dj_notes, _dj_overlap = _process_dj_brain_recommendations(
-            current.track, upcoming.track
-        )
+        if include_dj_notes:
+            dj_rec, dj_notes, _dj_overlap = _process_dj_brain_recommendations(
+                current.track, upcoming.track, mix_points=(selected.t_out, selected.t_in)
+            )
         if dj_rec is not None:
             bind_candidate_recommendation(
                 dj_rec, current.track, upcoming.track, candidate, transition_type
@@ -2903,6 +2917,7 @@ def _build_generation_result(
     choice_snapshot: Mapping,
     cancel_check=None,
     ranked_boundaries=None,
+    include_dj_notes=True,
 ) -> PlaylistGenerationResult:
     _check_cancel(cancel_check)
     snapshots_by_boundary, mutable_maps, saved_present = (
@@ -2938,6 +2953,7 @@ def _build_generation_result(
             mutable_maps[index],
             bpm_tolerance,
             context,
+            include_dj_notes=include_dj_notes,
         )
         boundary = BoundaryResult(
             index=index,
@@ -3029,7 +3045,9 @@ def generate_playlist_result(
     *,
     candidate_choice_snapshot: Optional[Mapping] = None,
     cancel_check=None,
-) -> PlaylistGenerationResult:
+    order_progress=None,
+    _order_only=False,
+) -> PlaylistGenerationResult | tuple[Track, ...]:
     """
     Generates a playlist based on the selected mode and parameters.
 
@@ -3067,6 +3085,8 @@ def generate_playlist_result(
         raise ValueError(f"Unbekannte Playlist-Strategie: {mode!r}")
     if cancel_check is not None and not callable(cancel_check):
         raise ValueError("cancel_check muss aufrufbar oder None sein")
+    if order_progress is not None and not callable(order_progress):
+        raise ValueError("order_progress muss aufrufbar oder None sein")
     _check_cancel(cancel_check)
     if advanced_params is None:
         advanced_snapshot = None
@@ -3125,6 +3145,8 @@ def generate_playlist_result(
         )
 
     if not valid_tracks:
+        if _order_only:
+            return ()
         return _build_generation_result(
             run_id=run_id,
             mode=mode,
@@ -3154,10 +3176,13 @@ def generate_playlist_result(
         sorter_params.update(run_context)
         sorter_params["candidate_choice_snapshot"] = choice_snapshot
         sorter_params["cancel_check"] = cancel_check
+        sorter_params["order_progress"] = order_progress
         logger.info("Effektive Strategieparameter %s: %s", mode, effective_config)
-        sorted_tracks = sorter(
-            valid_tracks, bpm_tolerance=bpm_tolerance, **sorter_params
-        )
+        from .pair_candidates import preliminary_ordering
+        with preliminary_ordering():
+            sorted_tracks = sorter(
+                valid_tracks, bpm_tolerance=bpm_tolerance, **sorter_params
+            )
     finally:
         # Restore old cache containers (usually None)
         _COMPAT_CACHE = old_cache
@@ -3183,8 +3208,20 @@ def generate_playlist_result(
             "Strategie-Ergebnis hat Tracks verloren oder hinzugefuegt"
         )
 
-    refined_occurrences, ranked_boundaries = _refine_order_with_chain(
-        tuple(occurrences), mode, bpm_tolerance, run_context, choice_snapshot, cancel_check)
+    if _order_only:
+        return tuple(item.track for item in occurrences)
+
+    refined_occurrences = tuple(occurrences)
+    if len(occurrences) > 2:
+        with preliminary_ordering():
+            refined_occurrences, _ = _refine_order_with_chain(
+                refined_occurrences, mode, bpm_tolerance, run_context, choice_snapshot, cancel_check)
+    # Hypothetische Tauschvarianten brauchen keine Audio-Decodierung. Nur die
+    # ausgewaehlte Reihenfolge wird vor der Publikation streng neu geprueft.
+    ranked_boundaries = _rank_fixed_boundaries(
+        refined_occurrences, bpm_tolerance, run_context, choice_snapshot, cancel_check)
+    if order_progress is not None:
+        order_progress(tuple(item.track for item in refined_occurrences))
     generation_result = _build_generation_result(
         run_id=run_id,
         mode=mode,

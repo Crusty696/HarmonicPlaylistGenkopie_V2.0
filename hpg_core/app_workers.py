@@ -437,9 +437,13 @@ class AnalysisWorker(QThread):
 
     def __init__(self, folder_path, *, cache_policy="reuse"):
         super().__init__()
-        if type(cache_policy) is not str or cache_policy not in {"reuse", "fresh"}:
-            raise ValueError("cache_policy muss 'reuse' oder 'fresh' sein")
+        if type(cache_policy) is not str or cache_policy not in {"reuse", "fresh", "only"}:
+            raise ValueError("cache_policy muss 'reuse', 'fresh' oder 'only' sein")
         self.folder_path = folder_path
+        self.scan_folders = (folder_path,)
+        self.scan_count = 0
+        self.cache_hits = 0
+        self.new_analyses = 0
         self.cache_policy = cache_policy
         self.supported_formats = hpg_config.SUPPORTED_AUDIO_EXTENSIONS
         self._should_cancel = False
@@ -486,29 +490,37 @@ class AnalysisWorker(QThread):
 
             # Scan for audio files
             audio_files = []
-            scan_root = os.path.realpath(self.folder_path)
-            for root, _, files in os.walk(self.folder_path):
-                if self._should_cancel:
-                    raise InterruptedError("Analysis cancelled by user")
-                for file in files:
-                    if file.lower().endswith(self.supported_formats):
-                        candidate = os.path.abspath(os.path.join(root, file))
-                        real_candidate = os.path.realpath(candidate)
-                        try:
-                            inside_root = os.path.commonpath(
-                                [scan_root, real_candidate]
-                            ) == scan_root
-                        except ValueError:
-                            inside_root = False
-                        if not inside_root:
-                            logger.warning(
-                                "Audio-Symlink ausserhalb des Scanroots uebersprungen: %s",
-                                candidate,
-                            )
-                            continue
-                        audio_files.append(candidate)
+            seen = set()
+            for folder in self.scan_folders:
+                if not os.path.isdir(folder):
+                    raise FileNotFoundError(f"Bibliotheksordner nicht erreichbar: {folder}")
+                scan_root = os.path.realpath(folder)
+                for root, _, files in os.walk(folder):
+                    if self._should_cancel:
+                        raise InterruptedError("Analysis cancelled by user")
+                    for file in files:
+                        if file.lower().endswith(self.supported_formats):
+                            candidate = os.path.abspath(os.path.join(root, file))
+                            real_candidate = os.path.realpath(candidate)
+                            try:
+                                inside_root = os.path.commonpath(
+                                    [scan_root, real_candidate]
+                                ) == scan_root
+                            except ValueError:
+                                inside_root = False
+                            if not inside_root:
+                                logger.warning(
+                                    "Audio-Symlink ausserhalb des Scanroots uebersprungen: %s",
+                                    candidate,
+                                )
+                                continue
+                            identity = os.path.normcase(real_candidate)
+                            if identity not in seen:
+                                seen.add(identity)
+                                audio_files.append(candidate)
 
             total_files = len(audio_files)
+            self.scan_count = total_files
             if total_files == 0:
                 self.phase_changed.emit(0, "inactive")
                 self.status_update.emit(
@@ -521,7 +533,9 @@ class AnalysisWorker(QThread):
             self.phase_changed.emit(0, "completed")
             self.phase_changed.emit(1, "working")
             self.status_update.emit(
-                f"{total_files} Audiodateien gefunden. Analyse startet …"
+                f"{total_files} Audiodateien gefunden. Analyse-Cache wird geprüft …"
+                if self.cache_policy in {"reuse", "only"}
+                else f"{total_files} Audiodateien gefunden. Neue Analyse startet …"
             )
             logger.info(f"Scan complete: Found {total_files} audio files.")
             logger.info("Starting parallel feature extraction...")
@@ -661,6 +675,12 @@ class AnalysisWorker(QThread):
                 self.analysis_done.emit([], {})
                 return
 
+            self.cache_hits = sum(getattr(track, "analysis_origin", "") == "cache"
+                                  for track in analyzed_tracks)
+            self.new_analyses = len(analyzed_tracks) - self.cache_hits
+            logger.info("Bibliothekslauf: policy=%s gefunden=%d geladen=%d cache=%d neu=%d fehlend=%d",
+                        self.cache_policy, total_files, len(analyzed_tracks), self.cache_hits,
+                        self.new_analyses, total_files - len(analyzed_tracks))
             logger.info(f"Feature extraction complete: {len(analyzed_tracks)} tracks successfully analyzed.")
             self._report_rekordbox_coverage(analyzed_tracks)
             self.phase_changed.emit(1, "completed")
@@ -722,30 +742,26 @@ class PlaylistGenerationWorker(QThread):
             return
         try:
             from hpg_core.playlist import generate_playlist_result
+            from .playlist_progress import OrderProgress
+
+            progress = OrderProgress(self.selection_progress.emit, self.isInterruptionRequested)
 
             tracks_snapshot = deepcopy(self.tracks)
+            library = tracks_snapshot
             if self.isInterruptionRequested():
-                return
-            if self.verify_audio and self.selection_length:
-                from .verified_playlist import generate_verified_set
-                result = generate_verified_set(
-                    tracks_snapshot, self.selection_length, self.bpm_tolerance,
-                    self.scoring_context, self.candidate_choice_snapshot,
-                    self.isInterruptionRequested, self.selection_history, self.selection_progress.emit,
-                )
-                if not self.isInterruptionRequested():
-                    self.generation_done.emit(result)
                 return
             if self.selection_length:
                 from .playlist import calculate_compatibility, calculate_transition_objective
                 from .playlist_selection import select_tracks
+                from .pair_candidates import preliminary_ordering
                 context = dict(self.scoring_context, cancel_check=self.isInterruptionRequested,
                                candidate_choice_snapshot=self.candidate_choice_snapshot)
-                tracks_snapshot, self.selection_report = select_tracks(
-                    tracks_snapshot, self.selection_length, self.selection_history,
-                    compatibility=lambda a, b: calculate_compatibility(a, b, self.bpm_tolerance, **context),
-                    transition_score=lambda a, b: calculate_transition_objective(a, b, self.bpm_tolerance, **context),
-                )
+                with preliminary_ordering():
+                    tracks_snapshot, self.selection_report = select_tracks(
+                        tracks_snapshot, self.selection_length, self.selection_history,
+                        compatibility=lambda a, b: calculate_compatibility(a, b, self.bpm_tolerance, **context),
+                        transition_score=lambda a, b: calculate_transition_objective(a, b, self.bpm_tolerance, **context),
+                    )
             result = generate_playlist_result(
                 list(tracks_snapshot),
                 mode=self.mode,
@@ -754,7 +770,26 @@ class PlaylistGenerationWorker(QThread):
                 scoring_context=self.scoring_context,
                 candidate_choice_snapshot=self.candidate_choice_snapshot,
                 cancel_check=self.isInterruptionRequested,
+                order_progress=progress.update,
+                **({"_order_only": True} if self.verify_audio else {}),
             )
+            from .verified_playlist import generate_verified_set, transitions_fit
+            preferred = result if isinstance(result, tuple) else result.tracks
+            if isinstance(result, tuple) and not preferred:
+                result = generate_playlist_result(
+                    [], mode=self.mode, bpm_tolerance=self.bpm_tolerance,
+                    advanced_params=self.advanced_params, scoring_context=self.scoring_context,
+                    candidate_choice_snapshot=self.candidate_choice_snapshot,
+                    cancel_check=self.isInterruptionRequested,
+                )
+            if (self.verify_audio and preferred) or (not self.verify_audio and not transitions_fit(result)):
+                progress.update(())
+                result = generate_verified_set(
+                    library, len(preferred), self.bpm_tolerance, self.scoring_context,
+                    self.candidate_choice_snapshot, self.isInterruptionRequested,
+                    self.selection_history, self.selection_progress.emit, mode=self.mode,
+                    render_audio=self.verify_audio, preferred=preferred,
+                )
         except InterruptedError:
             return
         except Exception as exc:

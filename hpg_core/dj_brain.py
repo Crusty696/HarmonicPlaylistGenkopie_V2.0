@@ -537,6 +537,7 @@ class DJRecommendation:
 def generate_dj_recommendation(
   track_a: Track,
   track_b: Track,
+  *, mix_points: tuple[float, float] | None = None,
 ) -> DJRecommendation:
   """
   Erzeugt eine erweiterte DJ-Empfehlung fuer die Transition von Track A nach Track B.
@@ -582,7 +583,9 @@ def generate_dj_recommendation(
     eq_advice = _get_cross_genre_eq(genre_a, genre_b)
 
   # Paarspezifische Mix-Punkte: Overlap zwischen Outro(A) und Intro(B) abstimmen
-  adjusted_mix_out_a, adjusted_mix_in_b = calculate_paired_mix_points(track_a, track_b)
+  adjusted_mix_out_a, adjusted_mix_in_b = (
+    calculate_paired_mix_points(track_a, track_b) if mix_points is None else mix_points
+  )
   overlap_seconds = 0.0
   if adjusted_mix_out_a >= 0.0 and adjusted_mix_in_b >= 0.0:
     overlap_seconds = max(0.0, track_a.duration - adjusted_mix_out_a)

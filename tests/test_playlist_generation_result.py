@@ -358,7 +358,7 @@ def test_dj_hinweise_beschreiben_den_aktiven_kandidaten(monkeypatch, entrypoint)
         transition_bars=24, outgoing_section="outro", incoming_section="intro",
         structure_note="Ideal: Outro in Intro mixen",
     )
-    monkeypatch.setattr(pl, "generate_dj_recommendation", lambda *a: stale)
+    monkeypatch.setattr(pl, "generate_dj_recommendation", lambda *a, **kw: stale)
     if entrypoint == "result":
         result = pl.generate_playlist_result(tracks, "Warm-Up", 2.0)
         rec = pl.legacy_transition_recommendations(result)[0]
@@ -446,6 +446,7 @@ def test_result_rankt_jede_feste_kante_einmal_und_friert_legacy_ab(monkeypatch):
     choice_key = candidate_choices.schluessel("a.wav", "b.wav")
     choice_calls = 0
     rank_calls = []
+    rank_phases = []
 
     def choices():
         nonlocal choice_calls
@@ -454,6 +455,7 @@ def test_result_rankt_jede_feste_kante_einmal_und_friert_legacy_ab(monkeypatch):
 
     def rank(a, b, **kwargs):
         rank_calls.append((a.filePath, b.filePath, kwargs["wahl"]))
+        rank_phases.append(pc.audio_validation_deferred())
         index = len(rank_calls)
         return [
             _candidate(
@@ -482,10 +484,13 @@ def test_result_rankt_jede_feste_kante_einmal_und_friert_legacy_ab(monkeypatch):
         ("a.wav", "b.wav", {"marker": "saved"}),
         ("b.wav", "c.wav", {}),
     ]
-    # Die Kettensuche darf Alternativkanten prüfen, jede gerichtete Kante nur einmal.
+    # Jede Kante einmal je Phase; nur die finale Reihenfolge streng mit Audio.
     directed_edges = [(source, target) for source, target, _ in rank_calls]
-    assert len(directed_edges) == len(set(directed_edges))
-    assert len(directed_edges) <= len(tracks) * (len(tracks) - 1)
+    phased_edges = list(zip(directed_edges, rank_phases))
+    assert len(phased_edges) == len(set(phased_edges))
+    assert [edge for edge, deferred in phased_edges if not deferred] == [
+        (a.filePath, b.filePath) for a, b in zip(result.tracks, result.tracks[1:])
+    ]
     assert len(result.boundaries) == len(result.recommendations) == 2
     assert all(boundary.selected is not None for boundary in result.boundaries)
     assert all(recommendation.plan is not None for recommendation in result.recommendations)

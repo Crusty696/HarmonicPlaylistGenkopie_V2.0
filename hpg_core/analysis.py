@@ -3580,7 +3580,6 @@ def _collect_beat_windows(
     return windows
 
 
-@cue_service.track_session
 def _preserve_repair_features(track):
     """Nur Zusatzmessungen eines validierten Cachetreffers quellgebunden erhalten."""
     from copy import deepcopy
@@ -3625,11 +3624,18 @@ def _finalize_analyzed_track(track, *, cache_key, cache_policy,
     )
 
 
+@cue_service.track_session
 def analyze_track(file_path: str, *, cache_policy: str = "reuse",
-                  native_snapshot=None) -> Track | None:
-    """Analyzes one track; ``fresh`` bypasses both track-cache reads and writes."""
-    if type(cache_policy) is not str or cache_policy not in {"reuse", "fresh"}:
-        raise ValueError("cache_policy muss 'reuse' oder 'fresh' sein")
+                  native_snapshot=None, refresh_cached_features: bool = False) -> Track | None:
+    """Reuse saved analysis without inference; optional feature retries require opt-in.
+
+    ``fresh`` bypasses both track-cache reads and writes.
+    ``only`` reads valid current rows without decoding, inference or writes.
+    """
+    if type(cache_policy) is not str or cache_policy not in {"reuse", "fresh", "only"}:
+        raise ValueError("cache_policy muss 'reuse', 'fresh' oder 'only' sein")
+    if type(refresh_cached_features) is not bool:
+        raise ValueError("refresh_cached_features muss Boolean sein")
     if not file_path:
         return None
 
@@ -3651,13 +3657,14 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
         if file_size > SECURITY_MAX_FILE_SIZE:
             logger.warning("Datei wegen Groessenlimit uebersprungen: %s", file_path)
             return None
-        file_duration = _get_file_duration(file_path)
-        if not np.isfinite(file_duration) or file_duration <= 0.0:
-            logger.warning("Datei hat keine gueltige Audiodauer: %s", file_path)
-            return None
-        if file_duration > SECURITY_MAX_TRACK_DURATION:
-            logger.warning("Datei wegen Dauerlimit uebersprungen: %s", file_path)
-            return None
+        if cache_policy != "only":
+            file_duration = _get_file_duration(file_path)
+            if not np.isfinite(file_duration) or file_duration <= 0.0:
+                logger.warning("Datei hat keine gueltige Audiodauer: %s", file_path)
+                return None
+            if file_duration > SECURITY_MAX_TRACK_DURATION:
+                logger.warning("Datei wegen Dauerlimit uebersprungen: %s", file_path)
+                return None
     except OSError as error:
         logger.warning("Datei konnte vor Analyse nicht geprueft werden: %s", error)
         return None
@@ -3704,6 +3711,36 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
         logger.error("Cache-Key konnte nicht sicher erzeugt werden: %s", file_path)
         return None
 
+    if cache_policy == "only":
+        # Der normale Reader kann korrupte Zeilen quarantinisieren. Dieser
+        # Modus oeffnet SQLite ausschliesslich lesend und decodiert kein Audio.
+        import sqlite3
+        from pathlib import Path
+        from . import caching
+        from .ai_models.native_track_beats import needs_refiner_repair
+        try:
+            connection = sqlite3.connect(
+                Path(caching.CACHE_FILE).resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                row = connection.execute(
+                    "SELECT data FROM cache WHERE key = ? AND version = ?",
+                    (cache_key, caching.CACHE_VERSION),
+                ).fetchone()
+            finally:
+                connection.close()
+            if row is None:
+                return None
+            track = caching.dict_to_track(json.loads(row[0]))
+            if (generate_cache_key(file_path, track.rekordbox_signature) != cache_key
+                    or track.analysis_mode not in VALID_ANALYSIS_MODES
+                    or needs_refiner_repair(track.native_beat_analysis)):
+                return None
+            track.analysis_origin = "cache"
+            return track
+        except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, OverflowError) as error:
+            logger.warning("Nur-Cache-Lesen fehlgeschlagen: %s", error)
+            return None
+
     cached_track = None
     migrated_core = False
     if cache_policy == "reuse":
@@ -3733,9 +3770,10 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
                 logger.warning('Migrierte Kernanalyse konnte nicht gespeichert werden: %s', os.path.basename(file_path))
             from .ai_models.deep_feature_runtime import attach as attach_deep_features
             from .ai_models.deep_features import needs_refresh as deep_features_need_refresh
-            if deep_features_need_refresh(cached_track):
-                # Fehlgeschlagene/veraltete Zusatzmerkmale gezielt erneuern.
-                # Die erfolgreiche Basisanalyse bleibt dabei Cachetreffer.
+            if refresh_cached_features and deep_features_need_refresh(cached_track):
+                # Playlist-Erstellung liest gespeicherte Ergebnisse. Fehlende
+                # Zusatzmerkmale nach Timeouts duerfen nicht bei jedem Lauf
+                # erneut minutenlange Modellinferenz ausloesen.
                 try:
                     attach_deep_features(cached_track)
                     if not cache_track(cache_key, cached_track):
