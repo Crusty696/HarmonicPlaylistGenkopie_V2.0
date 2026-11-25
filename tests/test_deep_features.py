@@ -21,6 +21,21 @@ def test_rekordbox_artifacts_follow_shared_install_root(monkeypatch, tmp_path):
     )
 
 
+def test_deep_features_default_to_opt_in_when_env_unset(monkeypatch):
+    from hpg_core import config
+
+    monkeypatch.delenv('HPG_STEMS', raising=False)
+    monkeypatch.delenv('HPG_EMBEDDINGS', raising=False)
+    monkeypatch.setenv('HPG_NATIVE_BEAT', '0')
+    monkeypatch.setenv('HPG_NATIVE_PHRASE', '0')
+
+    settings = features.config()
+
+    assert settings['stems_enabled'] is False
+    assert settings['embedding_enabled'] is False
+    assert config.analysis_timeout_seconds(1) == 180.
+
+
 @pytest.mark.parametrize('duration,expected', [
     (29., 30.), (600., 36.), (7200., 180.),
 ])

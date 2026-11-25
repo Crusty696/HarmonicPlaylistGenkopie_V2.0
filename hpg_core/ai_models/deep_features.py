@@ -77,11 +77,12 @@ def config():
         umap_norm_before=str(embed_root/'norm_before_umap.onnx'),
         umap_model=str(embed_root/'umap_embedder.onnx'),
         umap_norm_after=str(embed_root/'norm_after_umap.onnx'),
-        # Die beauftragten Zusatzanalysen laufen standardmaessig mit; ihre
-        # unkalibrierten Werte bleiben diagnostisch und veraendern das Scoring
-        # erst bei einer ausdruecklich gesetzten Ablationsgewichtung.
-        prefer_directml=True, stems_enabled=os.environ.get('HPG_STEMS', '1') == '1',
-        embedding_enabled=os.environ.get('HPG_EMBEDDINGS', '1') == '1')
+        # Die Zusatzanalysen sind standardmaessig opt-in (HPG_STEMS=1 /
+        # HPG_EMBEDDINGS=1); ihre unkalibrierten Werte bleiben diagnostisch und
+        # veraendern das Scoring erst bei einer ausdruecklich gesetzten
+        # Ablationsgewichtung.
+        prefer_directml=True, stems_enabled=os.environ.get('HPG_STEMS', '0') == '1',
+        embedding_enabled=os.environ.get('HPG_EMBEDDINGS', '0') == '1')
 
 
 def _digest(path):

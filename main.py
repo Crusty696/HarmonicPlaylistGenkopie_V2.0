@@ -7160,7 +7160,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         # Speichere die analysierten Roh-Tracks
         self.analyzed_raw_tracks = playlist
 
-        if getattr(source_worker, "prepare_only", False):
+        if getattr(source_worker, "prepare_only", False) is True:
             missing = source_worker.scan_count - len(playlist)
             message = (f"Bibliothek: {len(playlist)}/{source_worker.scan_count} Titel bereit; "
                        f"{source_worker.cache_hits} aus Cache, "
