@@ -327,7 +327,10 @@ def handle_models(payload):
     if header.get('job') != 'beat':
         return handle_cue(payload)
     from .beat_predictor import infer_beat_activations, UnsupportedBeatModel, BeatModelUnavailable
+    from . import native_beat_decoder
     from .native_beat_decoder import decode_beat_activations
+    from .native_phrase_worker import EXE, SHA256, NativeContractError
+    from .rekordbox_runtime import pinned_native_exe_available
     config = header.get('config')
     if (type(config) is not dict
             or set(config) != {'samplecnn_path', 'cue_model_path', 'prefer_directml', 'beat_model7_path', 'beat_model8_path'}
@@ -335,6 +338,17 @@ def handle_models(payload):
             or type(config['prefer_directml']) is not bool):
         raise ValueError('Invalid beat owner configuration')
     duration = len(audio) / header['sample_rate']
+    if (getattr(infer_beat_activations, '__module__', '') == 'hpg_core.ai_models.beat_predictor'
+            and getattr(decode_beat_activations, '__module__', '') == 'hpg_core.ai_models.native_beat_decoder'
+            and getattr(native_beat_decoder.decode, '__module__', '') == 'hpg_core.ai_models.native_beat_worker'
+            and Path(config['beat_model7_path']).is_dir()
+            and Path(config['beat_model8_path']).is_dir()
+            and not pinned_native_exe_available(EXE, SHA256)):
+        window = _beat_failure_window(
+            header['window_start_s'], duration, 'unsupported_model', 'unsupported_rekordbox_executable'
+        )
+        _validate_beat_window(window)
+        return _json(window)
     window = _beat_failure_window(header['window_start_s'], duration, 'model_error', 'not_evaluated')
     for index, model_id in enumerate(('model7', 'model8')):
         try:
@@ -347,7 +361,7 @@ def handle_models(payload):
                 decoded['first_downbeat'] += header['window_start_s']
             result = _beat_result(model_id, decoded['status'], decoded['reason'] or None)
             result.update(model_hashes=inference['metadata']['model_hashes'], decoder=decoded)
-        except UnsupportedBeatModel as error:
+        except (UnsupportedBeatModel, NativeContractError) as error:
             result = _beat_result(model_id, 'unsupported_model', type(error).__name__)
         except BeatModelUnavailable as error:
             cause = error

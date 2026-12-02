@@ -49,7 +49,12 @@ def _finite_number(value):
 
 
 def enabled():
-    return os.environ.get('HPG_NATIVE_BEAT', '1') != '0'
+    configured = os.environ.get('HPG_NATIVE_BEAT')
+    if configured is not None:
+        return configured != '0'
+    from .native_phrase_worker import EXE
+    from .rekordbox_runtime import pinned_native_exe_available
+    return pinned_native_exe_available(EXE, SHA256)
 
 
 def has_verified_grid(track):

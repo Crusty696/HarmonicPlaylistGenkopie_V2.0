@@ -74,8 +74,12 @@ def _normalize_grid_origin(times, positions, *, bpm):
 
 
 def enabled():
-    """Nativer Pfad für die gepinnte EXE; explizit mit 0 abschaltbar."""
-    return os.environ.get('HPG_NATIVE_PHRASE', '1') == '1'
+    """Nativer Pfad für die gepinnte EXE; bei neuerer/fehlender EXE automatisch aus."""
+    configured = os.environ.get('HPG_NATIVE_PHRASE')
+    if configured is not None:
+        return configured == '1'
+    from .rekordbox_runtime import pinned_native_exe_available
+    return pinned_native_exe_available(EXE, SHA256)
 
 
 def identity():
