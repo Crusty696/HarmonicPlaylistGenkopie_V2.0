@@ -742,7 +742,7 @@ class PlaylistGenerationWorker(QThread):
             return
         try:
             from hpg_core.playlist import generate_playlist_result
-            from .playlist_progress import OrderProgress
+            from .playlist_results import OrderProgress
 
             progress = OrderProgress(self.selection_progress.emit, self.isInterruptionRequested)
 

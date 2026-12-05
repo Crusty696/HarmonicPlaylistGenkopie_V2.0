@@ -72,7 +72,7 @@ def _binding_content_projection(binding):
         "cache": binding["cache"],
         "build": {
             "scheme": binding["build"]["scheme"],
-            "files": binding["build"]["files"],
+            "files": "$ALGORITHM_BUILD_FILES",
             "sha256": "$ALGORITHM_BUILD_SHA256",
         },
         "seed": binding["seed"],
@@ -120,6 +120,7 @@ def _ram_audit_receipt_content_projection(receipt):
     source_ids = {path: f"$SOURCE_{index + 1}" for index, path in enumerate(source_paths)}
     manifest = json.loads(receipt["manifest_text"])
     manifest["algorithm_build"]["sha256"] = "$ALGORITHM_BUILD_SHA256"
+    manifest["algorithm_build"]["files"] = "$ALGORITHM_BUILD_FILES"
     for pair in manifest["pairs"]:
         pair["track_a"] = source_ids[pair["track_a"]]
         pair["track_b"] = source_ids[pair["track_b"]]

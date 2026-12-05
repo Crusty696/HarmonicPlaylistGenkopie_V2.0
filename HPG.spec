@@ -137,6 +137,8 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[],
+    # Numba braucht echte Quelldateien fuer die JIT-Cache-Lokatoren von librosa.
+    module_collection_mode={'librosa': 'py'},
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,

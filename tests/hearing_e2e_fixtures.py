@@ -84,10 +84,11 @@ def producer_fixture(root, *, count=64):
             track.beatgrid_windows_checked, track.beatgrid_max_phase_error_ms = 3, 0.
             track.analysis_mode, track.outro_covered = "librosa_full_or_tail", True
             track.energy = 70
+            outro_start = 48. if side == "a" else 64.
             track.sections = [
                 {"label": "intro", "start_time": 0., "end_time": 8., "avg_energy": 30},
-                {"label": "main", "start_time": 8., "end_time": 48., "avg_energy": 70},
-                {"label": "outro", "start_time": 48., "end_time": 120., "avg_energy": 30},
+                {"label": "main", "start_time": 8., "end_time": outro_start, "avg_energy": 70},
+                {"label": "outro", "start_time": outro_start, "end_time": 120., "avg_energy": 30},
             ]
             for section in track.sections:
                 section.update(start_bar=int(section["start_time"] / 2),

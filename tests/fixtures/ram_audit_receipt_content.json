@@ -10,5 +10,5 @@
     "replay_spec_sha256/source_spec_sha256": "path-bound spec digests normalized; validate_ram_receipt enforces their equality against exact source specs",
     "PCM hash/format, lags, audit state, manifest semantics and stable bindings": "exact"
   },
-  "sha256": "3da481f24aca7060cd6fcbf3ff8cbf3fe64bfbd55c89cc94b5da38d683a7011a"
+  "sha256": "78614023a39f2d1b20beeb3a7a64680cb08ce83efcf5c478289f05d0b2b3cf5d"
 }

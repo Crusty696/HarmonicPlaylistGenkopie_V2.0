@@ -709,6 +709,15 @@ def _outro_deckel(track_a: Track, out_a: MixCandidate) -> float:
     return _get_outro_start_from_sections(track_a.sections, float(track_a.duration))
 
 
+def _effective_overlap_sec(bars: int, spb: float, out_t: float, deckel: float) -> float:
+    """Klemmt Rundungsueberhang innerhalb QUANTIZE_TOLERANCE_SEC exakt auf den Outro-Deckel."""
+    raw = bars * spb
+    limit = deckel - out_t
+    if limit > 0.0 and limit < raw <= limit + QUANTIZE_TOLERANCE_SEC:
+        return limit
+    return raw
+
+
 def _gate_gruende_basis(track_a: Track, track_b: Track, out_a: MixCandidate,
                         in_b: MixCandidate) -> list[str]:
     """Blenden-unabhaengige Gate-Gruende einer Kombination (einmal je (out, in))."""
@@ -778,12 +787,13 @@ def _blenden_gate(track_a: Track, out_a: MixCandidate, blend_bars: int, deckel: 
     return out_a.t + overlap > deckel + QUANTIZE_TOLERANCE_SEC
 
 
-def _blende_passt_in_b(track_b: Track, in_b: MixCandidate, blend_bars: int, spb_a: float) -> bool:
-    """Die Blende laeuft ab in_b in Track B; sie muss vor dem Trackende von B
-    enden (Renderer/Playlist-Clamp: Rest von B = duration_b - in_b). Ohne
+def _blende_passt_in_b(track_b: Track, in_b: MixCandidate, overlap_sec: float,
+                       source_b_rate: float) -> bool:
+    """Die Blende laeuft ab in_b in Track B; ihr Quellfenster (effektive
+    Renderdauer x Stretch-Rate) muss vor dem Trackende von B enden. Ohne
     dieses Gate kuerzt der Playlist-Clamp die Blende still (gemessen 2026-08-22:
     27 von 220 Paaren)."""
-    return in_b.t + blend_bars * spb_a <= float(track_b.duration) + QUANTIZE_TOLERANCE_SEC
+    return in_b.t + overlap_sec * source_b_rate <= float(track_b.duration) + QUANTIZE_TOLERANCE_SEC
 
 
 def pair_gate_reasons(track_a: Track, track_b: Track, out_a: MixCandidate,
@@ -799,10 +809,14 @@ def pair_gate_reasons(track_a: Track, track_b: Track, out_a: MixCandidate,
     ]
     if _blenden_gate(track_a, out_a, blend_bars):
         reasons.append("blende_im_outro")
-    if not _blende_passt_in_b(track_b, in_b, blend_bars, seconds_per_bar(track_a.bpm)):
-        reasons.append("blende_ueber_b_ende")
     _, relation = effective_bpm_diff(track_a.bpm, track_b.bpm)
-    rendered_overlap = blend_bars * seconds_per_bar(track_a.bpm)
+    deckel_a = _outro_deckel(track_a, out_a)
+    rendered_overlap = _effective_overlap_sec(
+        blend_bars, seconds_per_bar(track_a.bpm), out_a.t, deckel_a,
+    )
+    if not _blende_passt_in_b(track_b, in_b, rendered_overlap,
+                              _renderer_source_b_rate(track_a.bpm, track_b.bpm, relation)):
+        reasons.append("blende_ueber_b_ende")
     source_b_duration = rendered_overlap * _renderer_source_b_rate(
         track_a.bpm, track_b.bpm, relation,
     )
@@ -1109,7 +1123,9 @@ def score_pair(track_a: Track, track_b: Track, out_a: MixCandidate, in_b: MixCan
     flags = {"half_double": rel != "direct", "bass_swap_pflicht": False,
              "lange_blende_erlaubt": False,
              "benannter_cue": _ist_benannter_cue(track_a, out_a, "out") or _ist_benannter_cue(track_b, in_b, "in")}
-    overlap_sec = blend_bars * seconds_per_bar(track_a.bpm)
+    overlap_sec = _effective_overlap_sec(
+        blend_bars, seconds_per_bar(track_a.bpm), out_a.t, _outro_deckel(track_a, out_a),
+    )
     source_b_rate = _renderer_source_b_rate(track_a.bpm, track_b.bpm, rel)
     additional = _optionale_pair_diagnostics(
         track_a, track_b, out_a.t, in_b.t, blend_bars,
@@ -1495,18 +1511,20 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
             bars_ok = [
                 b for b in bars_liste
                 if math.isfinite(b * spb)
-                and 0.0 < b * spb <= MAX_TRANSITION_OVERLAP_SECONDS
-                and _within_mix_region(regions_a, o.t, o.t + b * spb)
+                and 0.0 < _effective_overlap_sec(b, spb, o.t, deckel) <= MAX_TRANSITION_OVERLAP_SECONDS
+                and _within_mix_region(regions_a, o.t, o.t + _effective_overlap_sec(b, spb, o.t, deckel))
                 and _within_mix_region(regions_b, *_incoming_mix_envelope(
-                    track_a.bpm, track_b.bpm, rel, i.t, b * spb))
+                    track_a.bpm, track_b.bpm, rel, i.t, _effective_overlap_sec(b, spb, o.t, deckel)))
                 and not _blenden_gate(track_a, o, b, deckel)
-                and _blende_passt_in_b(track_b, i, b, spb)
+                and _blende_passt_in_b(
+                    track_b, i, _effective_overlap_sec(b, spb, o.t, deckel),
+                    _renderer_source_b_rate(track_a.bpm, track_b.bpm, rel))
             ]
             native_bars = [b for b in bars_ok
-                           if native_supported(track_a, o.t, b * spb)
+                           if native_supported(track_a, o.t, _effective_overlap_sec(b, spb, o.t, deckel))
                            and native_supported(
                                track_b, i.t,
-                               b * spb * _renderer_source_b_rate(track_a.bpm, track_b.bpm, rel),
+                               _effective_overlap_sec(b, spb, o.t, deckel) * _renderer_source_b_rate(track_a.bpm, track_b.bpm, rel),
                            )]
             if len(native_bars) < len(bars_ok) and gate_rejections is not None:
                 gate_rejections.add("native_beat_gap")
@@ -1519,6 +1537,7 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
                 allow_experimental=allow_experimental, tolerances=tolerances,
                 bass_swap_geplant=bass_swap_geplant)
             for bars in bars_ok:
+                overlap_sec = _effective_overlap_sec(bars, spb, o.t, deckel)
                 # Ohne explizite Ablation bleibt der Score laengenunabhaengig;
                 # Fenstermerkmale und Bass-Swap-Hinweise folgen jeder Laenge.
                 variant_flags = dict(flags)
@@ -1538,7 +1557,7 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
                     variant_flags.pop('deep_features', None)
                     additional = _optionale_pair_diagnostics(
                         track_a, track_b, o.t, i.t, bars,
-                        overlap_sec=bars * spb,
+                        overlap_sec=overlap_sec,
                         source_b_rate=_renderer_source_b_rate(track_a.bpm, track_b.bpm, rel),
                     )
                     if additional:
@@ -1551,7 +1570,7 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
                 o_k.section_label, i_k.section_label = out_section_label, in_section_label
                 paare.append(PairCandidate(
                     out_a=o_k, in_b=i_k,
-                    blend_bars=bars, overlap_sec=bars * spb, score=variant_score,
+                    blend_bars=bars, overlap_sec=overlap_sec, score=variant_score,
                     teilwerte=dict(variant_teil), flags=variant_flags,
                     begruendung=begruendung_aus_teilwerten(variant_teil, variant_flags, bars),
                     bpm_relation=rel))

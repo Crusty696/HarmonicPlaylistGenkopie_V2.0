@@ -149,6 +149,7 @@ from PyQt6.QtWidgets import (
     QSpinBox,
     QInputDialog,
     QDialog,
+    QMenu,
 )
 from PyQt6.QtCore import (
     Qt,
@@ -217,6 +218,7 @@ from hpg_core.theme import (
     TRANSITION_TYPE_LABELS,
     TRANSITION_TYPE_DESCRIPTIONS,
     TRANSITION_SCORE_TEXT,
+    MIN_PASSEND_PERCENT,
     score_color,
     transition_score_style,
     html_style_block,
@@ -3314,6 +3316,7 @@ class MixTipsPanel(QWidget):
     preview_state_changed = pyqtSignal(bool)
     # Nutzerwahl: (Paarindex, laufstabiler Candidate-Key). Rang ist nur Anzeige.
     candidate_chosen = pyqtSignal(int, object)
+    repair_requested = pyqtSignal(int, str)
     reserve_ready = pyqtSignal(object)
     transition_rating_requested = pyqtSignal(object, object)
 
@@ -3323,6 +3326,7 @@ class MixTipsPanel(QWidget):
         self._playlist_for_tips = []
         # Mappings: Paarindex → Karte/Preview/Schaltflaeche
         self._card_layouts: dict[int, QVBoxLayout] = {}
+        self._repair_buttons: list[QPushButton] = []
         self._preview_widgets: dict[int, TransitionPreviewWidget] = {}
         self._preview_buttons: dict[int, QPushButton] = {}
         self._preview_transitions = {}
@@ -3388,6 +3392,7 @@ class MixTipsPanel(QWidget):
         self._clear_layout(self.container_layout)
         # Karten-Layout-Referenzen zuruecksetzen (neue Karten werden gleich angelegt)
         self._card_layouts = {}
+        self._repair_buttons = []
         self._kandidaten_tabellen = {}
 
         empfehlungen_nach_index = {
@@ -3433,6 +3438,7 @@ class MixTipsPanel(QWidget):
                     f"border: 2px solid {COLORS['accent_danger']}; }}"
                 )
                 self.container_layout.addWidget(label)
+                self._add_repair_button(self.container_layout, card_index)
                 continue
 
             ausfuehrbar = getattr(rec, "plan", None) is not None
@@ -3502,6 +3508,8 @@ class MixTipsPanel(QWidget):
                 f"padding: 5px 8px; }}"
             )
             card_layout.addWidget(summary)
+            if not ausfuehrbar or sichtbarer_score < MIN_PASSEND_PERCENT:
+                self._add_repair_button(card_layout, card_index)
 
             # Transition-Typ Badge
             t_type = getattr(rec, "transition_type", "blend") if ausfuehrbar else ""
@@ -3709,11 +3717,29 @@ class MixTipsPanel(QWidget):
         )
         return tabelle
 
+    def _add_repair_button(self, layout, index):
+        if self._generation_result is None or index >= len(self._generation_result.tracks) - 1:
+            return
+        from hpg_core.ui.transition_repair import REPAIR_ACTIONS
+
+        button = QPushButton("Übergang reparieren")
+        menu = QMenu(button)
+        for action, title in REPAIR_ACTIONS.items():
+            menu.addAction(title).triggered.connect(
+                lambda checked=False, choice=action: self.repair_requested.emit(index, choice)
+            )
+        button.setMenu(menu)
+        button.setEnabled(self._candidate_choices_enabled)
+        self._repair_buttons.append(button)
+        layout.addWidget(button)
+
     def set_candidate_choices_enabled(self, enabled: bool) -> None:
         """Sperrt Kandidatenwahl sichtbar; Handler bleibt zusaetzlich fail-closed."""
         self._candidate_choices_enabled = bool(enabled)
         for tabelle in self._kandidaten_tabellen.values():
             tabelle.setEnabled(self._candidate_choices_enabled)
+        for button in self._repair_buttons:
+            button.setEnabled(self._candidate_choices_enabled)
 
     def _on_kandidat_gewaehlt(self, card_index: int, tabelle: QTableWidget) -> None:
         if self._tabelle_fuellt or not self._candidate_choices_enabled:
@@ -6461,6 +6487,17 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self.toolbar.set_generate_enabled(True)
         self.status_bar.hide_progress()
         self.status_bar.set_status(status)
+        if getattr(self, "_exit_when_done", False) is True:
+            self._exit_when_done = False
+            self._exit_code = {RunState.SUCCESS: 0, RunState.PARTIAL: 2}.get(state, 1)
+            QTimer.singleShot(0, self._close_and_exit)
+
+    def _close_and_exit(self):
+        """Beendet unbeaufsichtigte Wartungslaeufe, sobald alle Worker ruhen."""
+        if self.close():
+            QApplication.exit(self._exit_code)
+        else:
+            QTimer.singleShot(100, self._close_and_exit)
 
     def select_folder(self):
         folder_path = QFileDialog.getExistingDirectory(self, "Musikordner auswählen")
@@ -7313,6 +7350,35 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             return tuple(MainWindow._tuple_key(item) for item in value)
         return value
 
+    def _on_transition_repair_requested(self, index: int, action: str) -> None:
+        from hpg_core.ui.transition_repair import TransitionRepairDialog
+
+        base = self.current_generation_result
+        if self._close_pending or self._run_is_active() or base is None:
+            return
+        # Audiopruefung gilt, wenn das aktuelle Set so erzeugt wurde oder die Box jetzt aktiv ist.
+        verify_audio = bool(self.library_panel.verify_audio_box.isChecked()
+                            or (self._run_settings or {}).get("verify_audio"))
+        dialog = TransitionRepairDialog(base, index, action, tuple(self.analyzed_raw_tracks), self,
+                                        verify_audio=verify_audio)
+        try:
+            dialog.worker.start()
+            if (dialog.exec() == QDialog.DialogCode.Accepted
+                    and self.current_generation_result is base and not self._close_pending
+                    and not self._run_is_active()
+                    and dialog.worker.proposal is not None):
+                try:
+                    self._publiziere_generation_result(dialog.worker.proposal)
+                except Exception as error:
+                    QMessageBox.warning(self, "Vorschlag konnte nicht übernommen werden", str(error))
+                else:
+                    self.status_bar.set_status("Vorschlag übernommen.")
+        finally:
+            if dialog.worker.isRunning():
+                dialog.worker.requestInterruption()
+                dialog.worker.wait()
+            dialog.deleteLater()
+
     def _on_candidate_chosen(self, index: int, candidate_key) -> None:
         """Klick in der Kandidatentabelle: Wahl je Paar merken, Uebergaenge neu
         berechnen und verteilen (Preview, Timeline, Export folgen)."""
@@ -7549,9 +7615,16 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                     f"bleibt sichtbar: {exc}"
                 )
                 return
+            from hpg_core.verified_playlist import weak_transition_count
+
+            schwach = weak_transition_count(neues_result)
             self.status_bar.set_status(
                 "Playlist umsortiert; Mixpunkte, Vorschau, Zeitlinie und Export "
                 "wurden aus demselben Result aktualisiert."
+                + (
+                    f" Warnung: {schwach} Übergänge sind ungeplant oder zu schwach."
+                    if schwach else ""
+                )
             )
             return
 
@@ -8003,9 +8076,13 @@ if __name__ == "__main__":
     # Wartung nutzt denselben App-Worker, ohne gespeicherte Ordnerwahl,
     # Strategie oder andere Bedienwerte fuer diesen Lauf umzuschreiben.
     if len(sys.argv) >= 2 and sys.argv[1] in {"--prepare-library", "--verify-library-cache"}:
-        library_folders = tuple(sys.argv[2:])
+        library_folders = tuple(arg for arg in sys.argv[2:] if arg != "--exit-when-done")
         if not library_folders or not all(os.path.isdir(path) for path in library_folders):
             raise SystemExit("Bibliotheksordner fehlen oder sind nicht erreichbar")
+        if "--exit-when-done" in sys.argv[2:]:
+            window._exit_when_done = True
+            # Nur _close_and_exit beendet die Schleife, damit der Exitcode erhalten bleibt.
+            app.setQuitOnLastWindowClosed(False)
         library_policy = "only" if sys.argv[1] == "--verify-library-cache" else "reuse"
         QTimer.singleShot(0, lambda: window.start_analysis(
             cache_policy=library_policy, _library_folders=library_folders))

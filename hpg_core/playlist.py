@@ -1189,7 +1189,16 @@ def _clamp_transition_overlap(
         if current.duration > 0:
             limits.append(max(0.0, float(current.duration) - current_mix_out))
         if upcoming.duration > 0:
-            limits.append(max(0.0, float(upcoming.duration) - next_mix_in))
+            # Rest von B sind Quellsekunden; der Overlap zaehlt Rendersekunden.
+            from .pair_candidates import _renderer_source_b_rate, effective_bpm_diff
+
+            bpm_a, bpm_b = float(current.bpm or 0.0), float(upcoming.bpm or 0.0)
+            rate = 1.0
+            if bpm_a > 0.0 and bpm_b > 0.0:
+                rate = _renderer_source_b_rate(
+                    bpm_a, bpm_b, effective_bpm_diff(bpm_a, bpm_b)[1]
+                )
+            limits.append(max(0.0, float(upcoming.duration) - next_mix_in) / rate)
         outro_limit = _outro_overlap_limit(current, current_mix_out)
         if outro_limit is not None:
             limits.append(outro_limit)

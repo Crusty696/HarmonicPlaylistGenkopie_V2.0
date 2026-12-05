@@ -17,6 +17,7 @@ class ResultPublicationMixin:
         playlist_panel.reorder_failed.connect(self._on_playlist_reorder_failed)
         mix_tips_panel.preview_state_changed.connect(self._on_preview_state_changed)
         mix_tips_panel.candidate_chosen.connect(self._on_candidate_chosen)
+        mix_tips_panel.repair_requested.connect(self._on_transition_repair_requested)
         mix_tips_panel.reserve_ready.connect(self._on_render_reserve_ready)
         mix_tips_panel.transition_rating_requested.connect(self._rate_transition_preview)
 
@@ -31,6 +32,7 @@ class ResultPublicationMixin:
             (playlist_panel.reorder_failed, self._on_playlist_reorder_failed),
             (mix_tips_panel.preview_state_changed, self._on_preview_state_changed),
             (mix_tips_panel.candidate_chosen, self._on_candidate_chosen),
+            (mix_tips_panel.repair_requested, self._on_transition_repair_requested),
             (mix_tips_panel.reserve_ready, self._on_render_reserve_ready),
             (mix_tips_panel.transition_rating_requested, self._rate_transition_preview),
         )
@@ -73,9 +75,9 @@ class ResultPublicationMixin:
                 generation_result=generation_result,
             )
             playlist_panel.restore_view_from(self.playlist_panel)
+            mix_tips_panel._generation_result = generation_result
             mix_tips_panel.set_recommendations(transition_plan, playlist)
             mix_tips_panel.setup_transition_previews(transition_plan)
-            mix_tips_panel._generation_result = generation_result
             timeline_panel.set_timeline(
                 playlist, transition_plan, scoring_context
             )
@@ -245,9 +247,6 @@ class ResultPublicationMixin:
         """Publiziert genau einen vollstaendigen Result-Zustand atomar."""
         from hpg_core.playlist import legacy_transition_recommendations
 
-        from hpg_core.verified_playlist import transitions_fit
-        if not transitions_fit(result):
-            raise ValueError("Dieses Set enthält ungeplante oder zu schwache Übergänge. Bitte neu generieren.")
         playlist = list(result.tracks)
         quality = result.quality_dict()
         context = result.scoring_context_dict()

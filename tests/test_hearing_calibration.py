@@ -37,6 +37,7 @@ def _normalize_single_proposal_for_golden(proposal, snapshot_root):
     normalized = json.loads(json.dumps(proposal, allow_nan=False))
     normalized["binding"]["set_path"] = "$SET_ROOT"
     normalized["binding"]["build"]["sha256"] = "$ALGORITHM_BUILD_SHA256"
+    normalized["binding"]["build"]["files"] = "$ALGORITHM_BUILD_FILES"
     normalized["output"] = normalized["output"].replace(str(snapshot_root), "$SNAPSHOT_ROOT")
     normalized["proposal_sha256"] = _digest(
         {key: value for key, value in normalized.items() if key != "proposal_sha256"}

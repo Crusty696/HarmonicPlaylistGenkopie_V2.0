@@ -63,10 +63,12 @@ def make_track(**overrides) -> Track:
   ):
     grid = (60.0 / float(track.bpm)) * 4 * int(track.phrase_unit or 8)
     if "sections" not in overrides:
+      intro_end_sec = min(2 * grid, 0.25 * float(track.duration))
+      outro_start_sec = min(14 * grid, max(intro_end_sec + grid, float(track.duration) - grid))
       track.sections = [
-        {"label": "intro", "start_time": 0.0, "end_time": 2 * grid, "avg_energy": 30},
-        {"label": "main", "start_time": 2 * grid, "end_time": 14 * grid, "avg_energy": track.energy},
-        {"label": "outro", "start_time": 14 * grid, "end_time": track.duration, "avg_energy": 30},
+        {"label": "intro", "start_time": 0.0, "end_time": intro_end_sec, "avg_energy": 30},
+        {"label": "main", "start_time": intro_end_sec, "end_time": outro_start_sec, "avg_energy": track.energy},
+        {"label": "outro", "start_time": outro_start_sec, "end_time": track.duration, "avg_energy": 30},
       ]
     if "outro_covered" not in overrides:
       track.outro_covered = True

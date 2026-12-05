@@ -5,7 +5,7 @@ import pytest
 
 from hpg_core import playlist
 from hpg_core.models import Track
-from hpg_core.playlist_progress import OrderProgress
+from hpg_core.playlist_results import OrderProgress
 
 
 def tracks(count):

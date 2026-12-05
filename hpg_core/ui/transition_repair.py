@@ -1,0 +1,90 @@
+"""On-demand transition search with explicit acceptance of the proposal."""
+
+from PyQt6.QtCore import Qt, QThread
+from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QPlainTextEdit, QVBoxLayout
+
+from ..verified_playlist import propose_transition_repair
+
+
+REPAIR_ACTIONS = {
+    "insert": "Passenden Track einfügen",
+    "reorder": "Ab hier neu sortieren",
+    "replace": "Ab hier neu sortieren und Titel austauschen",
+}
+
+
+class TransitionRepairWorker(QThread):
+    def __init__(self, base, index, action, library, parent, verify_audio=False):
+        super().__init__(parent)
+        self.arguments = base, index, action, library
+        self.verify_audio = verify_audio
+        self.proposal = None
+        self.error = ""
+
+    def run(self):
+        try:
+            self.proposal = propose_transition_repair(
+                *self.arguments, self.isInterruptionRequested, verify_audio=self.verify_audio)
+        except InterruptedError:
+            return
+        except Exception as error:
+            self.error = str(error)
+
+
+class TransitionRepairDialog(QDialog):
+    def __init__(self, base, index, action, library, parent=None, *, verify_audio=False):
+        super().__init__(parent)
+        self.setWindowTitle(REPAIR_ACTIONS[action])
+        self.resize(620, 420)
+        self.base = base
+        self.action = action
+        self.worker = TransitionRepairWorker(base, index, action, library, self, verify_audio)
+        self.worker.finished.connect(self._search_finished)
+        self.message = QLabel("Passende Übergänge werden gesucht …")
+        self.message.setWordWrap(True)
+        self.message.setTextFormat(Qt.TextFormat.PlainText)
+        self.preview = QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        buttons = QDialogButtonBox()
+        self.apply_button = buttons.addButton("Übernehmen", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.discard_button = buttons.addButton("Abbrechen", QDialogButtonBox.ButtonRole.RejectRole)
+        self.apply_button.setEnabled(False)
+        self.apply_button.setAutoDefault(False)
+        self.discard_button.setDefault(True)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.message)
+        layout.addWidget(self.preview)
+        layout.addWidget(buttons)
+
+    def reject(self):
+        if self.worker.isRunning():
+            self.worker.requestInterruption()
+            self.discard_button.setEnabled(False)
+            self.message.setText("Suche wird abgebrochen …")
+            return
+        super().reject()
+
+    def _search_finished(self):
+        if not self.discard_button.isEnabled():
+            super().reject()
+            return
+        self.discard_button.setText("Verwerfen")
+        proposal = self.worker.proposal
+        if proposal is None:
+            self.message.setText(self.worker.error or "Kein passender Vorschlag gefunden.")
+            return
+        before = {track.track_id for track in self.base.tracks}
+        after = {track.track_id for track in proposal.tracks}
+        added_label = "eingefügt" if self.action == "insert" else "neu im Set"
+        lines = [f"{number}. {track.fileName}"
+                 + (f" ({added_label})" if track.track_id not in before else "")
+                 for number, track in enumerate(proposal.tracks, 1)]
+        removed = [track.fileName for track in self.base.tracks if track.track_id not in after]
+        if removed:
+            lines.extend(("", "Entfernte Titel", *removed))
+        self.preview.setPlainText("\n".join(lines))
+        self.message.setText("Vorgeschlagene Reihenfolge")
+        self.apply_button.setEnabled(True)

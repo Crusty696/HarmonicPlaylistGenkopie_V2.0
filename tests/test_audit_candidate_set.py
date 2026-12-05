@@ -233,7 +233,15 @@ def _normalize_audit_report_for_golden(report: dict) -> dict:
     normalized["cache"]["size"] = "$CACHE_SIZE"
     normalized["cache"]["sha256"] = "$CACHE_SHA256"
     normalized["algorithm_build"]["sha256"] = "$ALGORITHM_BUILD_SHA256"
+    normalized["algorithm_build"]["files"] = "$ALGORITHM_BUILD_FILES"
     return normalized
+
+
+def test_build_fingerprint_zaehlt_alle_core_quellen_und_den_producer():
+    """Die Goldens blenden die Dateizahl aus; ihre Richtigkeit wird hier geprueft."""
+    root = Path(audit.__file__).resolve().parent.parent
+    expected = 1 + len(list(root.glob("hpg_core/**/*.py")))
+    assert audit._algorithm_build_fingerprint()["files"] == expected
 
 
 @pytest.mark.artifact_contract
