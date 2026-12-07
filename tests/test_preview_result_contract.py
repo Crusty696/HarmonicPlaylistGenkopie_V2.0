@@ -5,6 +5,7 @@ import pytest
 from PyQt6.QtCore import QSettings
 from PyQt6.QtWidgets import QPushButton
 import main
+from hpg_core.transition_renderer import BeatSyncError
 
 
 @pytest.fixture
@@ -83,7 +84,7 @@ def test_current_error_is_counted_once_per_signal(window):
 
 
 @pytest.mark.parametrize("exception_type,category,message", [
-    (main.BeatSyncError, "transition_render_rejected", "Vorschau abgelehnt: Testfehler"),
+    (BeatSyncError, "transition_render_rejected", "Vorschau abgelehnt: Testfehler"),
     (RuntimeError, "transition_render_crash", "Format-Absturz (Datei beschaedigt)"),
 ])
 def test_worker_exception_dispatch(qtbot, tmp_path, monkeypatch,

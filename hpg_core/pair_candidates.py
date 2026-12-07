@@ -315,15 +315,6 @@ class CandidateSnapshot:
             in_schemas=in_schemas,
         )
 
-    @classmethod
-    def from_candidate(
-        cls, kandidat: PairCandidate, *, original_ordinal: int
-    ) -> "CandidateSnapshot":
-        """Kompatibilitaetsalias fuer fruehe V6-Prototyp-Aufrufer."""
-        return cls.from_pair_candidate(
-            kandidat, original_ordinal=original_ordinal
-        )
-
     def teilwerte_dict(self) -> dict[str, float | None]:
         return dict(self.teilwerte)
 

@@ -9,7 +9,6 @@ from dataclasses import dataclass, replace
 import math
 import ntpath
 import re
-from typing import Protocol
 
 
 class AnchorResearchError(RuntimeError):
@@ -356,12 +355,6 @@ class AnchorResearchReport:
         _number(self.decoded_seconds)
         _choice(self.binding_proof_source, ("caller_provided",))
         _choice(self.contract, ("research_only",))
-
-
-class ResearchWindowReader(Protocol):
-    def __call__(self, request: WindowRequest) -> tuple[MeasurementBinding, object]:
-        """Liefert exakte Bindung und mono-ndarray; keine Besitzuebernahme."""
-        ...
 
 
 def _windows(binding, candidate, policy):

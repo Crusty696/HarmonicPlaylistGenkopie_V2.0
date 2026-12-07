@@ -968,6 +968,8 @@ class RekordboxImporter:
         if normalized_path in self.track_cache:
             return self.track_cache[normalized_path]
 
+        # Ein gleicher Dateiname belegt keine identischen Audiobytes. Auch
+        # eindeutige Basenames duerfen BPM, Key, Cues und ANLZ nicht freigeben.
         source_suffix = self._path_without_drive(file_path)
         if source_suffix is None:
             return None
@@ -985,10 +987,6 @@ class RekordboxImporter:
         rebound = deepcopy(candidate)
         rebound.path_match = "volume_rebind"
         return rebound
-
-        # Ein gleicher Dateiname belegt keine identischen Audiobytes. Auch
-        # eindeutige Basenames duerfen BPM, Key, Cues und ANLZ nicht freigeben.
-        return None
 
     @staticmethod
     def _read_context(data) -> str:

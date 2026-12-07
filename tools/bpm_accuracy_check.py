@@ -99,7 +99,6 @@ for i, t in enumerate(tracks, 1):
 
     # Status
     fname_ok = bpm_ok(analysis_bpm, fname_bpm) if (fname_bpm and analysis_bpm) else None
-    id3_ok = bpm_ok(analysis_bpm, id3_bpm) if (id3_bpm and analysis_bpm) else None
 
     fname_str = f"{fname_bpm:>4}" if fname_bpm else "  -?"
     id3_str = f"{id3_bpm:>6.1f}" if id3_bpm else "    -?"

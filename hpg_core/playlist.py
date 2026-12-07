@@ -3,8 +3,6 @@ from __future__ import annotations
 from .transition_notes import bind_candidate_recommendation, format_dj_notes, local_key_note
 
 from .candidate_path import (
-    _PathState,
-    _path_order,
     _snapshot_flag,
     _candidate_link_consistent,
     _select_snapshot_path,
@@ -17,12 +15,9 @@ from .scoring_primitives import (
     energy_direction_score,
 )
 from .playlist_results import (
-    _FrozenMapping,
-    _FrozenSequence,
     _freeze_immutable,
-    _thaw_immutable,
+    _thaw_immutable,  # noqa: F401 (Re-Export)
     _freeze_choice_snapshot,
-    _thaw_choice_key,
     _thaw_choice_snapshot,
     TransitionMetrics,
     TransitionRecommendation,
@@ -38,15 +33,10 @@ from .playlist_results import (
     EnergyDirection,
 )
 from .set_timeline import (
-    SetTimeline,
-    SetTimelineEntry,
-    _timeline_track_duration,
-    _validated_timeline_plan,
-    _calculate_timeline_entries,
-    _identify_peak_track,
-    _assign_energy_phases,
-    compute_set_timeline,
-    get_set_timing_summary,
+    SetTimeline,  # noqa: F401 (Re-Export)
+    SetTimelineEntry,  # noqa: F401 (Re-Export)
+    compute_set_timeline,  # noqa: F401 (Re-Export)
+    get_set_timing_summary,  # noqa: F401 (Re-Export)
 )
 
 from .models import (
@@ -55,13 +45,11 @@ from .models import (
     effective_bpm_diff,
     get_camelot_components,
     camelot_relation_score,
-    seconds_per_bar,
     QUANTIZE_TOLERANCE_SEC,
 )
 from typing import TYPE_CHECKING
 from .dj_brain import (
     _get_outro_start_from_sections,
-    effective_track_phrase_unit,
     get_genre_compatibility,
     generate_dj_recommendation,
 )
@@ -97,7 +85,7 @@ from itertools import permutations
 from copy import deepcopy
 from collections.abc import Mapping
 from typing import List, Dict, Optional
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 
 from .playlist_strategies import PlaylistStrategies, StrategyServices
@@ -132,7 +120,6 @@ def _strategy_engine():
 SMOOTHING_ENERGY_DISRUPTION_MAX = 20  # max. Energiesprung fuer harmonischen Swap
 SMOOTHING_MAX_ITERATIONS = 3          # Passes im harmonic-smoothing-Loop
 LOOKAHEAD_FUTURE_WEIGHT = 0.7         # Gewicht des Lookahead-Zukunftsterms
-from .scoring_primitives import VOCAL_CLASH_PENALTY
 
 
 @dataclass(frozen=True)

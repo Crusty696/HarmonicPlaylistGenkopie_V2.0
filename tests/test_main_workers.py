@@ -12,6 +12,7 @@ from PyQt6.QtGui import QShortcut
 from PyQt6.QtWidgets import QApplication
 
 import main
+from hpg_core import playlist as playlist_module
 from hpg_core.exporters import ExportReport
 from hpg_core.models import Track
 
@@ -3212,7 +3213,7 @@ def test_playlist_result_zeigt_autoritative_zehn_paarmetriken_im_tooltip(
   )
   result = _panel_generation_result(rec, metrics)
   monkeypatch.setattr(
-    main, "calculate_enhanced_compatibility",
+    playlist_module, "calculate_enhanced_compatibility",
     Mock(side_effect=AssertionError("Result-Metriken duerfen nicht neu berechnet werden")),
   )
   panel = main.PlaylistPanel()
@@ -3402,7 +3403,7 @@ def test_candidate_choice_nutzt_panel_snapshot_statt_live_controls(
   window.playlist_panel.transition_recommendations = [rec]
   window.playlist_panel.bpm_tolerance = 1.25
   window.playlist_panel.scoring_context = {"nested": {"wert": 7}}
-  window.current_bpm_tolerance = 2.0
+  window.library_panel.bpm_tolerance_slider.setValue(2)
   window.current_scoring_context = {"nested": {"wert": 99}}
   gesehen = {}
 
@@ -4087,7 +4088,7 @@ def test_app_bpm_default_ist_zwei(qtbot, monkeypatch):
   assert window.library_panel.playlist_length_box.specialValueText() == "Alle"
   assert window.library_panel.bpm_tolerance_slider.value() == 2
   assert window.library_panel.bpm_value_label.text() == "\u00b12"
-  assert window.current_bpm_tolerance == 2.0
+  assert window.library_panel.get_current_settings()["bpm_tolerance"] == 2.0
   assert window.playlist_panel.bpm_tolerance == 2.0
 
 
@@ -4555,7 +4556,7 @@ def test_gui_settings_klemmt_alte_bpm_toleranz_auf_paarvertrag(qtbot, monkeypatc
   )
   assert window.library_panel.bpm_tolerance_slider.maximum() == 2
   assert window.library_panel.bpm_tolerance_slider.value() == 2
-  assert window.current_bpm_tolerance == 2.0
+  assert window.library_panel.get_current_settings()["bpm_tolerance"] == 2.0
 
 
 def test_weight_save_meldet_atomaren_schreibfehler_ohne_falschen_erfolg(
@@ -4611,7 +4612,7 @@ def test_table_und_camelot_nutzen_empfehlungs_score_statt_rank1_recalc(
 ):
   rec = _rec_mit_kandidaten(index=0)
   monkeypatch.setattr(
-    main, "calculate_enhanced_compatibility",
+    playlist_module, "calculate_enhanced_compatibility",
     Mock(side_effect=AssertionError("darf nicht neu berechnen")),
   )
   panel = main.PlaylistPanel()
@@ -4675,7 +4676,7 @@ def test_planlose_empfehlung_bleibt_ungeplant_und_score_null(qtbot, monkeypatch)
   rec = dataclasses.replace(_rec_mit_kandidaten(index=0), plan=None,
                             compatibility_score=99)
   monkeypatch.setattr(
-    main, "calculate_enhanced_compatibility",
+    playlist_module, "calculate_enhanced_compatibility",
     Mock(side_effect=AssertionError("planlos darf nicht neu berechnet werden")),
   )
   panel = main.PlaylistPanel()
@@ -4768,7 +4769,7 @@ def test_preview_dialog_und_xml_export_nutzen_aktiven_paarvertrag(
   window.playlist = [rec.from_track, rec.to_track]
   window.playlist_panel.transition_recommendations = [rec]
   monkeypatch.setattr(
-    main, "calculate_enhanced_compatibility",
+    playlist_module, "calculate_enhanced_compatibility",
     Mock(side_effect=AssertionError("darf nicht neu berechnen")),
   )
 

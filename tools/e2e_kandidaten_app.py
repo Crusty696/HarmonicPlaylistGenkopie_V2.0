@@ -240,7 +240,6 @@ _require(
     bool(mit_overlap),
     "Kein TransitionPlan mit endlichem positivem Overlap vorhanden",
 )
-mit_rang = mit_overlap
 
 
 def _kandidatenpunkt(kandidat, name):
@@ -252,7 +251,7 @@ def _kandidatenpunkt(kandidat, name):
 r0 = None
 k_aktiv = None
 anderer = None
-for rec in mit_rang:
+for rec in mit_overlap:
     aktiv = rec.kandidaten[rec.kandidat_aktiv - 1]
     aktiv_out = _kandidatenpunkt(aktiv, "t_out")
     aktiv_in = _kandidatenpunkt(aktiv, "t_in")

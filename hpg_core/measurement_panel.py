@@ -46,8 +46,6 @@ _CODES = {
     "insufficient_evidence": "Zu wenig Modellevidenz",
     "bar_conflict": "Modell-Taktphasen widersprechen sich",
     "insufficient_windows": "Zu wenige Modellfenster",
-    "final_grid_error": "Abschließende Gridprüfung fehlgeschlagen",
-    "final_grid_rejected": "Abschließendes Beatgrid verworfen",
     "adopted": "Modellanker übernommen",
     "bar_rotation_adopted": "Audio-bestätigte Taktrotation übernommen",
     "phase_offset_adopted": "Audio-bestätigter Zeitversatz übernommen",

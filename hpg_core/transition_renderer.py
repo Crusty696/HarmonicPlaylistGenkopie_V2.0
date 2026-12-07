@@ -21,9 +21,8 @@ import soundfile as sf
 from scipy.signal import butter, correlate, correlation_lags, sosfiltfilt
 import librosa
 
-from .config import MAX_TRANSITION_OVERLAP_SECONDS, METER, SUPPORTED_AUDIO_EXTENSIONS
+from .config import METER, SUPPORTED_AUDIO_EXTENSIONS
 from .downbeat import (
-    DOWNBEAT_RELIABLE_MIN,
     EXACT_BEAT_SYNC_TOLERANCE_SECONDS,
 )
 
@@ -35,7 +34,7 @@ from .transition_spec import (
     SMOOTH_BLEND_LP_HZ,
     BREAKDOWN_HP_HZ,
     PRO_EQ_HIGH_HZ,
-    SUPPORTED_TRANSITION_TYPES,
+    SUPPORTED_TRANSITION_TYPES,  # noqa: F401 (Re-Export)
 )
 
 logger = logging.getLogger(__name__)

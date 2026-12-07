@@ -178,9 +178,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 
-from hpg_core.transition_renderer import (
-    BeatSyncError, TransitionClipSpec, _render_clip_subprocess_wrapper,
-)
+from hpg_core.transition_renderer import TransitionClipSpec
 from hpg_core.ui.playlist_columns import PLAYLIST_COLUMNS, PlaylistColumn
 from hpg_core.ui.track_details import playlist_track_details
 from hpg_core.ui.playlist_table import PlaylistTable
@@ -193,7 +191,6 @@ from hpg_core.playlist import (
     STRATEGY_ALIASES,
     StrategyConfig,
     calculate_playlist_quality,
-    calculate_enhanced_compatibility,
     compute_transition_recommendations,
     compute_set_timeline,
     get_set_timing_summary,
@@ -1745,7 +1742,6 @@ class AdvancedParametersWidget(QWidget):
                 port = f" :{m.group(1)}"
 
         # Statustext aktualisieren
-        num_models = self.model_combo.count()
         self.ai_status_label.setText(
             (f"KI-Antwort erhalten — {provider}{port} · {responded_model}. "
              "GPU und Musikverständnis damit nicht nachgewiesen.")
@@ -3280,10 +3276,7 @@ class PlaylistPanel(QWidget):
             self.table.setItem(i, PlaylistColumn.POSITION, QTableWidgetItem(str(i + 1)))
 
             transition_score = 0
-            texture_val = 0.0
             if i > 0 and i < len(self.playlist):
-                prev_track = self.playlist[i - 1]
-                current_track = self.playlist[i]
                 rec = empfehlung_fuer_paar(self.transition_recommendations, i - 1)
                 if rec is not None:
                     transition_score = int(rec.compatibility_score)
@@ -4740,7 +4733,6 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self.analyzed_raw_tracks = []
         self.quality_metrics = {}
         self.current_playlist_mode = "Harmonic Flow"
-        self.current_bpm_tolerance = 2.0
         self.current_scoring_context = {}  # HPG-001: aktiver Scoring-Vertrag
         self._analysis_issues: tuple[AnalysisIssue, ...] = ()
         self.worker = None
@@ -4892,7 +4884,6 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         if "folder" in state:
             panel.set_folder_path(state["folder"])
         self._set_playlist_strategy(panel.strategy_combo.currentText())
-        self._set_bpm_tolerance(float(panel.bpm_tolerance_slider.value()))
         advanced.apply_strategy_support(panel.strategy_combo.currentText())
 
     def _connect_ui_settings(self) -> None:
@@ -5136,9 +5127,6 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self.library_panel.folder_selected.connect(self._on_folder_selected)
         self.library_panel.strategy_combo.currentTextChanged.connect(
             self._set_playlist_strategy
-        )
-        self.library_panel.bpm_tolerance_slider.valueChanged.connect(
-            lambda v: self._set_bpm_tolerance(float(v))
         )
         self.library_panel.start_analysis.connect(self.start_analysis)
 
@@ -5544,7 +5532,6 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         if not self._hearing_selection_allowed() or self._run_is_active():
             return
         from hpg_core.hearing_panel import HearingPrepareDialog
-        from hpg_core.hearing_jobs import HearingPrepareWorker
 
         dialog = HearingPrepareDialog(self, folder=self.library_panel.current_folder)
         self._hearing_native_active = True
@@ -6369,9 +6356,6 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
 
     def _set_playlist_strategy(self, mode):
         self.current_playlist_mode = mode
-
-    def _set_bpm_tolerance(self, tolerance):
-        self.current_bpm_tolerance = tolerance
 
     def _set_run_state(self, state: RunState) -> None:
         """Setzt den zentralen Pipelinezustand."""

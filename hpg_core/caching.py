@@ -19,15 +19,9 @@ from contextlib import contextmanager
 from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
-from .downbeat import (
-    DOWNBEAT_RELIABLE_MIN, EXACT_BEAT_SYNC_TOLERANCE_SECONDS,
-    REFERENCE_BEATGRID_CONFIDENCE,
-)
-from .mix_candidates import MixCandidate, SCHEMA_PRIORITAET
 from .models import (
-    BEATGRID_SOURCES, BEATGRID_STATUSES, Track, is_supported_phrase_unit,
+    Track,
 )
-from .config import MIX_POINT_UNSET
 
 logger = logging.getLogger(__name__)
 
@@ -392,47 +386,18 @@ def _ensure_cache_schema(conn: sqlite3.Connection) -> None:
 
 # Kompatible Namen; die Validierung besitzt keine Datenbankabhängigkeit.
 from .cache_validation import (
-    TRACK_REQUIRED_FIELDS,
-    VALID_ANALYSIS_MODES,
-    TRACK_LIST_FIELDS,
-    TRACK_DICT_FIELDS,
-    TRACK_CONFIDENCE_FIELDS,
-    TRACK_STRING_FIELDS,
-    TRACK_BOOL_FIELDS,
-    TRACK_NUMERIC_FIELDS,
+    TRACK_REQUIRED_FIELDS,  # noqa: F401 (Re-Export)
+    VALID_ANALYSIS_MODES,  # noqa: F401 (Re-Export)
+    TRACK_LIST_FIELDS,  # noqa: F401 (Re-Export)
+    TRACK_DICT_FIELDS,  # noqa: F401 (Re-Export)
     CacheValidationError,
     _validate_finite_values,
-    MIX_CANDIDATE_FIELDS,
-    MIX_CANDIDATE_STRING_FIELDS,
     MIX_CANDIDATE_UNIT_INTERVAL_FIELDS,
     MIX_CANDIDATE_FINITE_FIELDS,
     MIX_CANDIDATE_PERCENT_FIELDS,
     MIX_CANDIDATE_INT_PERCENT_FIELDS,
-    MIX_CANDIDATE_BOOL_FIELDS,
-    _is_finite_number,
-    _validate_optional_number,
-    _require_dict_fields,
-    _validate_time,
-    _validate_json_scalar_or_none,
-    _validate_sections,
-    VALIDATION_TIME_TOLERANCE,
-    ANALYSIS_COVERAGE_GAP_TOLERANCE,
-    _validate_analysis_coverage,
-    _validate_phrases,
-    _validate_cue_points,
-    _validate_phrase_grid,
-    _validate_coverage_sections,
-    _validate_phrases_and_grid,
-    _validate_candidate_pattern,
-    _validate_candidate_mood,
-    _validate_mix_candidate,
-    _validate_mix_candidate_lists,
-    _require_real_in_range,
-    _require_int_in_range,
-    _require_nonnegative_int,
-    _validate_top_level_patterns,
-    _validate_lufs_contract,
-    _validate_top_level_physics,
+    _validate_sections,  # noqa: F401 (Re-Export)
+    _validate_coverage_sections,  # noqa: F401 (Re-Export)
     validate_track_dict,
 )
 

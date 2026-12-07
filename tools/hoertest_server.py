@@ -1558,7 +1558,7 @@ def main(argv=None) -> int:
         print(f"reihenfolge.json ist nicht lesbar: {exc}")
         return 2
     try:
-        bewertung_zeilen = lies_csv(ordner / "bewertung.csv")
+        lies_csv(ordner / "bewertung.csv")
         schema = bewertungsschema(ordner / "bewertung.csv")
     except (OSError, csv.Error) as exc:
         print(f"bewertung.csv ist nicht lesbar: {exc}")

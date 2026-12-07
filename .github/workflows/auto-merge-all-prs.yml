@@ -38,7 +38,7 @@ jobs:
 
       - name: 📦 Install Dependencies
         run: |
-          pip install -q requests PyGithub
+          pip install -q PyGithub
 
       - name: 🚀 Execute Auto-Merge Script
         env:
@@ -48,7 +48,6 @@ jobs:
         run: |
           python3 << 'PYTHON_SCRIPT'
           import os
-          import json
           from github import Github
           import time
           

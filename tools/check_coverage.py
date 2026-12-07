@@ -34,9 +34,8 @@ for line in lines:
         in_table = True
     if in_table:
         print(line)
-    if in_table and ("TOTAL" in line or "---" in line and "+" in line):
-        if "TOTAL" in line:
-            break
+    if in_table and "TOTAL" in line:
+        break
 print("\nReturn code:", result.returncode)
 if not in_table:
     print(output)

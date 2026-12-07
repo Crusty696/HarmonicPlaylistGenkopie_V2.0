@@ -568,7 +568,6 @@ def _parse_set(set_dir: Path, cache: Path | None = None, *, source_session=None)
         expected_ids = [f"{pair_id}_k{n}" for n in range(1, len(manifest_by_pair[pair_id]["clips"]) + 1)]
         if type(entry) is not dict or set(entry) != {"seed", "clips"} or type(entry.get("seed")) is not int:
             raise AuditError(f"{pair_id}: ungueltiger Reihenfolge-Eintrag")
-        clips = entry.get("clips")
         expected_order = reihenfolge_fuer_paar(pair_id, expected_ids, seed_satz)
         if entry != expected_order:
             raise AuditError(f"{pair_id}: Seed oder Shuffle stimmt nicht exakt")

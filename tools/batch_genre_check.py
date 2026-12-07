@@ -108,12 +108,6 @@ for i, t in enumerate(tracks, 1):
     name = t.name
     fname_genre = extract_genre_from_filename(name)
 
-    # BPM aus Dateiname extrahieren (z.B. _140__)
-    bm = re.search(r"_(\d{2,3})__", name)
-    if not bm: # Fallback: suche Zahl vor dem Genre
-        bm = re.search(r"(\d{2,3})_", name)
-    fname_bpm = int(bm.group(1)) if bm else None
-
     try:
         tr = analyze_track(str(t))
     except Exception as e:
