@@ -409,6 +409,12 @@ class Track:
     beatgrid_status: str = "unknown"
     beatgrid_windows_checked: int = 0
     beatgrid_max_phase_error_ms: float = -1.0
+    # Je Track gewaehltes Messverfahren des uebernommenen Rekordbox-Rasters
+    # ('bass_fold' oder 'native_attack_v1') und der darin eingerechnete feste
+    # Zeitversatz zwischen Rekordbox-Raster und dekodiertem Audio in ms (z. B.
+    # MP3-Verzoegerung). Ohne Rekordbox-Raster: 'bass_fold' und 0.0.
+    grid_phase_method: str = "bass_fold"
+    grid_time_offset_ms: float = 0.0
     # Schema 2 trennt aktive Ankerquelle, RB-Versuch und neuronale Audio-Prüfung.
     # Leeres Objekt bedeutet unbekannt, niemals nachtraeglich erfundene Ursache.
     measurement_diagnostics: dict = field(default_factory=dict)

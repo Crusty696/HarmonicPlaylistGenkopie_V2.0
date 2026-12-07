@@ -738,6 +738,7 @@ def test_cache_mutation_prevents_publication(config_fixture, monkeypatch):
 def test_service_uses_real_dramaturgy_producer_without_audio(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from tools import rate_transitions as rt
+    from hpg_core.hearing_sources import _validate_frozen_dramaturgy_context
     from hpg_core.models import Track
     from hpg_core.playlist import TransitionPlan
     sources = tmp_path / "originals"
@@ -770,6 +771,10 @@ def test_service_uses_real_dramaturgy_producer_without_audio(tmp_path, monkeypat
     assert result.status == "prepared"
     assert result.clip_count == 4 * len(rt.dramaturgie_varianten())
     assert not list(result.output_dir.rglob("*.wav"))
+    manifest = json.loads((result.output_dir / rt.DRAMATURGIE_MANIFEST_NAME).read_text(encoding="utf-8"))
+    cooldown = next(variant for variant in manifest["variants"] if variant["variant_id"] == "cool-down__default")
+    assert cooldown["scoring_context"].pop("energy_direction") == "Cool Down"
+    _validate_frozen_dramaturgy_context(cooldown)
 
 
 def test_progress_callback_error_cannot_publish(config_fixture):

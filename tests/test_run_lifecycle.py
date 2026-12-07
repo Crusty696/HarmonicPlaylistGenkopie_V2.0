@@ -455,6 +455,57 @@ def test_generation_result_reorder_nutzt_occurrences_bei_gleichem_pfad(
   assert [track.fileName for track in window.playlist] == ["second.wav", "first.wav"]
 
 
+def test_audiogepruefter_reorder_veroeffentlicht_keine_ungeplante_kante(
+  qtbot, monkeypatch
+):
+  from hpg_core.playlist import generate_playlist_result
+
+  monkeypatch.setattr(MainWindow, "check_dependencies_and_warn", lambda self: None)
+  window = MainWindow(settings=_MemorySettings())
+  qtbot.addWidget(window)
+  tracks = [
+    Track(filePath=f"C:/synthetic/{i}.wav", fileName=f"{i}.wav", bpm=bpm)
+    for i, bpm in enumerate((120.0, 122.0, 124.0))
+  ]
+  result = generate_playlist_result(tracks, "Harmonic Flow", bpm_tolerance=2.0)
+  window._publiziere_generation_result(result)
+  window.library_panel.verify_audio_box.setChecked(True)
+  panel = window.playlist_panel
+
+  assert panel.table.model().moveRows(QModelIndex(), 0, 1, QModelIndex(), 3)
+  assert window.current_generation_result is result
+  qtbot.waitUntil(lambda: not window._run_is_active())
+  assert window.playlist_panel is panel
+  assert window.current_generation_result is result
+  assert "fehlgeschlagen" in window.status_bar.status_label.text()
+
+
+def test_erneute_playlist_verwendet_neue_uebergaenge_ohne_export(qtbot, monkeypatch, tmp_path):
+  from hpg_core.playlist_selection import load_transition_history
+  from tests.fixtures.track_factories import make_track
+
+  monkeypatch.setattr(MainWindow, "check_dependencies_and_warn", lambda self: None)
+  window = MainWindow(settings=_MemorySettings())
+  qtbot.addWidget(window)
+  monkeypatch.setattr(window, "_playlist_history_file", lambda: tmp_path / "exports.json")
+  window.analyzed_raw_tracks = [
+    make_track(filePath=f"C:/synthetic/{name}.wav", fileName=name, bpm=126.0)
+    for name in "abcd"
+  ]
+  history_path = tmp_path / "playlist_transition_history.json"
+  assert window.regenerate_loaded_playlist()
+  qtbot.waitUntil(lambda: not window._run_is_active())
+  first = load_transition_history(history_path)
+  assert len(first) == 3
+
+  assert window.regenerate_loaded_playlist()
+  qtbot.waitUntil(lambda: not window._run_is_active())
+  history = load_transition_history(history_path)
+  assert len(history) == 6
+  assert set(history.values()) == {1}
+  assert not (tmp_path / "exports.json").exists()
+
+
 def test_generation_result_reorder_exportiert_dieselbe_occurrence_reihenfolge(
   qtbot, monkeypatch, tmp_path
 ):

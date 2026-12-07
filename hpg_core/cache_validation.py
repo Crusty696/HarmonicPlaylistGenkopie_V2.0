@@ -14,7 +14,7 @@ TRACK_REQUIRED_FIELDS = frozenset({
     "avg_bass", "avg_mids", "avg_highs", "mix_in_point", "mix_out_point",
     "first_downbeat", "downbeat_confidence", "bar_position_status", "beatgrid_source",
     "beatgrid_status", "beatgrid_windows_checked",
-    "beatgrid_max_phase_error_ms", "measurement_diagnostics", "neural_analysis", "native_phrase_analysis", "native_beat_analysis", "first_phrase", "phrase_confidence",
+    "beatgrid_max_phase_error_ms", "grid_phase_method", "grid_time_offset_ms", "measurement_diagnostics", "neural_analysis", "native_phrase_analysis", "native_beat_analysis", "first_phrase", "phrase_confidence",
     "key_confidence", "lufs", "mix_in_bars", "mix_out_bars",
     "detected_genre", "genre_confidence", "genre_source", "sections",
     "phrase_unit", "phrase_unit_source", "phrase_unit_candidate",
@@ -753,6 +753,7 @@ def validate_track_dict(data: dict) -> dict:
         "downbeat_confidence"
     ) != REFERENCE_BEATGRID_CONFIDENCE:
         raise CacheValidationError("verifiziertes Rekordbox-Beatgrid braucht Referenzkonfidenz")
+    validate_grid_choice(filtered)
 
     mix_in = filtered["mix_in_point"]
     mix_out = filtered["mix_out_point"]
@@ -812,3 +813,23 @@ def validate_track_dict(data: dict) -> dict:
     if filtered["analysis_mode"] not in VALID_ANALYSIS_MODES:
         raise CacheValidationError("analysis_mode ist ungueltig")
     return filtered
+
+
+def validate_grid_choice(data):
+    """Messverfahren und Zeitversatz des uebernommenen Rekordbox-Rasters pruefen.
+
+    Ein anderes Verfahren als ``bass_fold`` oder ein Versatz ungleich 0 sind nur
+    bei einem uebernommenen, verifizierten Rekordbox-Raster zulaessig. Der
+    Versatz darf hoechstens 40 ms betragen (Decoder-/Encoderverzoegerung).
+    """
+    source = data.get("beatgrid_source", "unknown")
+    status = data.get("beatgrid_status", "unknown")
+    method = data.get("grid_phase_method", "bass_fold")
+    offset = data.get("grid_time_offset_ms", 0.0)
+    adopted = source == "rekordbox" and status == "verified"
+    if method not in {"bass_fold", "native_attack_v1"}:
+        raise CacheValidationError("grid_phase_method ist ungueltig")
+    if not _is_finite_number(offset) or abs(offset) > 40.0 or (offset != 0.0 and not adopted):
+        raise CacheValidationError("grid_time_offset_ms ist ungueltig")
+    if method != "bass_fold" and not adopted:
+        raise CacheValidationError("grid_phase_method braucht ein verifiziertes Rekordbox-Raster")

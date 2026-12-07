@@ -62,13 +62,15 @@ def _render_child(connection, spec, sources):
 
 def _preflight_child(connection, spec, sources):
     """Prueft exakten RAM-Renderer im Kindprozess, uebertraegt kein Audio."""
-    from hpg_core.transition_renderer import BeatSyncError
+    from hpg_core.transition_renderer import BeatSyncError, TransitionLoudnessError
 
     try:
         data = render_wav_bytes(spec, sources)
         connection.send(("ok", len(data)))
     except BeatSyncError:
         connection.send(("beat_sync", None))
+    except TransitionLoudnessError:
+        connection.send(("loudness", None))
     except Exception as exc:
         connection.send(("error", f"{type(exc).__name__}: {exc}"))
     finally:
@@ -76,7 +78,7 @@ def _preflight_child(connection, spec, sources):
 
 
 def preflight_renderability(spec, sources, checkpoint, timeout=120.0) -> bool:
-    """Nur echter BeatSyncError verwirft ein Reservepaar; Rest bricht ab."""
+    """Audioqualitätsfehler verwerfen ein Reservepaar; Rest bricht ab."""
     if (not callable(checkpoint) or isinstance(timeout, bool) or
             type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0):
         raise ValueError("Ungueltiger Preflight-Vertrag")
@@ -117,7 +119,7 @@ def preflight_renderability(spec, sources, checkpoint, timeout=120.0) -> bool:
                 status, detail = result
                 if status == "ok" and type(detail) is int and 0 < detail <= MAX_PLAYBACK_BYTES:
                     return True
-                if status == "beat_sync" and detail is None:
+                if status in ("beat_sync", "loudness") and detail is None:
                     return False
                 if status == "error" and type(detail) is str:
                     raise RuntimeError(f"Preflight-Renderfehler: {detail}")

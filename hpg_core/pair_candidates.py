@@ -44,6 +44,7 @@ from .models import (
     quantize_to_grid, seconds_per_bar,
 )
 from .tolerances import get_tolerances
+from .scoring_primitives import energy_direction_score
 from .transition_features import (
     BASS_PATTERN_SHARE, DEFAULT_BRIGHTNESS_DELTA_MAX, DEFAULT_FLATNESS_DELTA_MAX,
     DEFAULT_GROOVE_SIM_FLOOR, DEFAULT_PUNCH_DELTA_MAX, DEFAULT_SUB_DELTA_MAX,
@@ -695,13 +696,12 @@ def _within_mix_region(regions, start, end):
     return any(left <= start < end <= right for left, right in regions)
 
 
-def _incoming_mix_envelope(bpm_a, bpm_b, relation, mix_in, duration):
+def _incoming_mix_envelope(bpm_a, bpm_b, mix_in, duration, source_b_rate):
     # Der Renderer liest einen Takt Vorlauf. Alignment kann bis zum Anfang
     # dieses Vorlaufs zurückreichen. Die Kickkorrektur kann B zusätzlich um
     # höchstens eine halbe Beatperiode nach vorn schneiden (Frame-Rundung).
-    rate = _renderer_source_b_rate(bpm_a, bpm_b, relation)
     lead = max(seconds_per_bar(bpm_a), seconds_per_bar(bpm_b))
-    return max(0., mix_in - lead), mix_in + (duration + 30. / bpm_a + .001) * rate
+    return max(0., mix_in - lead), mix_in + (duration + 30. / bpm_a + .001) * source_b_rate
 
 
 def _outro_deckel(track_a: Track, out_a: MixCandidate) -> float:
@@ -814,15 +814,13 @@ def pair_gate_reasons(track_a: Track, track_b: Track, out_a: MixCandidate,
     rendered_overlap = _effective_overlap_sec(
         blend_bars, seconds_per_bar(track_a.bpm), out_a.t, deckel_a,
     )
-    if not _blende_passt_in_b(track_b, in_b, rendered_overlap,
-                              _renderer_source_b_rate(track_a.bpm, track_b.bpm, relation)):
+    source_b_rate = _renderer_source_b_rate(track_a.bpm, track_b.bpm, relation)
+    if not _blende_passt_in_b(track_b, in_b, rendered_overlap, source_b_rate):
         reasons.append("blende_ueber_b_ende")
-    source_b_duration = rendered_overlap * _renderer_source_b_rate(
-        track_a.bpm, track_b.bpm, relation,
-    )
+    source_b_duration = rendered_overlap * source_b_rate
     if (not _within_mix_region(_known_mix_regions(track_a), out_a.t, out_a.t + rendered_overlap)
             or not _within_mix_region(_known_mix_regions(track_b),
-                *_incoming_mix_envelope(track_a.bpm, track_b.bpm, relation, in_b.t, rendered_overlap))):
+                *_incoming_mix_envelope(track_a.bpm, track_b.bpm, in_b.t, rendered_overlap, source_b_rate))):
         reasons.append("unbestaetigter_mixabschnitt")
     if (not _native_blend_supported(track_a, out_a.t, rendered_overlap)
             or not _native_blend_supported(track_b, in_b.t, source_b_duration)):
@@ -900,17 +898,9 @@ def _teil_energie(out_a: MixCandidate, in_b: MixCandidate, richtung: str | None)
     if not _beide(out_a.energy_lokal, in_b.energy_lokal):
         return None
     diff = float(in_b.energy_lokal) - float(out_a.energy_lokal)
-    # Formeln wie playlist.calculate_enhanced_compatibility (Energie-Block).
-    if richtung == "up":
-        wert = min(1.0, max(0.0, diff) / 50.0)
-    elif richtung == "down":
-        wert = min(1.0, max(0.0, -diff) / 50.0)
-    elif richtung == "maintain":
-        wert = max(0.0, 1.0 - abs(diff) / 50.0)
-    else:
-        wert = max(0.0, 1.0 - abs(diff) / 100.0)
+    wert = energy_direction_score(diff, richtung)
     trend = in_b.energy_trend or ""
-    if (richtung == "up" and trend == "falling") or (richtung == "down" and trend == "rising"):
+    if (richtung != "down" and trend == "falling") or (richtung == "down" and trend == "rising"):
         wert *= ENERGIE_TREND_WIDERSPRUCH
     return wert
 
@@ -1414,7 +1404,8 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
                           schema_rang: list[str] | None = None,
                           preserve_choice: dict | None = None,
                           max_combinations: int | None = None,
-                          gate_rejections: set[str] | None = None) -> list[PairCandidate]:
+                          gate_rejections: set[str] | None = None,
+                          exhaustive: bool = False) -> list[PairCandidate]:
     """Schritte 1–5 der Spec: Gates, Score, Blendenlaengen, Dedupe/Kappung,
     Rang + Begruendung. Liefert [] wenn keine Kombination die Gates besteht.
     `schema_rang`: Rangfolge der Schemata (Hoertest, Teil 3) als Tiebreak bei
@@ -1450,7 +1441,7 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
     ins = _trusted_candidates(track_b, ins)
     if not outs or not ins:
         return []
-    _, rel = effective_bpm_diff(track_a.bpm, track_b.bpm)
+    diff, rel = effective_bpm_diff(track_a.bpm, track_b.bpm)
     spb = seconds_per_bar(track_a.bpm)
     schemata_vorhanden: set[str] = set()
     for c in outs + ins:
@@ -1468,7 +1459,6 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
     out_ok = {id(o): _auf_gitter(track_a, o.t, "out") for o in outs}
     in_ok = {id(i): _auf_gitter(track_b, i.t, "in") for i in ins}
     intro_end_b = _get_intro_end_from_sections(track_b.sections)
-    diff, _rel = effective_bpm_diff(track_a.bpm, track_b.bpm)
     basis_global = (
         diff > PAAR_BPM_MAX
         or (track_a.bpm > 0 and diff / track_a.bpm > PAAR_PITCH_MAX)
@@ -1484,6 +1474,7 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
     # unveraendert. Der globale Fenster-Cache bleibt an die Quelldatei gebunden.
     regions_a = _known_mix_regions(track_a)
     regions_b = _known_mix_regions(track_b)
+    source_b_rate = _renderer_source_b_rate(track_a.bpm, track_b.bpm, rel)
     native_windows = {}
     def native_supported(track, start, duration):
         key = id(track), start, duration
@@ -1497,8 +1488,12 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
         if o.t >= outro_start_a - QUANTIZE_TOLERANCE_SEC:
             continue
         deckel = _outro_deckel(track_a, o)
-        bars_liste = blend_bars_options(track_a, o, rel)
-        if not bars_liste:
+        overlaps = [
+            (bars, _effective_overlap_sec(bars, spb, o.t, deckel))
+            for bars in blend_bars_options(track_a, o, rel)
+            if math.isfinite(bars * spb)
+        ]
+        if not overlaps:
             continue
         for i in ins:
             in_covered, in_section_label = in_context[id(i)]
@@ -1508,41 +1503,36 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
                 continue
             if i.t <= intro_end_b + QUANTIZE_TOLERANCE_SEC:
                 continue
-            bars_ok = [
-                b for b in bars_liste
-                if math.isfinite(b * spb)
-                and 0.0 < _effective_overlap_sec(b, spb, o.t, deckel) <= MAX_TRANSITION_OVERLAP_SECONDS
-                and _within_mix_region(regions_a, o.t, o.t + _effective_overlap_sec(b, spb, o.t, deckel))
+            valid_overlaps = [
+                (bars, overlap) for bars, overlap in overlaps
+                if 0.0 < overlap <= MAX_TRANSITION_OVERLAP_SECONDS
+                and _within_mix_region(regions_a, o.t, o.t + overlap)
                 and _within_mix_region(regions_b, *_incoming_mix_envelope(
-                    track_a.bpm, track_b.bpm, rel, i.t, _effective_overlap_sec(b, spb, o.t, deckel)))
-                and not _blenden_gate(track_a, o, b, deckel)
-                and _blende_passt_in_b(
-                    track_b, i, _effective_overlap_sec(b, spb, o.t, deckel),
-                    _renderer_source_b_rate(track_a.bpm, track_b.bpm, rel))
+                    track_a.bpm, track_b.bpm, i.t, overlap, source_b_rate))
+                and not _blenden_gate(track_a, o, bars, deckel)
+                and _blende_passt_in_b(track_b, i, overlap, source_b_rate)
             ]
-            native_bars = [b for b in bars_ok
-                           if native_supported(track_a, o.t, _effective_overlap_sec(b, spb, o.t, deckel))
-                           and native_supported(
-                               track_b, i.t,
-                               _effective_overlap_sec(b, spb, o.t, deckel) * _renderer_source_b_rate(track_a.bpm, track_b.bpm, rel),
-                           )]
-            if len(native_bars) < len(bars_ok) and gate_rejections is not None:
+            supported_overlaps = [
+                (bars, overlap) for bars, overlap in valid_overlaps
+                if native_supported(track_a, o.t, overlap)
+                and native_supported(track_b, i.t, overlap * source_b_rate)
+            ]
+            if len(supported_overlaps) < len(valid_overlaps) and gate_rejections is not None:
                 gate_rejections.add("native_beat_gap")
-            bars_ok = native_bars
-            if not bars_ok:
+            if not supported_overlaps:
                 continue
+            first_bars = supported_overlaps[0][0]
             score, teil, flags = score_pair(
-                track_a, track_b, o, i, bars_ok[0], energy_direction=energy_direction,
+                track_a, track_b, o, i, first_bars, energy_direction=energy_direction,
                 harmonic_strictness=harmonic_strictness,
                 allow_experimental=allow_experimental, tolerances=tolerances,
                 bass_swap_geplant=bass_swap_geplant)
-            for bars in bars_ok:
-                overlap_sec = _effective_overlap_sec(bars, spb, o.t, deckel)
+            for bars, overlap_sec in supported_overlaps:
                 # Ohne explizite Ablation bleibt der Score laengenunabhaengig;
                 # Fenstermerkmale und Bass-Swap-Hinweise folgen jeder Laenge.
                 variant_flags = dict(flags)
                 variant_score, variant_teil = score, teil
-                if bars != bars_ok[0] and deep_ablation_requested:
+                if bars != first_bars and deep_ablation_requested:
                     # Aktivierte fensterlokale Gewichte brauchen auch den
                     # Score und Teilwerte des jeweiligen Blendenfensters.
                     variant_score, variant_teil, variant_flags = score_pair(
@@ -1553,12 +1543,12 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
                         tolerances=tolerances,
                         bass_swap_geplant=bass_swap_geplant,
                     )
-                elif bars != bars_ok[0]:
+                elif bars != first_bars:
                     variant_flags.pop('deep_features', None)
                     additional = _optionale_pair_diagnostics(
                         track_a, track_b, o.t, i.t, bars,
                         overlap_sec=overlap_sec,
-                        source_b_rate=_renderer_source_b_rate(track_a.bpm, track_b.bpm, rel),
+                        source_b_rate=source_b_rate,
                     )
                     if additional:
                         variant_flags['deep_features'] = additional
@@ -1576,9 +1566,12 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
                     bpm_relation=rel))
     if not paare:
         return []
-    final = dedupe_and_cap(paare, _grid_sec(track_a), _grid_sec(track_b), schemata_vorhanden,
-                           rang_map, preserve_choice=preserve_choice,
-                           max_combinations=max_combinations)
+    if exhaustive:
+        final = sorted(paare, key=lambda pair: _sortschluessel(pair, rang_map))
+    else:
+        final = dedupe_and_cap(paare, _grid_sec(track_a), _grid_sec(track_b), schemata_vorhanden,
+                               rang_map, preserve_choice=preserve_choice,
+                               max_combinations=max_combinations)
     for rang, p in enumerate(final, start=1):
         p.rang = rang
     return final
@@ -1623,7 +1616,8 @@ def rank_pair_candidates(track_a: Track, track_b: Track, *, bpm_tolerance: float
                          tolerances: dict | None = None, wahl: dict | None = None,
                          schema_rang: list[str] | None = None,
                          rejection_reasons: list[str] | None = None,
-                         max_combinations: int | None = None) -> list[PairCandidate]:
+                         max_combinations: int | None = None,
+                         exhaustive: bool = False) -> list[PairCandidate]:
     """Kandidaten des Paars in App-Reihenfolge (Spec Abschnitt 4): eine
     gespeicherte Wahl (candidate_choices, oder `wahl`) kommt nach vorn, sonst
     Score; Tiebreak die Schema-Rangfolge aus dem Hoertest
@@ -1668,6 +1662,7 @@ def rank_pair_candidates(track_a: Track, track_b: Track, *, bpm_tolerance: float
         schema_rang=effektiver_schema_rang,
         **({'gate_rejections': gate_rejections} if rejection_reasons is not None else {}),
         **({'preserve_choice': w} if w else {}),
+        **({'exhaustive': True} if exhaustive else {}),
         **({'max_combinations': max_combinations} if max_combinations is not None else {}))
     abgelehnt = []
     qualifiziert = []

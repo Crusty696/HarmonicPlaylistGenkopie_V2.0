@@ -5,7 +5,7 @@ import math
 import heapq
 from dataclasses import dataclass
 from functools import lru_cache, wraps
-from typing import Callable, List, Optional, Dict, Tuple
+from typing import Callable, List, Optional, Tuple
 from .models import Track, effective_bpm_diff
 
 

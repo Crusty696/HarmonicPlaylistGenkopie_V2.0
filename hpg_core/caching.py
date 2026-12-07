@@ -333,7 +333,10 @@ logger = logging.getLogger(__name__)
 # v180: Native Taktbestätigung und Gridprüfung messen dieselbe Attack-Phase.
 # v181: Native Taktbestätigung schließt Audio-Gegenkandidaten zum Modell aus.
 # v183: Native Auftaktabschnitte sperren keine folgenden taktrichtigen Mixkandidaten.
-CACHE_VERSION = 183
+# v184: Rekordbox-Raster je Track an kickreichen Fenstern mit Attack-Messung bewertet;
+# fester Zeitversatz (MP3) wird in Raster, Phrasen und Cues eingerechnet und im
+# Track (grid_phase_method, grid_time_offset_ms) festgehalten.
+CACHE_VERSION = 184
 _CACHE_FILE_OVERRIDE = os.environ.get("HPG_CACHE_FILE", "").strip()
 
 

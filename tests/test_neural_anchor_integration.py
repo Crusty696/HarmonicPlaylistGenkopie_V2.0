@@ -128,8 +128,6 @@ def test_producer_adopts_anchor(pipeline, monkeypatch, fast):
     assert phrases == [pytest.approx(.2)]
     assert track.beatgrid_source == 'audio'
     assert track.phrases == []
-    assert caching.CACHE_VERSION == 183
-
     assert track.measurement_diagnostics['version'] == 8
     active = track.measurement_diagnostics['anchor']
     assert active['method'] == 'neural_audio'

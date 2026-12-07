@@ -128,6 +128,7 @@ installer_output/
 
 # Validierungs-Outputs (lokale Library-Daten, nicht committen)
 validation_output/
+/.release-check/
 
 # PyInstaller Build-/Verify-Artefakte (regenerierbar, >100MB, GitHub lehnt ab)
 build-verify-freeze-support/

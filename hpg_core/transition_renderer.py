@@ -14,9 +14,7 @@ Aufbau eines gerenderten Clips:
 import os
 import logging
 import math
-import numbers
 import tempfile
-from dataclasses import dataclass
 
 import numpy as np
 import soundfile as sf
@@ -53,10 +51,16 @@ KICK_SYNC_MIN_CORRELATION = 0.20
 KICK_SYNC_LOWPASS_HZ = 150.0
 KICK_SYNC_WINDOW_BEATS = 4
 KICK_SYNC_MIN_BEATS_PER_REGION = 1
+MAX_SOLO_LOUDNESS_DELTA_LU = 0.5
+MAX_BLEND_LOUDNESS_DEVIATION_LU = 2.0
 
 
 class BeatSyncError(RuntimeError):
     """Der Preview-Renderer kann die verlangte Kick-Synchronitaet nicht belegen."""
+
+
+class TransitionLoudnessError(RuntimeError):
+    """Die gerenderte Lautheit liegt außerhalb der zulässigen Grenzen."""
 
 
 # ---------------------------------------------------------------------------
@@ -227,7 +231,12 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
                     int(round(output_grid_sec * sr)) if half_double else None
                 ),
             )
-            if bar_aligned:
+            # Die lokale Prüfung braucht eine Beatphase. Unabhängige
+            # Taktbestätigung ist nur für die Ausrichtung auf Schlag 1 nötig.
+            if bar_aligned or (
+                known_a is not None and known_b is not None
+                and spec.beatgrid_status_a == spec.beatgrid_status_b == "verified"
+            ):
                 reference_phases = (known_a, known_b - (before_alignment_frames-len(seg_b))/sr)
         except Exception as align_err:
             if spec.strict_beat_sync:
@@ -319,6 +328,10 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
     # ueberschreitenden Samples weich begrenzen, der Rest bleibt unveraendert.
     if mixed.size:
         mixed = _apply_soft_limiter(mixed)
+        if spec.normalize_rms:
+            mixed = _balance_rendered_loudness(
+                mixed, sr, pre_frames, cf_frames, strict=spec.strict_beat_sync,
+            )
 
     # Als 16-bit PCM WAV exportieren
     sf.write(output_path, mixed.astype(np.float32), samplerate=sr, subtype='PCM_16')
@@ -482,7 +495,7 @@ def _synchronize_and_verify_kicks(
 
 
 def _synchronize_reference_kicks(a, b, sr, bpm, frames, phases, methods=('bass_fold', 'bass_fold')):
-    """Bekannte Taktreferenzen an lokalen Audio-Attacks prüfen, nicht Bassklänge gleichsetzen."""
+    """Bekannte Beatphasen an den lokalen Audio-Attacks beider Decks prüfen."""
     from .downbeat import _beat_phase_from_fold, BEATGRID_MIN_FOLD_LOCK
     period = 60./bpm
     if len(methods) != 2 or any(m not in ('bass_fold', 'native_attack_v1') for m in methods):
@@ -901,6 +914,62 @@ def _apply_lufs_delta(
         (seg_a / half_gain).astype(np.float32),
         (seg_b * half_gain).astype(np.float32),
     )
+
+
+def _balance_rendered_loudness(audio, sr, pre_frames, crossfade_frames, *, strict):
+    """Gleicht die Solo-Decks ab und misst überlappende Fenster der fertigen Blende."""
+    blend_end = pre_frames + crossfade_frames
+    if min(pre_frames, len(audio) - blend_end) < math.ceil(0.4 * sr):
+        return audio  # Direkte Render-Aufrufer können reine Blenden anfordern.
+    a_lufs = _measure_segment_loudness(audio[:pre_frames], sr)
+    b_lufs = _measure_segment_loudness(audio[blend_end:], sr)
+    if not a_lufs or not b_lufs:
+        if strict:
+            raise TransitionLoudnessError("Lautheit im Vor- oder Nachlauf nicht messbar.")
+        return audio
+
+    if abs(a_lufs - b_lufs) > MAX_SOLO_LOUDNESS_DELTA_LU:
+        target = min(a_lufs, b_lufs)
+        gain_a, gain_b = (10.0 ** ((target - value) / 20.0) for value in (a_lufs, b_lufs))
+        audio = audio.copy()
+        audio[:pre_frames] *= gain_a
+        audio[blend_end:] *= gain_b
+        audio[pre_frames:blend_end] *= np.linspace(
+            gain_a, gain_b, crossfade_frames, dtype=np.float32,
+        )[:, None]
+        a_lufs = _measure_segment_loudness(audio[:pre_frames], sr)
+        b_lufs = _measure_segment_loudness(audio[blend_end:], sr)
+        if strict and (not a_lufs or not b_lufs or abs(a_lufs - b_lufs) > MAX_SOLO_LOUDNESS_DELTA_LU):
+            raise TransitionLoudnessError("Lautheitsunterschied zwischen A und B überschreitet 0,5 LU.")
+
+    target = (a_lufs + b_lufs) / 2.0
+    window = min(crossfade_frames, round(2.5 * sr))
+    if window < math.ceil(0.4 * sr):
+        return audio
+    last = crossfade_frames - window
+    starts = list(range(0, last, window // 2)) + [last]
+    frame = np.arange(crossfade_frames)
+    centers = [0, *(start + window / 2 for start in starts), crossfade_frames - 1]
+    blend = audio[pre_frames:blend_end]
+    for attempt in range(4):
+        levels = [_measure_segment_loudness(blend[start:start + window], sr) for start in starts]
+        if not all(levels) or all(abs(level - target) <= MAX_BLEND_LOUDNESS_DEVIATION_LU for level in levels):
+            break
+        if attempt == 3:
+            break
+        gain_db = np.clip([target - level for level in levels], -4.0, 4.0)
+        gain = 10.0 ** (np.interp(frame, centers, [0.0, *gain_db, 0.0]) / 20.0)
+        # Dieselbe Gain-Kurve auf beide Kanäle anwenden und Spitzen erhalten.
+        peaks = np.max(np.abs(blend), axis=1)
+        headroom = 0.98 / np.maximum(peaks, 1e-6)
+        blend = blend * np.minimum(gain, np.maximum(1.0, headroom)).astype(np.float32)[:, None]
+
+    if strict and (not all(levels) or any(abs(level - target) > MAX_BLEND_LOUDNESS_DEVIATION_LU for level in levels)):
+        raise TransitionLoudnessError("Die Blende enthält einen Lautheitsabfall oder eine Spitze über 2 LU.")
+    if not np.shares_memory(blend, audio):
+        audio = audio.copy()
+        audio[pre_frames:blend_end] = blend
+    return audio
 
 
 def _level_mix_loudness(

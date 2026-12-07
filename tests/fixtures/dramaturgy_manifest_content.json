@@ -7,5 +7,5 @@
     "cache.sha256": "$CACHE_SHA256",
     "track_ids": "source paths map to stable synthetic $TRACK_00 through $TRACK_11 identifiers; pool hashes recomputed canonically"
   },
-  "sha256": "d9a3a16a8bea26c58f185c2940d4ed04c24463e24529b92b5c00cc77fc3490e4"
+  "sha256": "4f33b21833ec2256ed7053ed0b3827513af38d49fa73382dc808887dbdabbb7e"
 }

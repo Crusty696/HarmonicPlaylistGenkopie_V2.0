@@ -705,7 +705,7 @@ def test_cache_version_ist_bewusst_gesetzt():
   from hpg_core import caching
 
   # Version 172 bindet Cue-Quelle/Dateisignatur und koppelt native Phraseflags.
-  assert caching.CACHE_VERSION == 183
+  assert caching.CACHE_VERSION == 184
 
 
 def test_alter_cache_marker_wird_invalidiert():
@@ -720,17 +720,16 @@ def test_alter_cache_marker_wird_invalidiert():
     assert name in caching.TRACK_LIST_FIELDS
 
 
-def test_track_pflichtsatz_ist_exakt_die_71_felder_der_dataclass():
+def test_track_pflichtsatz_entspricht_den_feldern_der_dataclass():
   from dataclasses import fields
 
   dataclass_fields = {field.name for field in fields(TrackModel)}
 
-  assert len(TRACK_REQUIRED_FIELDS) == 71
   assert TRACK_REQUIRED_FIELDS == dataclass_fields
 
 
 @pytest.mark.parametrize("missing_field", sorted(TRACK_REQUIRED_FIELDS))
-def test_jedes_der_60_trackfelder_ist_einzeln_pflicht(missing_field):
+def test_jedes_trackfeld_ist_einzeln_pflicht(missing_field):
   from hpg_core.caching import CacheValidationError, validate_track_dict
 
   data = track_to_dict(Track(filePath="C:/x.mp3", fileName="x.mp3"))

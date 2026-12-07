@@ -2,6 +2,8 @@
 
 Aktuelle Refaktorierung und Prüfnachweise ab 30.10.2026 stehen im
 [laufenden Arbeitsplan](docs/superpowers/plans/2026-10-30-gesamtrefaktorierung.md).
+Der aktuelle Quellstand verwendet Cache-Version 184 mit den Feldern
+`grid_phase_method` und `grid_time_offset_ms` für das übernommene Rekordbox-Raster.
 Der folgende Abgleich bewahrt den historischen Stand vom 26.10.; er beschreibt
 weder die jüngsten Testergebnisse noch eine Freigabe des aktuellen Checkouts.
 

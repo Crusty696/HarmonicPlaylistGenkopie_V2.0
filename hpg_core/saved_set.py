@@ -18,6 +18,13 @@ _TYPES = {cls.__name__: cls for cls in (
 _SEQUENCES = {cls.__name__: cls for cls in (tuple, pr._FrozenMapping, pr._FrozenSequence)}
 
 
+def _decode_v1_track(row):
+    # Vor Cache v184 schrieb das Setformat weder Messmethode noch Zeitversatz.
+    if isinstance(row, dict) and "grid_phase_method" not in row and "grid_time_offset_ms" not in row:
+        row = {**row, "grid_phase_method": "bass_fold", "grid_time_offset_ms": 0.0}
+    return dict_to_track(row)
+
+
 def save_result(path, result):
     tracks = {track.track_id: i for i, track in enumerate(result.tracks)}
 
@@ -47,7 +54,7 @@ def load_result(path):
         payload = json.load(f)
     if payload["version"] != 1:
         raise ValueError("Unbekannte HPG-Setversion")
-    tracks = [dict_to_track(row) for row in payload["tracks"]]
+    tracks = [_decode_v1_track(row) for row in payload["tracks"]]
 
     def decode(value):
         if not isinstance(value, dict):

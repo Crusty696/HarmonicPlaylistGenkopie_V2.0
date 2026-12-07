@@ -9,7 +9,6 @@ import os
 import re
 import time
 from bisect import bisect_left
-from dataclasses import dataclass, field
 
 import librosa
 import mutagen
@@ -60,6 +59,7 @@ from .downbeat import (
     validate_beatgrid_windows,
 )
 from .genre_classifier import classify_genre, match_id3_genre
+from .grid_evidence import shift_cues, shift_phrases
 from .measurement_contract import DOWNBEAT_REASONS, GRID_REASONS, measurement_snapshot
 from .ai_models import cue_service
 from contextlib import nullcontext
@@ -2382,6 +2382,72 @@ def _persist_analysis_result(cache_key: str | None, track: Track) -> bool:
     return True
 
 
+def _apply_kick_evidence(file_path, duration, bpm, y, sr, grid, reference_bpm):
+    """Rekordbox-Raster je Track an kickreichen Fenstern bewerten.
+
+    Liefert ein ``ReferenceGrid`` mit dem je Track gewaehlten Messverfahren und
+    den kickreichen Pruefstarts. Ein in allen Fenstern gleicher Versatz
+    (typisch MP3-Verzoegerung) wird in die Ticks eingerechnet, damit Raster,
+    Phrasen und Cues dieselbe Zeitachse wie das dekodierte Audio haben.
+    Schwankender oder zu grosser Versatz, nicht messbare Tracks und jeder
+    Lesefehler lassen das Raster unveraendert (altes Verhalten).
+    """
+    from .grid_evidence import (
+        ReferenceGrid, evaluate_grid, pick_kick_rich_starts, shift_grid,
+    )
+    if not isinstance(grid, (list, tuple)) or not grid or not math.isfinite(duration):
+        return grid
+    anchor = next((p['time'] for p in grid if p.get('beat') == 1), None)
+    if anchor is None:
+        return grid
+    use_bpm = (reference_bpm if type(reference_bpm) in (int, float)
+               and math.isfinite(reference_bpm) and reference_bpm > 0 else bpm)
+    if (type(use_bpm) not in (int, float) or not math.isfinite(use_bpm)
+            or use_bpm <= 0):
+        return grid
+    try:
+        from .ai_models.native_evidence_energy import source_energy
+        energy = source_energy(file_path, duration, y, sr, _load_analysis_audio)
+        starts = pick_kick_rich_starts(energy, _BEATGRID_WINDOW_SECONDS)
+        if not starts:
+            return grid
+        windows, rate = [], None
+        for start in starts:
+            audio, loaded_sr = _load_analysis_audio(
+                file_path, sr=sr, offset=float(start), duration=_BEATGRID_WINDOW_SECONDS,
+            )
+            rate = int(loaded_sr)
+            windows.append((float(start), np.asarray(audio)))
+        evidence = evaluate_grid(
+            windows, rate, float(use_bpm), float(anchor),
+            grid_times=[float(p['time']) for p in grid],
+        )
+    except (OSError, RuntimeError, ValueError, sf.LibsndfileError) as error:
+        logger.debug("Kick-Bewertung nicht moeglich (%s): %s", type(error).__name__, file_path)
+        return grid
+    if evidence.verdict not in {'aligned', 'constant_offset'}:
+        return grid
+    result = (shift_grid(grid, evidence.offset_ms)
+              if evidence.verdict == 'constant_offset' else ReferenceGrid(grid))
+    result.phase_method = evidence.method
+    result.window_starts = tuple(starts)
+    result.offset_ms = float(evidence.offset_ms)
+    result.verdict = evidence.verdict
+    return result
+
+
+def _grid_measurement_choice(grid, beatgrid_source, validation):
+    """Messverfahren und eingerechneter Versatz des uebernommenen Rekordbox-Rasters.
+
+    Nur wenn das Rekordbox-Raster tatsaechlich uebernommen wurde und
+    bestanden hat; sonst bleibt alles beim bisherigen Verfahren ohne Versatz.
+    """
+    if (beatgrid_source != 'rekordbox' or validation.status != 'verified'
+            or getattr(grid, 'verdict', None) not in {'aligned', 'constant_offset'}):
+        return 'bass_fold', 0.0
+    return str(grid.phase_method), float(grid.offset_ms)
+
+
 def _reference_grid_attempt(file_path, duration, bpm, y, sr, grid, reference_bpm,
                             reference_path_match="unknown"):
     """Originalreferenz vor einer möglichen Tempoänderung unverfälscht prüfen."""
@@ -2397,8 +2463,13 @@ def _reference_grid_attempt(file_path, duration, bpm, y, sr, grid, reference_bpm
         return None
     details = {}
     try:
+        # Je Track gewaehlte Messung (kickreiche Fenster, Attack-Verfahren),
+        # sofern _apply_kick_evidence sie festgelegt hat; sonst altes Verhalten.
+        chosen_starts = getattr(grid, 'window_starts', None)
         validation = _validate_track_beatgrid(file_path, duration, bpm, float(anchor),
-            grid_points=grid, head_audio=y, head_sr=sr, diagnostics=details)
+            grid_points=grid, head_audio=y, head_sr=sr, diagnostics=details,
+            phase_method=getattr(grid, 'phase_method', 'bass_fold'),
+            **({'window_starts': chosen_starts} if chosen_starts else {}))
         diagnostic = dict(reason='reference_verified' if validation.status == 'verified' else 'unknown',
                           stage='reference')
     except Exception as error:
@@ -3875,6 +3946,9 @@ def _analyze_rekordbox_path(
 
         grid_reader = getattr(rekordbox_importer, "get_beatgrid", None)
         rekordbox_grid = grid_reader(file_path) if callable(grid_reader) else []
+        rekordbox_grid = _apply_kick_evidence(
+            file_path, duration, rekordbox_data.bpm, y, sr, rekordbox_grid,
+            rekordbox_data.bpm)
         native_context = _prepare_native_beats(file_path, duration, y, sr,
             **({'snapshot': native_snapshot} if native_snapshot is not None else {}))
         if native_context['accepted']:
@@ -3943,6 +4017,12 @@ def _analyze_rekordbox_path(
             and hasattr(rekordbox_importer, "get_phrases")
             else []
         )
+        grid_phase_method, grid_time_offset_ms = _grid_measurement_choice(
+            rekordbox_grid, beatgrid_source, beatgrid_validation)
+        if grid_time_offset_ms:
+            # Raster, Phrasen und Cues muessen dieselbe Zeitachse tragen.
+            phrases = shift_phrases(phrases, grid_time_offset_ms, duration=file_duration)
+            cue_points = shift_cues(cue_points, grid_time_offset_ms, duration=file_duration)
         mix_phase_usable = bool(
             anchor_grid_usable and not phrase_usage_blocked
             and (phrase_phase_usable or (pssi_grid_usable and phrases))
@@ -4293,6 +4373,8 @@ def _analyze_rekordbox_path(
         beatgrid_status=beatgrid_validation.status,
         beatgrid_windows_checked=beatgrid_validation.windows_checked,
         beatgrid_max_phase_error_ms=beatgrid_validation.max_phase_error_ms,
+        grid_phase_method=grid_phase_method,
+        grid_time_offset_ms=grid_time_offset_ms,
         neural_analysis=cue_service.neural_snapshot(structure, neural_identity, beat_windows),
         native_phrase_analysis=native_phrase_analysis,
         native_beat_analysis=native_context['analysis'],
@@ -4475,6 +4557,8 @@ def _analyze_audio_path(
             rekordbox_grid = (
                 grid_reader(file_path) if callable(grid_reader) else []
             )
+            rekordbox_grid = _apply_kick_evidence(
+                file_path, duration, bpm, y, sr, rekordbox_grid, rekordbox_data.bpm)
         native_context = _prepare_native_beats(file_path, duration, y, sr,
             **({'snapshot': native_snapshot} if native_snapshot is not None else {}))
         if native_context['accepted']:
@@ -4587,10 +4671,6 @@ def _analyze_audio_path(
             and hasattr(rekordbox_importer, "get_phrases")
             else []
         )
-        mix_phase_usable = bool(
-            anchor_grid_usable and not phrase_usage_blocked
-            and (phrase_phase_usable or (pssi_grid_usable and phrases))
-        )
         cue_points = (
             normalize_cues(
                 rekordbox_data.cue_points,
@@ -4598,6 +4678,15 @@ def _analyze_audio_path(
                 source=file_path,
             )
             if rekordbox_data is not None else []
+        )
+        grid_phase_method, grid_time_offset_ms = _grid_measurement_choice(
+            rekordbox_grid, beatgrid_source, beatgrid_validation)
+        if grid_time_offset_ms:
+            phrases = shift_phrases(phrases, grid_time_offset_ms, duration=file_duration)
+            cue_points = shift_cues(cue_points, grid_time_offset_ms, duration=file_duration)
+        mix_phase_usable = bool(
+            anchor_grid_usable and not phrase_usage_blocked
+            and (phrase_phase_usable or (pssi_grid_usable and phrases))
         )
 
         if anchor_grid_usable and not phrase_usage_blocked:
@@ -4893,6 +4982,8 @@ def _analyze_audio_path(
             beatgrid_status=beatgrid_validation.status,
             beatgrid_windows_checked=beatgrid_validation.windows_checked,
             beatgrid_max_phase_error_ms=beatgrid_validation.max_phase_error_ms,
+        grid_phase_method=grid_phase_method,
+        grid_time_offset_ms=grid_time_offset_ms,
             neural_analysis=cue_service.neural_snapshot(structure, neural_identity, beat_windows),
             native_phrase_analysis=native_phrase_analysis,
             native_beat_analysis=native_context['analysis'],

@@ -6,7 +6,6 @@ import hashlib
 import io
 import json
 import math
-import os
 import re
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path, PurePosixPath
@@ -433,6 +432,9 @@ def _validate_frozen_dramaturgy_context(variant):
     profile_keys = {"track_tolerances_by_genre", "candidate_tolerances_by_genre", "candidate_schema_ranks_by_genre"}
     try:
         scalars = resolve_scoring_context(strategy, parameters)
+        # Ältere Sätze speicherten bei Cool-Down nur die drei Profil-Snapshots.
+        if strategy == "Cool-Down" and "energy_direction" not in context:
+            context = {**context, "energy_direction": scalars["energy_direction"]}
         if set(context) != set(scalars) | profile_keys:
             raise ValueError("Kontext hat nicht exakt die Strategie-/Snapshotfelder")
         # Typ-/Bereichspruefung, kanonische Genres, vollstaendige Profile,

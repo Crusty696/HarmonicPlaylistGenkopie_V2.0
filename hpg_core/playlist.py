@@ -14,6 +14,7 @@ from .candidate_path import (
 # Kompatible Fassade für bestehende Verbraucher.
 from .scoring_primitives import (
     combine_weighted,
+    energy_direction_score,
 )
 from .playlist_results import (
     _FrozenMapping,
@@ -88,16 +89,14 @@ from .transition_features import (
 
 _CANONICAL_CASEFOLD = frozenset(genre.casefold() for genre in CANONICAL_GENRES)
 import logging
-import heapq
 import math
-import unicodedata
 import uuid
 import weakref
 from numbers import Real
 from itertools import permutations
 from copy import deepcopy
 from collections.abc import Mapping
-from typing import List, Tuple, Dict, Optional
+from typing import List, Dict, Optional
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -627,14 +626,9 @@ def _calculate_track_edge_metrics(
         energy_delta = candidate_delta_energy
     else:
         energy_delta = float(track2.energy) - float(track1.energy)
-    if energy_direction == EnergyDirection.UP:
-        energy_flow = min(1.0, max(0.0, energy_delta) / 50.0)
-    elif energy_direction == EnergyDirection.DOWN:
-        energy_flow = min(1.0, max(0.0, -energy_delta) / 50.0)
-    elif energy_direction == EnergyDirection.MAINTAIN:
-        energy_flow = max(0.0, 1.0 - abs(energy_delta) / 50.0)
-    else:
-        energy_flow = max(0.0, 1.0 - abs(energy_delta) / 100.0)
+    energy_flow = energy_direction_score(
+        energy_delta, energy_direction.value if energy_direction is not None else None
+    )
 
     genre_a, profile = _track_tolerance_profile(track1, kwargs)
     genre_b = _resolve_track_genre(track2)
@@ -2158,11 +2152,14 @@ def resolve_scoring_context(
     effective = StrategyConfig.from_mapping(advanced_params).effective_kwargs(
         resolved_mode
     )
-    return {
+    context = {
         key: value
         for key, value in effective.items()
         if key in SCORING_PARAMETERS or key == "target_energy"
     }
+    if resolved_mode == "Cool-Down":
+        context["energy_direction"] = "Cool Down"
+    return context
 
 
 def resolve_run_scoring_context(
@@ -2323,6 +2320,10 @@ def _complete_run_scoring_context(
         SUPPORTED_STRATEGY_PARAMETERS.get(STRATEGY_ALIASES.get(mode, mode), set())
         & scalar_keys
     )
+    if mode == "Cool-Down":
+        supported_scalars.add("energy_direction")
+        if supplied.get("energy_direction", "Cool Down") != "Cool Down":
+            raise ValueError("Cool-Down verwendet die feste Energie-Richtung Cool Down")
     unsupported_scalars = sorted(
         (set(supplied) & scalar_keys) - supported_scalars
     )
@@ -2572,6 +2573,8 @@ def _rank_fixed_boundaries(
     choice_snapshot: Mapping,
     cancel_check=None,
     max_combinations=None,
+    *,
+    exhaustive=False,
 ) -> tuple[
     tuple[tuple["CandidateSnapshot", ...], ...],
     tuple[dict[tuple, object], ...],
@@ -2602,6 +2605,8 @@ def _rank_fixed_boundaries(
         ) if isinstance(schema_profiles, Mapping) else None
         rejection_reasons = []
         reserve = {} if max_combinations is None else {"max_combinations": max_combinations}
+        if exhaustive:
+            reserve["exhaustive"] = True
         mutable = rank_pair_candidates(
             track_a,
             track_b,
@@ -2616,7 +2621,9 @@ def _rank_fixed_boundaries(
             schema_rang=schema_rank,
             rejection_reasons=rejection_reasons,
             **reserve,
-        )[:12 if max_combinations is None else max_combinations]
+        )
+        if not exhaustive:
+            mutable = mutable[:12 if max_combinations is None else max_combinations]
         _check_cancel(cancel_check)
         snapshots = tuple(
             CandidateSnapshot.from_pair_candidate(candidate, original_ordinal=ordinal)
@@ -2927,6 +2934,7 @@ def _build_generation_result(
     cancel_check=None,
     ranked_boundaries=None,
     include_dj_notes=True,
+    fixed_candidate=None,
 ) -> PlaylistGenerationResult:
     _check_cancel(cancel_check)
     snapshots_by_boundary, mutable_maps, saved_present = (
@@ -2934,8 +2942,19 @@ def _build_generation_result(
             occurrences, bpm_tolerance, context, choice_snapshot, cancel_check
         )
     )
+    path_options = snapshots_by_boundary
+    if fixed_candidate is not None:
+        position, requested = fixed_candidate
+        path_options = list(snapshots_by_boundary)
+        path_options[position] = tuple(
+            candidate for candidate in path_options[position]
+            if candidate.key[:-1] == requested.key[:-1]
+            and (candidate.t_out, candidate.t_in, candidate.overlap_sec)
+            == (requested.t_out, requested.t_in, requested.overlap_sec)
+        )
+        path_options = tuple(path_options)
     selected, consistencies, link_checks, passed_links, states_retained = (
-        _select_snapshot_path(snapshots_by_boundary, occurrences, cancel_check)
+        _select_snapshot_path(path_options, occurrences, cancel_check)
     )
     boundaries: list[BoundaryResult] = []
     metrics: list[ImmutableMetricsSnapshot] = []
@@ -3283,6 +3302,8 @@ def rebuild_result_for_order(
     ordered_occurrence_ids,
     choice_snapshot: Optional[Mapping] = None,
     cancel_check=None,
+    *,
+    fixed_candidate=None,
 ) -> PlaylistGenerationResult:
     """Baut nur Kanten neu; Trackstrategie und Occurrence-IDs bleiben unangetastet."""
     requested = tuple(tuple(item) for item in ordered_occurrence_ids)
@@ -3319,6 +3340,7 @@ def rebuild_result_for_order(
         context=previous_result.scoring_context_dict(),
         choice_snapshot=selected_choices,
         cancel_check=cancel_check,
+        fixed_candidate=fixed_candidate,
     )
 
 

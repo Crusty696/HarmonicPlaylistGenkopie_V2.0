@@ -5,6 +5,111 @@ import pytest
 
 from hpg_core import verified_playlist as verified
 from hpg_core.models import Track
+from hpg_core.playlist import resolve_run_scoring_context
+
+
+@pytest.mark.parametrize("edges,known,expected", [
+    ({"ab", "bc", "cd", "da"}, {"ab", "bc", "cd"}, "cdab"),
+    ({"ab", "bc", "cd", "da"}, {"ab", "bc"}, "bcda"),
+    ({"ab", "bc", "cd", "de", "ef", "bd", "dc", "cf", "fe"},
+     {"ab", "bc", "dc", "fe"}, "abcdef"),
+])
+def test_transition_rotation_prefers_new_pairs_then_separates_repeats(
+        monkeypatch, edges, known, expected):
+    tracks = [Track(f"{name}.wav", name, bpm=126.0) for name in sorted(set("".join(edges)))]
+    from hpg_core.playlist_selection import transition_history_key
+    history = {transition_history_key(a, b): 1 for a in tracks for b in tracks
+               if a.fileName + b.fileName in known}
+
+    def rank(items, *args, **kwargs):
+        edge = "".join(item.track.fileName for item in items)
+        candidates = (SimpleNamespace(key=edge),) if edge in edges else ()
+        return (candidates,), ({},), 0
+
+    def build(**kwargs):
+        ordered = [item.track for item in kwargs["occurrences"]]
+        return SimpleNamespace(
+            tracks=ordered, recommendations=[
+                SimpleNamespace(plan=True, compatibility_score=80) for _ in ordered[1:]
+            ], path_stats=SimpleNamespace(planned=len(ordered) - 1),
+        )
+
+    monkeypatch.setattr(verified, "_rank_fixed_boundaries", rank)
+    monkeypatch.setattr(verified, "_build_generation_result", build)
+    monkeypatch.setattr(verified, "_candidate_link_consistent", lambda *args: True)
+    result = verified.generate_verified_set(
+        tracks, len(tracks), 2., {}, {}, None, render_audio=False,
+        preferred=tracks, transition_history=history,
+    )
+
+    assert "".join(track.fileName for track in result.tracks) == expected
+    if expected == "cdab":
+        old_order = tuple(transition_history_key(t, t)[0] for t in tracks)
+        fully_used = {transition_history_key(a, b): 1 if a.fileName + b.fileName != "da" else 4
+                      for a in tracks for b in tracks if a.fileName + b.fileName in edges}
+        alternate = verified.generate_verified_set(
+            tracks, len(tracks), 2., {}, {}, None, render_audio=False, preferred=tracks,
+            transition_history=fully_used, last_order=old_order,
+        )
+        assert "".join(track.fileName for track in alternate.tracks) != "abcd"
+
+        monkeypatch.setattr(verified, "MAX_SEARCH_STATES", 3)
+        with pytest.raises(ValueError, match="bevor weniger Wiederholungen ausgeschlossen"):
+            verified.generate_verified_set(
+                tracks, len(tracks), 2., {}, {}, None, render_audio=False,
+                preferred=tracks, transition_history=history,
+            )
+
+
+def test_two_playlists_of_100_tracks_use_distinct_pairs(monkeypatch, tmp_path):
+    from hpg_core.playlist_selection import (
+        load_transition_history, record_generated_transitions, transition_history_key,
+    )
+
+    tracks = [Track(f"C:/tracks/{i}.wav", str(i), bpm=126.0, detected_genre="Psytrance")
+              for i in range(100)]
+    def rank(items, *args, **kwargs):
+        return ((SimpleNamespace(key=tuple(item.track.track_id for item in items)),),), ({},), 0
+
+    def build(**kwargs):
+        ordered = [item.track for item in kwargs["occurrences"]]
+        return SimpleNamespace(
+            tracks=ordered, recommendations=[
+                SimpleNamespace(plan=True, compatibility_score=80) for _ in ordered[1:]
+            ], path_stats=SimpleNamespace(planned=len(ordered) - 1),
+        )
+
+    monkeypatch.setattr(verified, "_rank_fixed_boundaries", rank)
+    monkeypatch.setattr(verified, "_build_generation_result", build)
+    monkeypatch.setattr(verified, "_candidate_link_consistent", lambda *args: True)
+    monkeypatch.setattr(verified, "calculate_compatibility", lambda *_args, **_kwargs: 80)
+    path = tmp_path / "transition-history.json"
+
+    def generate():
+        return verified.generate_verified_set(
+            tracks, 100, 2., {}, {}, None, render_audio=False, preferred=tracks,
+            transition_history=load_transition_history(path),
+        )
+
+    first = generate()
+    record_generated_transitions(path, first)
+    first_pairs = load_transition_history(path)
+    assert len(first_pairs) == 99
+
+    second = generate()
+    assert {t.track_id for t in second.tracks} == {t.track_id for t in first.tracks}
+    assert all(transition_history_key(a, b) not in first_pairs
+               for a, b in zip(second.tracks, second.tracks[1:]))
+    record_generated_transitions(path, second)
+    assert len(load_transition_history(path)) == 198
+
+
+def test_disconnected_search_reports_one_track_instead_of_zero(tmp_path):
+    tracks = [Track(str(tmp_path / name), name, bpm=126) for name in ("a", "b")]
+    context = resolve_run_scoring_context("Harmonic Flow", {})
+
+    with pytest.raises(ValueError, match=r"Längste Kette: 1\."):
+        verified.generate_verified_set(tracks, 2, 2, context, {}, None, render_audio=False)
 
 
 def test_verified_search_replaces_dead_end_and_rejected_audio(monkeypatch, tmp_path):

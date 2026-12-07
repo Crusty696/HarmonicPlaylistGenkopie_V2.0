@@ -16,6 +16,7 @@ import tempfile
 import time
 
 from .caching import file_lock
+from .genres import resolve_track_genre
 
 HISTORY_VERSION = 1
 MAX_PLAYLIST_LENGTH = 1000
@@ -158,6 +159,64 @@ def record_successful_export(
         history["last_set"] = identities
         _atomic_write(target, history)
         return history
+
+
+def transition_history_key(first, second):
+    """Bindet ein gerichtetes Paar an die Musikrichtung beider Tracks."""
+    return tuple((resolve_track_genre(track), _track_id(track)) for track in (first, second))
+
+
+def load_transition_rotation(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, ()
+    if (type(data) is not dict or set(data) not in ({"version", "pairs"}, {"version", "pairs", "last_order"})
+            or type(data["version"]) is not int or data["version"] != 1
+            or type(data["pairs"]) is not list):
+        raise ValueError("Übergangsrotation hat ein ungültiges Format.")
+    history = {}
+    for row in data["pairs"]:
+        if (type(row) is not list or len(row) != 5
+                or any(not isinstance(value, str) or not value for value in row[:4])
+                or type(row[4]) is not int or row[4] <= 0):
+            raise ValueError("Übergangsrotation enthält ein ungültiges Paar.")
+        key = (tuple(row[:2]), tuple(row[2:4]))
+        if key in history:
+            raise ValueError("Übergangsrotation enthält ein doppeltes Paar.")
+        history[key] = row[4]
+    last_order = data.get("last_order", [])
+    if (type(last_order) is not list
+            or any(type(row) is not list or len(row) != 2
+                   or any(not isinstance(value, str) or not value for value in row)
+                   for row in last_order)):
+        raise ValueError("Übergangsrotation enthält eine ungültige letzte Reihenfolge.")
+    return history, tuple(tuple(row) for row in last_order)
+
+
+def load_transition_history(path):
+    return load_transition_rotation(path)[0]
+
+
+def record_generated_transitions(path, result):
+    """Zählt ausschließlich veröffentlichte und tatsächlich geplante Grenzen."""
+    pairs = [
+        transition_history_key(first, second)
+        for rec, first, second in zip(result.recommendations, result.tracks, result.tracks[1:])
+        if rec.plan is not None
+    ]
+    if not pairs:
+        return
+    target = Path(path)
+    with file_lock(f"{target}.lock", timeout=_LOCK_TIMEOUT):
+        history = load_transition_history(target)
+        for key in pairs:
+            history[key] = history.get(key, 0) + 1
+        _atomic_write(target, {
+            "version": 1,
+            "pairs": [[*first, *second, count] for (first, second), count in sorted(history.items())],
+            "last_order": [(resolve_track_genre(track), _track_id(track)) for track in result.tracks],
+        })
 
 
 def _weights(identities: list[str], history: dict) -> list[int]:

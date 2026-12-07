@@ -16,7 +16,10 @@ from .parallel_analyzer import ParallelAnalyzer
 from .resource_limits import filter_library_tracks as apply_resource_limits
 from .error_reporter import get_error_reporter
 from .run_state import AnalysisIssue
-from .transition_renderer import BeatSyncError, TransitionClipSpec, _render_clip_subprocess_wrapper
+from .transition_renderer import (
+    BeatSyncError, TransitionClipSpec, TransitionLoudnessError,
+    _render_clip_subprocess_wrapper,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -718,6 +721,7 @@ class PlaylistGenerationWorker(QThread):
         verify_audio=False,
         selection_length=0,
         selection_history=None,
+        transition_history_path=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -732,6 +736,8 @@ class PlaylistGenerationWorker(QThread):
         self.verify_audio = verify_audio
         self.selection_length = selection_length
         self.selection_history = deepcopy(selection_history)
+        self.transition_history_path = transition_history_path
+        self.transition_repeats = (0, 0)
         self.selection_report = None
 
     def request_cancel(self):
@@ -743,8 +749,13 @@ class PlaylistGenerationWorker(QThread):
         try:
             from hpg_core.playlist import generate_playlist_result
             from .playlist_results import OrderProgress
+            from .playlist_selection import load_transition_rotation, transition_history_key
 
             progress = OrderProgress(self.selection_progress.emit, self.isInterruptionRequested)
+            transition_history, last_order = (
+                load_transition_rotation(self.transition_history_path)
+                if self.transition_history_path is not None else ({}, ())
+            )
 
             tracks_snapshot = deepcopy(self.tracks)
             library = tracks_snapshot
@@ -782,13 +793,35 @@ class PlaylistGenerationWorker(QThread):
                     candidate_choice_snapshot=self.candidate_choice_snapshot,
                     cancel_check=self.isInterruptionRequested,
                 )
-            if (self.verify_audio and preferred) or (not self.verify_audio and not transitions_fit(result)):
+            repeats = transition_history and any(
+                transition_history_key(a, b) in transition_history
+                for a, b in zip(preferred, preferred[1:])
+            )
+            if ((self.verify_audio and preferred)
+                    or (not self.verify_audio and (repeats or not transitions_fit(result)))):
                 progress.update(())
+                if transition_history:
+                    from .genres import resolve_track_genre
+
+                    genres = {resolve_track_genre(track) for track in preferred}
+                    if len(genres) == 1:
+                        library = tuple(track for track in library if resolve_track_genre(track) in genres)
                 result = generate_verified_set(
                     library, len(preferred), self.bpm_tolerance, self.scoring_context,
                     self.candidate_choice_snapshot, self.isInterruptionRequested,
                     self.selection_history, self.selection_progress.emit, mode=self.mode,
                     render_audio=self.verify_audio, preferred=preferred,
+                    **({"transition_history": transition_history, "last_order": last_order}
+                       if transition_history else {}),
+                )
+            if transition_history:
+                repeated = [
+                    transition_history_key(a, b) in transition_history
+                    for a, b in zip(result.tracks, result.tracks[1:])
+                ]
+                self.transition_repeats = (
+                    sum(repeated),
+                    sum(a and b for a, b in zip(repeated, repeated[1:])),
                 )
         except InterruptedError:
             return
@@ -798,6 +831,40 @@ class PlaylistGenerationWorker(QThread):
             return
         if not self.isInterruptionRequested():
             self.generation_done.emit(result)
+
+
+class VerifiedPlaylistEditWorker(QThread):
+    """Baut und prüft genau die angeforderte Reihenfolge und Kandidatenwahl."""
+
+    def __init__(self, base, ordered_ids, choices, selection=None, parent=None):
+        super().__init__(parent)
+        self.base = base
+        self.ordered_ids = ordered_ids
+        self.choices = choices
+        self.selection = selection
+        self.result = None
+        self.error = ""
+
+    def run(self):
+        from .playlist import rebuild_result_for_order
+        from .verified_playlist import verify_fixed_result_audio
+
+        try:
+            proposal = rebuild_result_for_order(
+                self.base, self.ordered_ids, choice_snapshot=self.choices,
+                cancel_check=self.isInterruptionRequested,
+                fixed_candidate=self.selection,
+            )
+            if self.selection is not None:
+                index, _ = self.selection
+                if proposal.boundaries[index].selected is None:
+                    raise ValueError("Der gewählte Kandidat passt nicht in die Übergangskette.")
+            verify_fixed_result_audio(proposal, self.isInterruptionRequested)
+            self.result = proposal
+        except InterruptedError:
+            return
+        except Exception as error:
+            self.error = str(error)
 
 
 class TransitionRenderWorker(QThread):
@@ -907,10 +974,10 @@ class TransitionRenderWorker(QThread):
                     # Timeout grosszuegig fuer lange Trance/Progressive-Blends (bis 64s Crossfade)
                     future.result(timeout=60.0)
                     render_success = True
-                except BeatSyncError as sync_err:
+                except (BeatSyncError, TransitionLoudnessError) as sync_err:
                     if self._should_cancel:
                         break
-                    logger.info("Preview wegen Beat-Synchronitaet abgelehnt: %s", sync_err)
+                    logger.info("Vorschau bei Audioprüfung abgelehnt: %s", sync_err)
                     self._error_reporter().log_error(
                         "transition_render_rejected", str(sync_err), {"clip": i}
                     )

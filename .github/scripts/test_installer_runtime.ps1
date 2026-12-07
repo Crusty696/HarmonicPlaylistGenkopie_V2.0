@@ -137,6 +137,8 @@ print(json.dumps({"track_rows": track_rows, "version_markers": version_markers})
     $appInfo.WorkingDirectory = $installDir
     $appInfo.UseShellExecute = $false
     $appInfo.Environment["LOCALAPPDATA"] = $guiLocalAppData
+    $appInfo.Environment["APPDATA"] = $guiLocalAppData
+    $appInfo.Environment["HPG_UI_SETTINGS_FILE"] = Join-Path $guiLocalAppData "ui.ini"
     $app = [System.Diagnostics.Process]::Start($appInfo)
     $guiDeadline = [System.Diagnostics.Stopwatch]::StartNew()
     $mainWindowReady = $false

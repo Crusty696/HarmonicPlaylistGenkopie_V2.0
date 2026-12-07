@@ -1,7 +1,6 @@
 import html as html_mod
 import csv
 import hashlib
-import importlib
 import json
 import logging
 import math
@@ -95,17 +94,14 @@ import re
 import socket
 import sys
 import tempfile
-import threading
 import time
 import uuid
 import weakref
 from copy import deepcopy
-from collections import Counter, OrderedDict, deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from datetime import datetime
-from enum import Enum
 from pathlib import Path
-from typing import NamedTuple
 
 # Qt's private Windows redistributable can pre-empt the system C++ runtime
 # in source runs. The frozen build already excludes those private copies.
@@ -147,7 +143,6 @@ from PyQt6.QtWidgets import (
     QRadioButton,
     QToolTip,
     QSpinBox,
-    QInputDialog,
     QDialog,
     QMenu,
 )
@@ -206,7 +201,7 @@ from hpg_core.playlist import (
 )
 from hpg_core.exporters.m3u8_exporter import M3U8Exporter
 from hpg_core.exporters.rekordbox_xml_exporter import RekordboxXMLExporter
-from hpg_core.caching import VALID_ANALYSIS_MODES, init_cache
+from hpg_core.caching import init_cache
 from hpg_core.logging_config import setup_logging
 from hpg_core.theme import (
     COLORS,
@@ -238,10 +233,10 @@ from hpg_core import candidate_choices
 # referenzierte `logger` ohne Definition (NameError im Fehlerpfad)
 logger = logging.getLogger(__name__)
 
-from hpg_core.run_state import RunState, AnalysisIssue, LegacyReorderRequest, ACTIVE_RUN_STATES, map_phase_progress, RUN_STATE_GUIDANCE
+from hpg_core.run_state import RunState, AnalysisIssue, LegacyReorderRequest, ACTIVE_RUN_STATES, map_phase_progress
 from hpg_core.app_workers import (
     AIAnalysisWorker, AIDetectWorker, AITestWorker, AIPullWorker,
-    DependencyCheckWorker, PlaylistGenerationWorker,
+    DependencyCheckWorker, PlaylistGenerationWorker, VerifiedPlaylistEditWorker,
     AnalysisWorker as _AnalysisWorker, TransitionRenderWorker as _TransitionRenderWorker,
 )
 
@@ -3755,6 +3750,22 @@ class MixTipsPanel(QWidget):
             return
         self.candidate_chosen.emit(card_index, candidate_key)
 
+    def restore_candidate_selection(self, index, selected):
+        table = self._kandidaten_tabellen.get(index)
+        if table is None:
+            return
+        blocked = table.blockSignals(True)
+        try:
+            table.clearSelection()
+            if selected is not None:
+                for row in range(table.rowCount()):
+                    key = table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+                    if MainWindow._tuple_key(key) == selected.key:
+                        table.selectRow(row)
+                        break
+        finally:
+            table.blockSignals(blocked)
+
     def verwerfe_preview(self, index: int) -> None:
         """Gerenderte Vorschau eines Paars verwerfen (der Plan hat sich geaendert)."""
         path = self._preview_cache.pop(index, None)
@@ -4728,6 +4739,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self.worker = None
         self.ai_worker = None
         self.playlist_worker = None
+        self._verified_edit_worker = None
         self._dependency_worker = None
         self.run_state = RunState.IDLE
         self._run_settings = None
@@ -6335,6 +6347,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             settings["scoring_context"] = resolve_run_scoring_context(settings["strategy"], advanced)
             settings["candidate_choice_snapshot"] = deepcopy(candidate_choices.snapshot())
             settings["preserve_playlist_membership"] = bool(self.playlist)
+            settings["rotate_transitions"] = True
         except (KeyError, TypeError, ValueError) as exc:
             self.status_bar.set_status(f"Neusortieren nicht gestartet: {exc}")
             return False
@@ -6395,6 +6408,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         return (
             self.run_state in ACTIVE_RUN_STATES
             or worker_alive or ai_alive or playlist_alive or render_alive
+            or self._verified_edit_worker is not None
             or (include_hearing and self._hearing_worker is not None
                 and self._hearing_action in {"cohort", "prepare"})
         )
@@ -6407,7 +6421,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         # werden. Erst der Cleanup-Slot setzt die jeweilige Ownership auf None.
         if any(
             worker is not None
-            for worker in (self.worker, self.ai_worker, self.playlist_worker)
+            for worker in (self.worker, self.ai_worker, self.playlist_worker,
+                           self._verified_edit_worker)
         ):
             return False
         panel = getattr(self, "mix_tips_panel", None)
@@ -6737,6 +6752,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             self.ai_worker.request_cancel()
         if self.playlist_worker and self.playlist_worker.isRunning():
             self.playlist_worker.request_cancel()
+        if self._verified_edit_worker is not None:
+            self._verified_edit_worker.requestInterruption()
         self.mix_tips_panel.cancel_previews()
 
         self.status_bar.set_status("Abbruch angefordert; laufender Schritt wird beendet...")
@@ -6858,6 +6875,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 history["last_set"] = self._last_generated_ids
             worker_selection = {"selection_length": playlist_length, "selection_history": history}
         worker_selection["verify_audio"] = bool(settings.get("verify_audio") and finalize)
+        if finalize and (not preserve_membership or settings.get("rotate_transitions")):
+            worker_selection["transition_history_path"] = self._playlist_history_file().with_name(
+                "playlist_transition_history.json"
+            )
 
         worker = PlaylistGenerationWorker(
             generation_tracks,
@@ -6972,6 +6993,15 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 self._generated_track_times = {}
             self._generated_track_times.update(dict.fromkeys(self._last_generated_ids, timestamp))
 
+        transition_history_path = getattr(source_worker, "transition_history_path", None)
+        if isinstance(transition_history_path, Path):
+            try:
+                from hpg_core.playlist_selection import record_generated_transitions
+
+                record_generated_transitions(transition_history_path, neues_result)
+            except (OSError, ValueError, TimeoutError) as exc:
+                self._playlist_selection_warning += f" Übergänge konnten nicht für die Rotation gespeichert werden: {exc}"
+
         self.library_panel.progress_widget.set_step_status(3, "completed")
         if source_worker is self._hearing_refresh_worker and source_worker is not None:
             self._hearing_refresh_worker = None
@@ -7033,6 +7063,12 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                     f" | Auswahl {selection_report.selected} von "
                     f"{selection_report.eligible} gültigen Titeln; Ziel "
                     f"{selection_report.requested}."
+                )
+            rotation_stats = getattr(source_worker, "transition_repeats", None)
+            if isinstance(rotation_stats, tuple) and rotation_stats[0]:
+                repeats, adjacent_repeats = rotation_stats
+                final_message += (
+                    f" | Bekannte Übergänge: {repeats}, davon direkt aufeinanderfolgende Paare: {adjacent_repeats}."
                 )
             if self._playlist_selection_warning:
                 final_message += f" {self._playlist_selection_warning}"
@@ -7357,10 +7393,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         if self._close_pending or self._run_is_active() or base is None:
             return
         # Audiopruefung gilt, wenn das aktuelle Set so erzeugt wurde oder die Box jetzt aktiv ist.
-        verify_audio = bool(self.library_panel.verify_audio_box.isChecked()
-                            or (self._run_settings or {}).get("verify_audio"))
         dialog = TransitionRepairDialog(base, index, action, tuple(self.analyzed_raw_tracks), self,
-                                        verify_audio=verify_audio)
+                                        verify_audio=self._requires_audio_verification())
         try:
             dialog.worker.start()
             if (dialog.exec() == QDialog.DialogCode.Accepted
@@ -7379,10 +7413,53 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 dialog.worker.wait()
             dialog.deleteLater()
 
+    def _requires_audio_verification(self):
+        return (self.library_panel.verify_audio_box.isChecked()
+                or bool((self._run_settings or {}).get("verify_audio")))
+
+    def _start_verified_playlist_edit(self, base, ordered_ids, choices, commit, selection=None):
+        previous_state = self.run_state
+        worker = VerifiedPlaylistEditWorker(base, ordered_ids, choices, selection, self)
+        self._verified_edit_worker = worker
+        worker.finished.connect(
+            lambda: self._finish_verified_playlist_edit(worker, previous_state, commit)
+        )
+        self._set_run_state(RunState.PLAYLIST)
+        self.library_panel.start_button.setEnabled(False)
+        self.toolbar.set_generate_enabled(False)
+        self.status_bar.show_progress()
+        self.status_bar.set_status("Audioprüfung der gewünschten Änderung läuft …")
+        worker.start()
+
+    def _finish_verified_playlist_edit(self, worker, previous_state, commit):
+        if worker is not self._verified_edit_worker:
+            return
+        self._verified_edit_worker = None
+        worker.deleteLater()
+        if self._close_pending:
+            return
+        if self.run_state == RunState.CANCELLING:
+            self._finish_run(previous_state, "Audioprüfung abgebrochen. Bisheriges Set bleibt erhalten.")
+            return
+        if self.run_state != RunState.PLAYLIST:
+            return
+        if self.current_generation_result is not worker.base:
+            self._finish_run(previous_state, "Audioprüfung verworfen. Das Set wurde zwischenzeitlich geändert.")
+            return
+        if worker.result is None:
+            self._finish_run(previous_state, f"Audioprüfung fehlgeschlagen: {worker.error}")
+            return
+        try:
+            status = commit(worker.result)
+        except Exception as error:
+            get_error_reporter().log_error("verified_playlist_edit", str(error), {})
+            status = f"Übernahme fehlgeschlagen: {error}"
+        self._finish_run(previous_state, status)
+
     def _on_candidate_chosen(self, index: int, candidate_key) -> None:
         """Klick in der Kandidatentabelle: Wahl je Paar merken, Uebergaenge neu
         berechnen und verteilen (Preview, Timeline, Export folgen)."""
-        if self._run_is_active():
+        if self._close_pending or self._run_is_active():
             self.status_bar.set_status(
                 "Kandidatenwahl ist während eines laufenden Vorgangs gesperrt."
             )
@@ -7410,10 +7487,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         if kandidat is None:
             return
         pfad_a, pfad_b = rec.from_track.filePath, rec.to_track.filePath
-        rollback_state = None
-        persistiert = False
-        try:
-            rollback_state = candidate_choices.merke(
+        def persist():
+            return candidate_choices.merke(
                 pfad_a, pfad_b,
                 t_out=float(kandidat["t_out"]), t_in=float(kandidat["t_in"]),
                 blend_bars=int(kandidat["blend_bars"]),
@@ -7421,7 +7496,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 bpm_b=float(rec.to_track.bpm),
                 overlap_sec=float(kandidat["overlap_sec"]),
             )
-            persistiert = True
+
+        def publish():
             _, neue_quality, plan = self._berechne_uebergaenge(
                 self.playlist_panel.bpm_tolerance,
                 deepcopy(self.playlist_panel.scoring_context),
@@ -7432,36 +7508,9 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 deepcopy(self.playlist_panel.scoring_context),
                 quality_metrics=neue_quality,
             )
-        except Exception as exc:
-            rollback_fehler = None
-            if persistiert:
-                try:
-                    candidate_choices.stelle_wieder_her(rollback_state)
-                except Exception as rollback_exc:
-                    rollback_fehler = rollback_exc
-                    get_error_reporter().log_error(
-                        "candidate_choice_rollback", str(rollback_exc),
-                        {"from": pfad_a, "to": pfad_b},
-                    )
-            get_error_reporter().log_error(
-                "candidate_choice", str(exc), {"from": pfad_a, "to": pfad_b}
-            )
-            if not persistiert:
-                status = (
-                    "Speichern der Kandidatenwahl fehlgeschlagen; bestehender "
-                    f"Stand bleibt unveraendert: {exc}"
-                )
-            elif rollback_fehler is None:
-                status = (
-                    "Kandidatenwahl fehlgeschlagen; vorheriger gespeicherter "
-                    "Stand wurde wiederhergestellt: "
-                    f"{exc}"
-                )
-            else:
-                status = (
-                    "Kandidatenwahl und Rollback fehlgeschlagen; gespeicherte Wahl "
-                    f"bitte pruefen: {rollback_fehler}"
-                )
+
+        status = self._persist_candidate_choice(pfad_a, pfad_b, persist, publish)
+        if status is not None:
             self.status_bar.set_status(status)
             return
         self.mix_tips_panel.verwerfe_preview(index)
@@ -7496,41 +7545,61 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         from_track = occurrence_by_id[boundary.from_occurrence_id].track
         to_track = occurrence_by_id[boundary.to_occurrence_id].track
         pfad_a, pfad_b = from_track.filePath, to_track.filePath
+        ordered_ids = tuple(
+            occurrence.occurrence_id for occurrence in altes_result.occurrences
+        )
+        choice_snapshot = altes_result.candidate_choice_snapshot_dict()
+        choice = {
+            "t_out": kandidat.t_out,
+            "t_in": kandidat.t_in,
+            "blend_bars": kandidat.blend_bars,
+            "bpm_a": float(from_track.bpm),
+            "bpm_b": float(to_track.bpm),
+            "overlap_sec": kandidat.overlap_sec,
+        }
+        choice_snapshot[candidate_choices.schluessel(pfad_a, pfad_b)] = {
+            **choice, "version": candidate_choices._AUDIT_VERSION,
+        }
+        if self.library_panel.verify_audio_box.isChecked():
+            self.mix_tips_panel.restore_candidate_selection(index, boundary.selected)
+            self._start_verified_playlist_edit(
+                altes_result, ordered_ids, choice_snapshot,
+                lambda result: self._commit_result_candidate_choice(
+                    index, kandidat.rang, pfad_a, pfad_b, choice, lambda: result
+                ),
+                selection=(index, kandidat),
+            )
+            return
+        status = self._commit_result_candidate_choice(
+            index, kandidat.rang, pfad_a, pfad_b, choice,
+            lambda: rebuild_result_for_order(
+                altes_result, ordered_ids, choice_snapshot=choice_snapshot,
+            ),
+        )
+        self.status_bar.set_status(status)
+
+    def _commit_result_candidate_choice(self, index, rank, pfad_a, pfad_b, choice, build):
+        status = self._persist_candidate_choice(
+            pfad_a, pfad_b,
+            lambda: candidate_choices.merke(pfad_a, pfad_b, **choice),
+            lambda: self._publiziere_generation_result(build()),
+        )
+        if status is not None:
+            return status
+        self.mix_tips_panel.verwerfe_preview(index)
+        return (
+            f"Kandidat Rang {rank} fuer Uebergang "
+            f"{index + 1}\u2192{index + 2} gewaehlt — Vorschau, Zeitlinie und Export folgen."
+        )
+
+    @staticmethod
+    def _persist_candidate_choice(pfad_a, pfad_b, persist, publish):
         rollback_state = None
         persistiert = False
         try:
-            rollback_state = candidate_choices.merke(
-                pfad_a,
-                pfad_b,
-                t_out=kandidat.t_out,
-                t_in=kandidat.t_in,
-                blend_bars=kandidat.blend_bars,
-                bpm_a=float(from_track.bpm),
-                bpm_b=float(to_track.bpm),
-                overlap_sec=kandidat.overlap_sec,
-            )
+            rollback_state = persist()
             persistiert = True
-            ordered_ids = tuple(
-                occurrence.occurrence_id
-                for occurrence in altes_result.occurrences
-            )
-            choice_snapshot = altes_result.candidate_choice_snapshot_dict()
-            choice_key = candidate_choices.schluessel(pfad_a, pfad_b)
-            choice_snapshot[choice_key] = {
-                "t_out": kandidat.t_out,
-                "t_in": kandidat.t_in,
-                "blend_bars": kandidat.blend_bars,
-                "version": candidate_choices._AUDIT_VERSION,
-                "bpm_a": float(from_track.bpm),
-                "bpm_b": float(to_track.bpm),
-                "overlap_sec": kandidat.overlap_sec,
-            }
-            neues_result = rebuild_result_for_order(
-                altes_result,
-                ordered_ids,
-                choice_snapshot=choice_snapshot,
-            )
-            self._publiziere_generation_result(neues_result)
+            publish()
         except Exception as exc:
             rollback_fehler = None
             if persistiert:
@@ -7561,13 +7630,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                     "Kandidatenwahl und Rollback fehlgeschlagen; gespeicherte Wahl "
                     f"bitte pruefen: {rollback_fehler}"
                 )
-            self.status_bar.set_status(status)
-            return
-        self.mix_tips_panel.verwerfe_preview(index)
-        self.status_bar.set_status(
-            f"Kandidat Rang {kandidat.rang} fuer Uebergang "
-            f"{index + 1}\u2192{index + 2} gewaehlt — Vorschau, Zeitlinie und Export folgen."
-        )
+            return status
+        return None
 
     def _on_playlist_reorder_failed(self, message):
         """Meldet auch einen fehlgeschlagenen Tabellen-Rollback wahrheitsgetreu."""
@@ -7583,7 +7647,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
 
     def _on_playlist_reordered(self, alter_zustand=None):
         """Aktualisiert alle Reorder-Views atomar oder stellt den Vorzustand her."""
-        if self.run_state in ACTIVE_RUN_STATES:
+        if self._close_pending or self._run_is_active():
             self.status_bar.set_status(
                 "Umsortieren ist waehrend eines laufenden Vorgangs gesperrt."
             )
@@ -7597,6 +7661,16 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             from hpg_core.playlist import rebuild_result_for_order
 
             altes_result = self.current_generation_result
+            if self.library_panel.verify_audio_box.isChecked():
+                def commit(result):
+                    self._publiziere_generation_result(result)
+                    return "Playlist umsortiert. Audioprüfung bestanden."
+
+                self._start_verified_playlist_edit(
+                    altes_result, alter_zustand,
+                    altes_result.candidate_choice_snapshot_dict(), commit,
+                )
+                return
             try:
                 neues_result = rebuild_result_for_order(
                     altes_result,
@@ -7838,6 +7912,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
 
     def restart_app(self):
         """Zurueck zum Library-Panel, Playlist verwerfen."""
+        if self._verified_edit_worker is not None:
+            self.cancel_analysis()
+            self.status_bar.set_status("Neustart nach Abschluss des Abbruchs erneut ausloesen.")
+            return
         if self.worker and self.worker.isRunning():
             self.cancel_analysis()
             self.status_bar.set_status("Neustart nach Abschluss des Abbruchs erneut ausloesen.")
@@ -7920,6 +7998,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             self.worker,
             self.ai_worker,
             self.playlist_worker,
+            self._verified_edit_worker,
             self._dependency_worker,
             getattr(self.mix_tips_panel, "_render_worker", None),
             *self.mix_tips_panel._render_workers,
@@ -8070,7 +8149,9 @@ if __name__ == "__main__":
     apply_dark_theme(app)
 
     # Create and show main window
-    window = MainWindow()
+    settings_file = os.environ.get("HPG_UI_SETTINGS_FILE")
+    settings = QSettings(settings_file, QSettings.Format.IniFormat) if settings_file else None
+    window = MainWindow(settings=settings)
     window.show()
 
     # Wartung nutzt denselben App-Worker, ohne gespeicherte Ordnerwahl,

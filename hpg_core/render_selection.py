@@ -11,7 +11,7 @@ from .playlist import (PlaylistGenerationResult, rebuild_result_for_order,
                        _resolve_track_genre, _normalize_energy_direction)
 from .pair_candidates import rank_pair_candidates, MAX_RESERVE_COMBINATIONS
 from .candidate_choices import schluessel
-from .transition_renderer import TransitionClipSpec, BeatSyncError
+from .transition_renderer import TransitionClipSpec, BeatSyncError, TransitionLoudnessError
 from .hearing_playback import render_wav_bytes, MAX_PLAYBACK_BYTES
 
 
@@ -25,7 +25,7 @@ class RenderSelection:
 
 
 def render_with_reserve(result, index, sources, checkpoint, *, render=render_wav_bytes):
-    """Nur BeatSyncError erlaubt eine Alternative; IO/Abbruch bleiben Fehler.
+    """Beat- oder Lautheitsfehler erlauben Alternativen; IO/Abbruch bleiben Fehler.
 
     Standardplan zuerst, danach maximal 30 qualifizierte Kombinationen.
     Kein Persistieren von Kandidatenwahlen, kein Audio auf Datentraeger.
@@ -60,7 +60,7 @@ def render_with_reserve(result, index, sources, checkpoint, *, render=render_wav
         tried.add(identity)
         try:
             audio = render(asdict(spec), sources)
-        except BeatSyncError as error:
+        except (BeatSyncError, TransitionLoudnessError) as error:
             rejected.append((identity, str(error)))
             checkpoint()
             return None
@@ -101,4 +101,6 @@ def render_with_reserve(result, index, sources, checkpoint, *, render=render_wav
         selected = attempt(updated)
         if selected is not None:
             return selected
-    raise BeatSyncError(f'Kein synchron renderbarer Kandidat in der begrenzten Reserve ({len(tried)} Specs)')
+    raise BeatSyncError(
+        f'Kein Kandidat bestand die Audioprüfung in der begrenzten Reserve ({len(tried)} Specs)'
+    )

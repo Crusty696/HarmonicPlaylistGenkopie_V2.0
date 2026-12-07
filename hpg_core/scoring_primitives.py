@@ -2,6 +2,17 @@
 
 VOCAL_CLASH_PENALTY = 0.06  # Abzug nur bei beidseitig bekannten Vocals.
 
+
+def energy_direction_score(delta: float, direction: str | None) -> float:
+    """Bewertet ungeplante Energieverluste stärker als gleich große Anstiege."""
+    if direction == "up":
+        return min(1.0, max(0.0, delta) / 50.0)
+    if direction == "down":
+        return min(1.0, max(0.0, -delta) / 50.0)
+    deviation = delta if delta >= 0.0 else -2.0 * delta
+    return max(0.0, 1.0 - deviation / (50.0 if direction == "maintain" else 100.0))
+
+
 def combine_weighted(
     components: dict[str, float | None], weights: dict[str, float]
 ) -> float:

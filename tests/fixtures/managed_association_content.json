@@ -7,7 +7,7 @@
     "manifest_sha256": "$MANIFEST_SHA256"
   },
   "sha256_by_mode": {
-    "single": "66a635803857a9d128e913dd6f812864448c4ea018f7120085337e8c64453923",
-    "multi": "c461e1cb1b296bac8af97c03c05e1dac312603ca867efd2d11a2219c830d8f0c"
+    "single": "1cba89f6b5b46d25426e94b73d19af4ba86a4c6acb91f1c08b66e62735d274c8",
+    "multi": "90c5d05a41bdaa63f9b9655a1410cd2c34fbd81f5b8389683c258bac75a708f1"
   }
 }

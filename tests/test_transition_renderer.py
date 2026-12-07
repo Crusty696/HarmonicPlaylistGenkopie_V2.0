@@ -79,6 +79,33 @@ def _make_stereo_signal(frames: int, sr: int = 44100,
     return np.stack([wave, wave], axis=1)
 
 
+def test_final_loudness_matches_solo_decks_and_recovers_blend_dip():
+    from hpg_core.transition_renderer import _balance_rendered_loudness, _measure_segment_loudness
+
+    sr = 8000
+    length = 4 * sr
+    a = _make_stereo_signal(length, sr, 240.0) * 0.40
+    crossfade = _make_stereo_signal(length, sr, 240.0) * 0.20
+    b = _make_stereo_signal(length, sr, 1000.0) * 0.30
+    mix = np.concatenate((a, crossfade, b))
+    result = _balance_rendered_loudness(mix, sr, length, length, strict=True)
+    a_lufs = _measure_segment_loudness(result[:length], sr)
+    b_lufs = _measure_segment_loudness(result[-length:], sr)
+    assert abs(a_lufs - b_lufs) <= 0.5
+    assert abs(_measure_segment_loudness(result[length:2 * length], sr) - a_lufs) <= 2.0
+
+
+def test_final_loudness_rejects_a_silent_blend():
+    from hpg_core.transition_renderer import TransitionLoudnessError, _balance_rendered_loudness
+
+    sr = 8000
+    length = 3 * sr
+    part = _make_stereo_signal(length, sr)
+    mix = np.concatenate((part, np.zeros_like(part), part))
+    with pytest.raises(TransitionLoudnessError, match="Blende"):
+        _balance_rendered_loudness(mix, sr, length, length, strict=True)
+
+
 def _strict_spec(**overrides) -> TransitionClipSpec:
     values = dict(
         track_a_path="a.wav",
@@ -477,6 +504,27 @@ class TestStrictRenderFehlerpfade:
             "hpg_core.transition_renderer._load_segment",
             lambda *_args, **_kwargs: segment.copy(),
         )
+
+    @pytest.mark.parametrize("status_b, use_reference", [
+        ("verified", True), ("mismatch", False),
+    ])
+    def test_beat_reference_checks_do_not_require_bar_alignment(
+        self, monkeypatch, tmp_path, status_b, use_reference,
+    ):
+        self._mock_audio(monkeypatch)
+        alignment = Mock(side_effect=lambda _a, b, *_args, **kwargs: b[kwargs["lead_frames"]:])
+        verify = Mock(side_effect=lambda _a, b, *_args, **_kwargs: b)
+        monkeypatch.setattr("hpg_core.transition_renderer._align_beat_phase", alignment)
+        monkeypatch.setattr("hpg_core.transition_renderer._synchronize_and_verify_kicks", verify)
+        spec = _strict_spec(
+            downbeat_reliable_a=True, downbeat_reliable_b=True,
+            beatgrid_status_a="verified", beatgrid_status_b=status_b,
+        )
+
+        render_transition_clip(spec, str(tmp_path / "beat-reference.wav"))
+
+        assert alignment.call_args.kwargs["bar_aligned"] is False
+        assert (verify.call_args.kwargs["reference_phases"] is not None) is use_reference
 
     def test_stretch_clamp_lehnt_ab_ohne_datei_zu_schreiben(self, monkeypatch):
         self._mock_audio(monkeypatch)

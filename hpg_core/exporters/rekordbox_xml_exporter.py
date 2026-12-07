@@ -17,7 +17,10 @@ import os
 import tempfile
 import xml.etree.ElementTree as ET
 from typing import List, Optional
-from ..downbeat import REFERENCE_BEATGRID_CONFIDENCE
+from ..downbeat import (
+    BEATGRID_MIN_WINDOWS, EXACT_BEAT_SYNC_TOLERANCE_SECONDS,
+    REFERENCE_BEATGRID_CONFIDENCE,
+)
 from ..config import METER
 from ..mix_candidates import quantize_to_points
 from ..dj_brain import effective_track_phrase_unit, _verified_native_phrase_grid
@@ -27,6 +30,44 @@ from ..models import (
 from .base_exporter import BaseExporter, ExportReport
 
 logger = logging.getLogger(__name__)
+
+
+def _to_rekordbox_time(track: Track, seconds: float) -> float:
+    """HPG-Zeit (Zeitachse des dekodierten Audios) in Rekordbox-Zeit umrechnen.
+
+    HPG rechnet einen festen Versatz zwischen Rekordbox-Raster und dekodiertem
+    Audio (z. B. MP3-Verzoegerung) in Raster, Phrasen und Cues ein. Rekordbox
+    selbst behaelt seine Zeitachse: Der Export zieht den Versatz wieder ab.
+    """
+    offset_ms = float(getattr(track, "grid_time_offset_ms", 0.0) or 0.0)
+    return max(0.0, float(seconds) - offset_ms / 1000.0)
+
+
+def _verified_imported_reference(track: Track, first_downbeat: float) -> bool:
+    """Erkennt einen unveränderten, audio-geprüften Taktanker aus Rekordbox."""
+    if track.bar_position_status != "reference_candidate":
+        return False
+    anchor = track.measurement_diagnostics.get("anchor") or {}
+    comparison = anchor.get("bar_position_comparison") or {}
+    reference = anchor.get("reference") or {}
+    grid = (reference.get("measurement") or {}).get("grid") or {}
+    error_ms = grid.get("max_phase_error_ms")
+    return (
+        anchor.get("method") == "rekordbox"
+        and comparison.get("status") == "unknown"
+        and all(
+            rotation == 0
+            for window in comparison.get("windows", ())
+            for rotation in window.get("rotation_candidates", ())
+        )
+        and reference.get("path_match") == "exact_path"
+        and anchor.get("anchor_s") == reference.get("anchor_s") == first_downbeat
+        and reference.get("bpm") == reference.get("target_bpm") == track.bpm
+        and grid.get("status") == "verified"
+        and grid.get("windows_checked", 0) >= BEATGRID_MIN_WINDOWS
+        and type(error_ms) in (int, float)
+        and 0.0 <= error_ms <= EXACT_BEAT_SYNC_TOLERANCE_SECONDS * 1000.0
+    )
 
 try:
     from pyrekordbox.rbxml import RekordboxXml
@@ -419,9 +460,9 @@ class RekordboxXMLExporter(BaseExporter):
         Ein falsches Beatgrid landet in der Rekordbox-Bibliothek des Nutzers
         und ist dort schlimmer als gar keines.
 
-        Native Analysegrids verwenden dieselbe Herkunfts-, Zeitkorrektur- und
-        Ankerprüfung wie der Renderer. Das ist technische Freigabe, keine
-        unabhängige musikalische Takt-1-Abnahme.
+        Bei fehlender zweiter Taktmessung kann der am Quellaudio bestätigte,
+        unveränderte Taktanker aus der exakt zugeordneten Rekordbox-Datei
+        übernommen werden. Native Analysegrids behalten ihre eigene Prüfung.
         """
         if getattr(track, "bar_position_usage_blocked", False):
             return 0, [
@@ -440,9 +481,10 @@ class RekordboxXMLExporter(BaseExporter):
             reference_grid = (
                 source == "rekordbox"
                 and getattr(track, "beatgrid_status", "unknown") == "verified"
-                and getattr(track, "reference_bar_position_verified", False)
                 and getattr(track, "downbeat_confidence", 0.0)
                 == REFERENCE_BEATGRID_CONFIDENCE
+                and (getattr(track, "reference_bar_position_verified", False)
+                     or _verified_imported_reference(track, first_downbeat))
             )
             if (
                 hasattr(rb_track, "add_tempo")
@@ -452,7 +494,7 @@ class RekordboxXMLExporter(BaseExporter):
                 and 0.0 <= first_downbeat < float(track.duration)
             ):
                 rb_track.add_tempo(
-                    Inizio=first_downbeat,
+                    Inizio=_to_rekordbox_time(track, first_downbeat),
                     Bpm=float(track.bpm),
                     Metro="4/4",
                     Battito=1,
@@ -494,10 +536,20 @@ class RekordboxXMLExporter(BaseExporter):
                 eff_in, suppress_mix_in = None, True
             elif mix_out is None and mix_in is not None:
                 eff_out, suppress_mix_out = None, True
-        if not self._cue_export_allowed(
+        allowed = self._cue_export_allowed(
             track, eff_in, eff_out,
             allow_partial=suppress_mix_in or suppress_mix_out,
-        ):
+        )
+        if not allowed and eff_in is not None and eff_out is not None:
+            # Ein Standardpunkt kann neben einem gültigen PSSI-Planpunkt auf
+            # dem alten konstanten Raster liegen. Der Planpunkt bleibt bindend.
+            if mix_in is None and mix_out is not None:
+                eff_in = None
+                allowed = self._cue_export_allowed(track, None, eff_out, allow_partial=True)
+            elif mix_out is None and mix_in is not None:
+                eff_out = None
+                allowed = self._cue_export_allowed(track, eff_in, None, allow_partial=True)
+        if not allowed:
             return 0, [
                 f"{track.filePath}: Cues ausgelassen (Coverage/Schema/Provenienz unzureichend)"
             ]
@@ -506,19 +558,25 @@ class RekordboxXMLExporter(BaseExporter):
         count = 0
         try:
             # pyrekordbox-API: Hot Cue = Num>=0, Memory Cue = Num=-1
+            # HPG rechnet intern auf der Zeitachse des dekodierten Audios;
+            # Rekordbox bekommt seine eigene Zeitachse zurueck (Versatz abziehen).
             if eff_in is not None and eff_in >= 0:
-                rb_track.add_mark(Name="MIX IN", Type="cue", Start=eff_in, Num=0)
-                rb_track.add_mark(Name="MIX IN", Type="cue", Start=eff_in, Num=-1)
+                start_in = _to_rekordbox_time(track, eff_in)
+                rb_track.add_mark(Name="MIX IN", Type="cue", Start=start_in, Num=0)
+                rb_track.add_mark(Name="MIX IN", Type="cue", Start=start_in, Num=-1)
                 count += 2
 
             if eff_out is not None and eff_out >= 0:
-                rb_track.add_mark(Name="MIX OUT", Type="cue", Start=eff_out, Num=1)
-                rb_track.add_mark(Name="MIX OUT", Type="cue", Start=eff_out, Num=-1)
+                start_out = _to_rekordbox_time(track, eff_out)
+                rb_track.add_mark(Name="MIX OUT", Type="cue", Start=start_out, Num=1)
+                rb_track.add_mark(Name="MIX OUT", Type="cue", Start=start_out, Num=-1)
                 count += 2
 
             # Kandidaten-Cues (Spec Abschnitt 4): alle Kandidaten als Memory-Cues
             for name, start in extra or ():
-                rb_track.add_mark(Name=str(name), Type="cue", Start=float(start), Num=-1)
+                rb_track.add_mark(
+                    Name=str(name), Type="cue",
+                    Start=_to_rekordbox_time(track, float(start)), Num=-1)
                 count += 1
 
             # Sektions-Cues: erkannte Drops/Breakdowns als Memory Cues
@@ -527,7 +585,8 @@ class RekordboxXMLExporter(BaseExporter):
                 start = section.get("start_time")
                 if label in ("drop", "breakdown") and start and start > 0:
                     rb_track.add_mark(
-                        Name=label.upper(), Type="cue", Start=float(start), Num=-1
+                        Name=label.upper(), Type="cue",
+                        Start=_to_rekordbox_time(track, float(start)), Num=-1
                     )
                     count += 1
             return count, []

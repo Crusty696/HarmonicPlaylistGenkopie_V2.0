@@ -98,6 +98,52 @@ def make_exporter():
     return RekordboxXMLExporter()
 
 
+@pytest.mark.parametrize("path_match, anchor_s, reference_status, comparison_status, rotations, accepted", [
+  ("exact_path", 0.024, "verified", "unknown", [], True),
+  ("unknown", 0.024, "verified", "unknown", [], False),
+  ("exact_path", 0.450, "verified", "unknown", [], False),
+  ("exact_path", 0.024, "mismatch", "unknown", [], False),
+  ("exact_path", 0.024, "verified", "candidate_rotation", [1], False),
+  ("exact_path", 0.024, "verified", "unknown", [1], False),
+])
+def test_xml_exports_unchanged_audio_verified_rekordbox_anchor(
+    path_match, anchor_s, reference_status, comparison_status, rotations, accepted,
+):
+  from unittest.mock import Mock
+
+  track = make_track(bpm=138.0, duration=300.0)
+  track.beatgrid_source = "rekordbox"
+  track.beatgrid_status = "verified"
+  track.first_downbeat = 0.024
+  track.downbeat_confidence = 1.0
+  track.bar_position_status = "reference_candidate"
+  track.measurement_diagnostics = {
+    "anchor": {
+      "method": "rekordbox", "anchor_s": 0.024,
+      "bar_position_comparison": {
+        "status": comparison_status,
+        "windows": [{"rotation_candidates": rotations}],
+      },
+      "reference": {
+        "path_match": path_match, "anchor_s": anchor_s, "bpm": 138.0, "target_bpm": 138.0,
+        "measurement": {"grid": {
+          "status": reference_status, "windows_checked": 3, "max_phase_error_ms": 5.344,
+        }},
+      },
+    },
+  }
+  backend = Mock()
+
+  count, errors = make_exporter()._add_beat_grid(backend, track)
+
+  assert count == int(accepted)
+  assert bool(errors) is not accepted
+  if accepted:
+    backend.add_tempo.assert_called_once_with(Inizio=0.024, Bpm=138.0, Metro="4/4", Battito=1)
+  else:
+    backend.add_tempo.assert_not_called()
+
+
 def make_export(playlist, out_path, fake_xml=None, transitions=None):
   """Fuehrt export() mit FakeRekordboxXml durch."""
   _xml = fake_xml or FakeRekordboxXml()
@@ -658,6 +704,25 @@ class TestKandidatenCues:
     _, errors = make_exporter()._add_cue_points(None, rb, t, **plan)
     assert not errors and expected in rb.marks
     assert [mark for mark in rb.marks if mark[2] >= 0] == [expected]
+
+  @pytest.mark.parametrize("plan,expected", [
+    ({"mix_out": 192.0}, ("MIX OUT", 192.0, 1)),
+    ({"mix_in": 82.3}, ("MIX IN", 82.3, 0)),
+    ({"mix_out": 191.0}, None),
+  ])
+  def test_plan_cue_is_checked_independently_of_unaligned_pssi_default(self, plan, expected):
+    track = make_track(bpm=138.0, duration=300.0, mix_in_point=60.0,
+                       mix_out_point=200.0, outro_covered=True)
+    track.beatgrid_source = "rekordbox"
+    track.beatgrid_status = "verified"
+    track.phrases = [{"start_s": 0.024, "end_s": 82.3}]
+    track.phrase_grid = [0.024, 82.3, 192.0, 300.0]
+    rb = _MarkRb()
+
+    _, errors = make_exporter()._add_cue_points(None, rb, track, **plan)
+
+    assert [mark for mark in rb.marks if mark[2] >= 0] == ([expected] if expected else [])
+    assert bool(errors) is (expected is None)
 
   def test_ohne_outro_covered_keine_cues(self, tmp_path):
     a = make_track(filePath=str(tmp_path / "a.mp3"), duration=300.0, mix_in_point=60.0,

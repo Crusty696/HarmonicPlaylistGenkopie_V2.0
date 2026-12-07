@@ -66,3 +66,43 @@ def test_score_nutzt_effektive_blenddauer(monkeypatch):
     pc.score_pair(track_a, track_b, out_a, in_b, 16)
 
     assert gesehen == [pytest.approx(deckel - out_a.t)]
+
+
+def test_native_diagnose_uses_absolute_audio_paths_without_a_cache(monkeypatch, tmp_path):
+    import json
+    from pathlib import Path
+
+    from validation import diagnose_native_sequence as diagnose
+
+    library = tmp_path / "collection"
+    library.mkdir()
+    audio = library / "snowwhite.wav"
+    audio.touch()
+    (library / "ladyboy-folder").mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "missing-appdata"))
+    monkeypatch.setattr(diagnose, "__file__", str(tmp_path / "diagnose_native_sequence.py"))
+    monkeypatch.setattr(diagnose, "configured_mode", lambda: 2)
+    monkeypatch.setattr(diagnose.sys, "argv", ["diagnose_native_sequence.py", "collection"])
+
+    class Worker:
+        def __init__(self, *_args):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def call(self, payload, *, deadline):
+            request = json.loads(payload)
+            assert Path(request["path"]) == audio
+            return json.dumps({"status": "ok", "grid": []}).encode()
+
+    monkeypatch.setattr(diagnose, "OwnedModelProcess", Worker)
+    diagnose.main()
+
+    reports = list((tmp_path / "beat-sequence-2026-11-18").glob("raw-*.json"))
+    assert len(reports) == 1
+    assert Path(json.loads(reports[0].read_text(encoding="utf8"))["path"]) == audio

@@ -630,6 +630,19 @@ def test_score_energie_richtung_und_trend():
     assert t_w["energy"] == pytest.approx(0.8)
 
 
+def test_ungeplanter_energieabfall_verliert_gegen_gleich_grossen_anstieg():
+    a, b = _track(), _track("b.mp3")
+    outgoing = _voll(160.0, energy_lokal=70)
+    lower = _voll(80.0, energy_lokal=60, energy_trend="stable")
+    higher = _voll(80.0, energy_lokal=80, energy_trend="stable")
+    _, drop, _ = score_pair(a, b, outgoing, lower, 16)
+    _, rise, _ = score_pair(a, b, outgoing, higher, 16)
+    _, cooldown, _ = score_pair(a, b, outgoing, lower, 16, energy_direction="down")
+
+    assert 0.0 < drop["energy"] < rise["energy"]
+    assert cooldown["energy"] > 0.0
+
+
 def test_score_struktur_und_mood():
     a, b = _track(), _track("b.mp3")
     a.sections[1]["label"] = "breakdown"
