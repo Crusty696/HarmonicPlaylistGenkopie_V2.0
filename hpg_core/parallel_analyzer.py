@@ -419,6 +419,10 @@ class ParallelAnalyzer:
                                             action = "Aus Analyse-Cache geladen" if getattr(track, "analysis_origin", None) == "cache" else "Neu analysiert"
                                             status_msg = f"{action}: {os.path.basename(file_path)}"
                                         else:
+                                            logger.warning(
+                                                "Analyse fehlgeschlagen: %s",
+                                                os.path.basename(file_path),
+                                            )
                                             track = None
                                             batch_results[idx] = None
                                             status_msg = f"[FAILED] {os.path.basename(file_path)}"
@@ -548,6 +552,10 @@ class ParallelAnalyzer:
                                     action = "Aus Analyse-Cache geladen" if getattr(track, "analysis_origin", None) == "cache" else "Neu analysiert"
                                     status_msg = f"{action} (Wiederherstellung): {os.path.basename(file_path)}"
                                 else:
+                                    logger.warning(
+                                        "Analyse im Safe-Modus fehlgeschlagen: %s",
+                                        os.path.basename(file_path),
+                                    )
                                     track = None
                                     status_msg = f"[FAILED] {os.path.basename(file_path)}"
                             except (BrokenProcessPool, RuntimeError) as e:

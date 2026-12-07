@@ -5,7 +5,7 @@ Exports playlists in Rekordbox XML format with full metadata:
 - BPM, Key, Genre
 - Hot Cues A/B + Memory Cues fuer Mix In/Out
 - Memory Cues fuer erkannte Sektionen (Drop/Breakdown)
-- Beat Grid (TEMPO-Element, Anker bei 0.0s)
+- Beat Grid (TEMPO-Element mit verifiziertem Taktanker)
 - Playlist Hierarchy
 
 Compatible with Rekordbox 5.x, 6.x, 7.x

@@ -68,12 +68,16 @@ class ReferenceGrid(list):
 
 
 def shift_grid(grid, offset_ms: float) -> 'ReferenceGrid':
-    """Alle Ticks um ``offset_ms`` verschieben (negativ = frueher)."""
+    """Alle Ticks um ``offset_ms`` verschieben (negativ = frueher).
+
+    Ticks, die vor den Audiostart rutschen, entfallen: ein negativer Anker
+    verletzt den Mess- und Cache-Vertrag. Die Taktphase bleibt erhalten.
+    """
     seconds = float(offset_ms) / 1000.0
-    shifted = ReferenceGrid(
+    return ReferenceGrid(
         {**point, 'time': float(point['time']) + seconds} for point in grid
+        if float(point['time']) + seconds >= 0.0
     )
-    return shifted
 
 
 def shift_phrases(phrases, offset_ms: float, *, duration: float = float("inf")):

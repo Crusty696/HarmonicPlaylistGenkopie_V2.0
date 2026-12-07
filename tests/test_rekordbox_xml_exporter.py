@@ -647,6 +647,78 @@ def _kand(rang, t_out, t_in, schema_out, schema_in):
           "out_a": {"schema": [schema_out]}, "in_b": {"schema": [schema_in]}}
 
 
+@pytest.mark.parametrize("anchor_s,offsets_ms", [
+  (0.120, (24.0, -30.0)),
+  (0.120, (-30.0, 24.0)),
+])
+def test_mp3_xml_restores_rekordbox_times(tmp_path, anchor_s, offsets_ms):
+  from xml.etree import ElementTree as ET
+
+  from hpg_core.grid_evidence import shift_cues, shift_grid, shift_phrases
+
+  tracks = []
+  for name, offset_ms in zip(("out", "in"), offsets_ms):
+    first_downbeat = shift_grid([{"time": anchor_s, "beat": 1}], offset_ms)[0]["time"]
+    phrases = shift_phrases([
+      {"start_s": start, "end_s": start + 8.0} for start in (16, 32, 48, 192, 208, 224)
+    ], offset_ms)
+    tracks.append(make_track(
+      filePath=str(tmp_path / f"{name}.mp3"), title=name, bpm=120.0,
+      first_downbeat=first_downbeat, beatgrid_source="rekordbox",
+      bar_position_status="reference_candidate", grid_time_offset_ms=offset_ms,
+      measurement_diagnostics={"anchor": {
+        "method": "rekordbox", "anchor_s": first_downbeat,
+        "bar_position_comparison": {"status": "unknown", "windows": []},
+        "reference": {
+          "path_match": "exact_path", "anchor_s": first_downbeat,
+          "bpm": 120.0, "target_bpm": 120.0,
+          "measurement": {"grid": {
+            "status": "verified", "windows_checked": 3, "max_phase_error_ms": 3.0,
+          }},
+        },
+      }},
+      phrases=phrases, phrase_grid=[phrase["start_s"] for phrase in phrases],
+      mix_in_point=phrases[0]["start_s"], mix_out_point=phrases[-1]["start_s"],
+      sections=[
+        {"label": "drop", "start_time": 80.0 + offset_ms / 1000.0},
+        {"label": "breakdown", "start_time": 96.0 + offset_ms / 1000.0},
+      ],
+    ))
+
+  outgoing, incoming = tracks
+  alternative_in = shift_cues([{"t": 48.0}], incoming.grid_time_offset_ms)[0]["t"]
+  transition = _rec(outgoing.phrase_grid[3], incoming.phrase_grid[1], [
+    _kand(1, outgoing.phrase_grid[4], alternative_in, "pssi_phrase", "auto_cue"),
+  ])
+  output = tmp_path / "offset.xml"
+  report = make_exporter().export(tracks, str(output), transitions=[transition])
+  xml_tracks = ET.parse(output).findall("./COLLECTION/TRACK")
+
+  assert report.status == "success", report.errors
+  assert report.beatgrids_written == 2
+  assert report.cues_written == 14
+  assert [track.attrib["Name"] for track in xml_tracks] == ["out", "in"]
+  for track, mix_in, mix_out, candidate_name, candidate_time in (
+    (xml_tracks[0], 16.0, 192.0, "HPG K1 OUT pssi_phrase", 208.0),
+    (xml_tracks[1], 32.0, 224.0, "HPG K1 IN auto_cue", 48.0),
+  ):
+    tempos = track.findall("TEMPO")
+    assert len(tempos) == 1
+    assert float(tempos[0].attrib["Inizio"]) == pytest.approx(anchor_s, abs=1e-9)
+    assert tempos[0].attrib["Battito"] == "1"
+    marks = track.findall("POSITION_MARK")
+    assert len(marks) == 7
+    assert {
+      (mark.attrib["Name"], int(mark.attrib["Num"])): float(mark.attrib["Start"])
+      for mark in marks
+    } == pytest.approx({
+      ("MIX IN", 0): mix_in, ("MIX IN", -1): mix_in,
+      ("MIX OUT", 1): mix_out, ("MIX OUT", -1): mix_out,
+      (candidate_name, -1): candidate_time,
+      ("DROP", -1): 80.0, ("BREAKDOWN", -1): 96.0,
+    }, abs=1e-9)
+
+
 class TestKandidatenCues:
   def test_sparse_empfehlung_nutzt_echten_paarindex(self):
     tracks = [make_track(filePath=f"{name}.mp3") for name in "abc"]

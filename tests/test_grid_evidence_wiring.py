@@ -98,6 +98,13 @@ def test_choice_only_applies_to_an_adopted_verified_rekordbox_grid():
         grid, 'rekordbox', SimpleNamespace(status='mismatch')) == ('bass_fold', 0.0)
 
 
+def test_negative_shift_never_yields_an_anchor_before_audio_start():
+    grid = shift_grid(_grid(0.012)[:8], -25.0)
+    assert all(point['time'] >= 0.0 for point in grid)
+    anchor = next(point['time'] for point in grid if point['beat'] == 1)
+    assert anchor == pytest.approx(0.012 + 4 * PERIOD - 0.025)
+
+
 def test_phrases_and_cues_follow_the_same_shift():
     phrases = [{'start_s': 10.0, 'end_s': 20.0, 'label': 'Intro'}]
     cues = [{'t': 5.0, 'name': 'A'}, {'position': 7.0, 'name': 'B'}, {'name': 'ohne'}]
