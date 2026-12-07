@@ -1,6 +1,7 @@
 """Isolierter On-Demand-Render in RAM; keine dauerhaften WAV-Artefakte."""
 
 import io
+import logging
 import math
 import multiprocessing
 import threading
@@ -12,6 +13,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 
 MAX_PLAYBACK_BYTES = 128 * 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 class _NamedWavBuffer(io.BytesIO):
@@ -176,10 +178,25 @@ class HearingAudioWorker(QThread):
             sender.close()
             deadline = time.monotonic() + self.timeout
             while not self._cancel.is_set():
-                if receiver.poll(0.1):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Übergangsrender überschreitet Zeitlimit")
+                if receiver.poll(min(0.1, remaining)):
                     ok, payload = receiver.recv()
                     if self._cancel.is_set():
                         return
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Übergangsrender überschreitet Zeitlimit")
+                    process.join(timeout=min(2.0, remaining))
+                    if self._cancel.is_set():
+                        return
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Übergangsrender überschreitet Zeitlimit")
+                    if process.is_alive():
+                        raise RuntimeError("Renderprozess nach Antwort nicht beendet")
+                    if process.exitcode != 0:
+                        raise RuntimeError(f"Renderprozess fehlerhaft beendet ({process.exitcode})")
                     if ok:
                         if not isinstance(payload, bytes) or len(payload) > MAX_PLAYBACK_BYTES:
                             raise ValueError("Ungültige Playback-Ausgabe")
@@ -189,8 +206,6 @@ class HearingAudioWorker(QThread):
                     return
                 if not process.is_alive():
                     raise RuntimeError(f"Renderprozess beendet ohne Ergebnis ({process.exitcode})")
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Übergangsrender überschreitet Zeitlimit")
         except Exception as exc:
             if not self._cancel.is_set():
                 self.audio_error.emit(str(exc))
@@ -204,5 +219,8 @@ class HearingAudioWorker(QThread):
                     process.join(timeout=2.0)
                 if process.is_alive():
                     process.kill()
-                    process.join()
-                process.close()
+                    process.join(timeout=2.0)
+                if process.is_alive():
+                    logger.error("Renderprozess konnte nicht beendet werden")
+                else:
+                    process.close()

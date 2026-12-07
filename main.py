@@ -157,6 +157,7 @@ from PyQt6.QtCore import (
     QPointF,
     QTimer,
     QSettings,
+    QSignalBlocker,
     QObject,
     QEvent,
     QProcess,
@@ -784,8 +785,7 @@ class TransitionPreviewWidget(QWidget):
         self._player.durationChanged.connect(self._on_duration_changed)
         self._player.playbackStateChanged.connect(self._on_state_changed)
         self._player.errorOccurred.connect(self._on_error)
-        # sliderMoved statt valueChanged — verhindert Feedback-Loop beim Drag
-        self._slider.sliderMoved.connect(self._on_slider_moved)
+        self._slider.valueChanged.connect(self._seek_from_slider)
 
     def set_wav_path(self, path: str):
         """Aufgerufen wenn TransitionRenderWorker clip_ready emittiert."""
@@ -832,7 +832,8 @@ class TransitionPreviewWidget(QWidget):
         self._rate_button.setEnabled(False)
         self._play_btn.setEnabled(False)
         self._slider.setEnabled(False)
-        self._slider.setValue(0)
+        with QSignalBlocker(self._slider):
+            self._slider.setValue(0)
         self._time_label.setText("Fehler")
         # Basistitel verwenden — sonst haengt jeder Fehlversuch ein ⚠ mehr an.
         self._title_label.setText(f"{self._base_title} ⚠ Render fehlgeschlagen")
@@ -887,7 +888,7 @@ class TransitionPreviewWidget(QWidget):
     def _on_position_changed(self, pos_ms: int):
         dur_ms = self._player.duration()
         if dur_ms > 0:
-            # Slider-Wert setzen ohne sliderMoved auszuloesen
+            # Positionsmeldung anzeigen, ohne erneut einen Seek auszulösen.
             self._slider.blockSignals(True)
             self._slider.setValue(int(pos_ms * 1000 / dur_ms))
             self._slider.blockSignals(False)
@@ -913,8 +914,7 @@ class TransitionPreviewWidget(QWidget):
         self._play_btn.setEnabled(False)
         self._time_label.setText("Fehler")
 
-    def _on_slider_moved(self, value: int):
-        """Seek wenn Nutzer den Slider zieht."""
+    def _seek_from_slider(self, value: int):
         dur_ms = self._player.duration()
         if dur_ms > 0:
             self._player.setPosition(int(value * dur_ms / 1000))
@@ -1189,6 +1189,7 @@ class AdvancedParametersWidget(QWidget):
         self.genre_weight.valueChanged.connect(
             lambda v: self.genre_weight_label.setText(f"Gewichtung der Genreähnlichkeit: {v}%")
         )
+        self.genre_mixing.toggled.connect(self._refresh_genre_weight_state)
 
         genre_layout.addWidget(self.genre_weight_label)
         genre_layout.addWidget(self.genre_weight)
@@ -1225,7 +1226,7 @@ class AdvancedParametersWidget(QWidget):
              "Lautheitsunterschied am lokalen Übergang"),
         ):
             slider = QSlider(Qt.Orientation.Horizontal)
-            slider.setRange(0, 100)
+            slider.setRange(0, 99)
             slider.setValue(start)
             slider.setToolTip(
                 f"{erklaerung}. Der Wert gewichtet nur die Rangfolge der "
@@ -1309,7 +1310,7 @@ class AdvancedParametersWidget(QWidget):
         ):
             self.transition_weight_status.setText(
                 "Kandidaten-Gewichte ungültig: Werte müssen endlich und "
-                "zwischen 0 und 100 % liegen."
+                "mindestens 0 und unter 100 % sein."
                 + self._lade_transition_regler()
             )
             return
@@ -1949,10 +1950,16 @@ class AdvancedParametersWidget(QWidget):
         self._set_strategy_control_state(
             self.genre_group,
             self.genre_strategy_hint,
-            [self.genre_mixing, self.genre_weight],
+            [self.genre_mixing],
             "genre_mixing",
             strategy,
         )
+        self._refresh_genre_weight_state()
+
+    def _refresh_genre_weight_state(self):
+        enabled = self.genre_mixing.isEnabledTo(self) and self.genre_mixing.isChecked()
+        self.genre_weight.setEnabled(enabled)
+        self.genre_weight_label.setEnabled(enabled)
 
     def _refresh_energy_control_state(self):
         """Bildet die echte target_energy-Wechselwirkung in der UI ab."""
@@ -6352,6 +6359,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             self.status_bar.set_status(f"Neusortieren nicht gestartet: {exc}")
             return False
         self._run_settings = settings
+        if self.run_state == RunState.CANCELLED:
+            self._set_run_state(RunState.IDLE)
         self.library_panel.start_button.setEnabled(False)
         self.toolbar.set_generate_enabled(False)
         self.status_bar.show_progress()

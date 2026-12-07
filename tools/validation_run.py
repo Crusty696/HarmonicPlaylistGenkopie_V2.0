@@ -192,6 +192,11 @@ def main() -> int:
             idxs = list(range(len(recs)))
         for i in sorted(set(max(0, i) for i in idxs)):
             rec = recs[i]
+            if rec.plan is None:
+                msg = f"kein TransitionPlan fuer Uebergang {i}"
+                print(f"[{label}] Preview {i} fehlgeschlagen: {msg}", flush=True)
+                failures.append(f"{label}: Preview {i} fehlgeschlagen: {msg}")
+                continue
             crossfade = rec.plan.overlap
             out_path = os.path.join(OUT_DIR, f"preview_{label}_{i:02d}.wav")
             try:

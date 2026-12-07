@@ -7,7 +7,7 @@ stellt zurueck), Rekordbox-XML (MIX IN/OUT = Plan, HPG-K-Cues). Ersetzt NICHT
 das Hoeren — es prueft, dass das Gehoerte dem Plan entspricht. Wahl und Regler
 werden in Dateien unter --out geschrieben (Env HPG_CANDIDATE_CHOICES_FILE /
 HPG_TOLERANCES_FILE), die Nutzerdaten bleiben unberuehrt. Aufruf:
-  python tools/e2e_kandidaten_app.py --cache <cache-v42.db> --out <frischer-Ordner>
+  python tools/e2e_kandidaten_app.py --cache <hpg_cache.db> --out <frischer-Ordner>
       [--strategie "Harmonic Flow"] [--bpm 2.0]
 """
 import argparse
@@ -91,7 +91,7 @@ def _controlled_excepthook(exc_type, exc, _traceback) -> None:
 sys.excepthook = _controlled_excepthook
 _ap = argparse.ArgumentParser()
 _ap.add_argument("--out", required=True, help="Ausgabeordner (Clips, XML, Ergebnis-JSON, Wahl-/Regler-Dateien)")
-_ap.add_argument("--cache", required=True, help="Explizite Cache-v42-Datenbank (strikt read-only)")
+_ap.add_argument("--cache", required=True, help="Explizite HPG-Cache-Datenbank (strikt read-only)")
 _ap.add_argument("--strategie", default="Harmonic Flow")
 _ap.add_argument("--bpm", type=float, default=2.0)
 _args = _ap.parse_args()

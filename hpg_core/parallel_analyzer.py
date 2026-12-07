@@ -366,7 +366,17 @@ class ParallelAnalyzer:
                                     if now - submitted_at[future]
                                     >= task_timeout
                                 }
-                                if overdue_futures:
+                                # Bereits fertige Ergebnisse zuerst abholen, auch wenn
+                                # der Parent erst nach ihrer Frist wieder pollt.
+                                done_futures, _ = wait(
+                                    pending_futures,
+                                    timeout=0 if overdue_futures else min(0.5, hang_timeout),
+                                    return_when=FIRST_COMPLETED,
+                                )
+                                if cancel_callback and cancel_callback():
+                                    terminate_executor()
+                                    raise InterruptedError("Analysis cancelled by user")
+                                if overdue_futures and not done_futures:
                                     logger.warning(
                                         "Per-Task-Timeout bei %d Analyse(n) — Pool wird beendet",
                                         len(overdue_futures),
@@ -385,14 +395,6 @@ class ParallelAnalyzer:
                                     terminate_executor()
                                     break
 
-                                done_futures, _ = wait(
-                                    pending_futures,
-                                    timeout=min(0.5, hang_timeout),
-                                    return_when=FIRST_COMPLETED,
-                                )
-                                if cancel_callback and cancel_callback():
-                                    terminate_executor()
-                                    raise InterruptedError("Analysis cancelled by user")
                                 if not done_futures:
                                     # Kurze Polling-Intervalle halten den Cancel
                                     # responsiv; die grosse Deadline bleibt die
@@ -451,21 +453,22 @@ class ParallelAnalyzer:
                                         except InterruptedError:
                                             terminate_executor()
                                             raise
-                                if not pool_broken:
+                                if not pool_broken and overdue_futures.isdisjoint(pending_futures):
                                     submit_available()
                         except TimeoutError:
                             # M10-Fix: Haenger-Deadline gerissen (haengender C-Level-Worker,
                             # den wait() nie als fertig meldet). Restliche Futures verwerfen und
                             # Worker-Prozesse hart beenden — sonst blockiert der
                             # Executor-Shutdown beim Verlassen des with-Blocks endlos.
+                            skipped = [idx for idx in batch_indices if idx not in batch_results]
                             logger.error(
-                                "Batch-Timeout: haengender Worker erkannt — verbleibende Dateien uebersprungen"
+                                "Batch-Timeout: haengender Worker erkannt — Dateien uebersprungen: %s",
+                                ", ".join(os.path.basename(file_paths[idx]) for idx in skipped),
                             )
-                            for fut, idx in future_to_idx.items():
-                                if idx not in batch_results:
-                                    fut.cancel()
-                                    batch_results[idx] = None
-                                    finished_count += 1
+                            for future in pending_futures:
+                                future.cancel()
+                            batch_results.update(dict.fromkeys(skipped))
+                            finished_count += len(skipped)
                             terminate_executor()
 
                         if pool_broken:

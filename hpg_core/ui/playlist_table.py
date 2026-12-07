@@ -7,6 +7,10 @@ from PyQt6.QtWidgets import QTableWidget
 class PlaylistTable(QTableWidget):
     """Verschiebt nur ganze Zeilen durch den bestehenden Modellvertrag."""
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setEditTriggers(self.EditTrigger.NoEditTriggers)
+
     def deleteLater(self):
         # Der Snapshot-Rollback ersetzt die Tabelle noch innerhalb des Drops.
         # Die Drag-Quelle muss bis zur Rueckkehr aus QDrag.exec weiterleben.

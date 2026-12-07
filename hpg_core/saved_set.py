@@ -22,7 +22,7 @@ def _decode_v1_track(row):
     # Vor Cache v184 schrieb das Setformat weder Messmethode noch Zeitversatz.
     if isinstance(row, dict) and "grid_phase_method" not in row and "grid_time_offset_ms" not in row:
         row = {**row, "grid_phase_method": "bass_fold", "grid_time_offset_ms": 0.0}
-    return dict_to_track(row)
+    return dict_to_track(row, check_feature_producer=False)
 
 
 def save_result(path, result):

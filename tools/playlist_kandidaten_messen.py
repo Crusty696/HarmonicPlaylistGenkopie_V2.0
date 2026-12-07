@@ -35,14 +35,20 @@ def zusammenfassung(recs: list, tracks: list, dauer: dict) -> dict:
     inkonsistent = 0
     for r in mit:
         # aktiver Kandidat (Kettenwahl) — nicht zwingend Rang 1
+        kandidaten = getattr(r, "kandidaten", None) or []
+        if not kandidaten:
+            inkonsistent += 1
+            continue
         rang = int(getattr(r, "kandidat_aktiv", 1) or 1)
-        k = r.kandidaten[rang - 1] if 0 < rang <= len(r.kandidaten) else r.kandidaten[0]
+        k = kandidaten[rang - 1] if 0 < rang <= len(kandidaten) else kandidaten[0]
         if not bool(getattr(r, "kandidat_konsistent", True)):
             inkonsistent += 1
         schemata_out[(k.get("out_a", {}).get("schema") or [""])[0]] += 1
         schemata_in[(k.get("in_b", {}).get("schema") or [""])[0]] += 1
         if r.transition_type == "bass_swap":
             bass_swap += 1
+        if r.plan is None:
+            continue
         a, b = r.from_track, r.to_track
         if "benannter_cue" not in (k.get("out_a", {}).get("schema") or []):
             outro = _get_outro_start_from_sections(a.sections or [], float(a.duration or 0.0))
@@ -60,7 +66,12 @@ def zusammenfassung(recs: list, tracks: list, dauer: dict) -> dict:
         vor, nach = recs[i - 1] if i - 1 < len(recs) else None, recs[i] if i < len(recs) else None
         if vor is None or nach is None:
             continue
-        if int(getattr(vor, "kandidat_aktiv", 0) or 0) > 0 and int(getattr(nach, "kandidat_aktiv", 0) or 0) > 0:
+        if (
+            int(getattr(vor, "kandidat_aktiv", 0) or 0) > 0
+            and int(getattr(nach, "kandidat_aktiv", 0) or 0) > 0
+            and vor.plan is not None
+            and nach.plan is not None
+        ):
             if not (0.0 <= vor.plan.mix_in_b < nach.plan.mix_out_a):
                 cue_gate += 1
     return {
@@ -94,16 +105,22 @@ def _lade_tracks():
 
 def messe(tracks: list, strategie: str, bpm: float, ohne_kandidaten: bool = False) -> dict:
     from hpg_core import playlist as pl
-    if ohne_kandidaten:
-        pl._kandidaten_fuer_paar = lambda *a, **k: []   # Vergleichslauf ohne Kandidatenpfad
-    pl.reset_pair_candidate_cache()
-    t0 = time.perf_counter()
-    liste = pl.generate_playlist(tracks, mode=strategie, bpm_tolerance=bpm)
-    t1 = time.perf_counter()
-    metrics = pl.compute_adjacent_transition_metrics(liste, bpm, {})
-    recs = pl.compute_transition_recommendations(liste, bpm, scoring_context={}, transition_metrics=metrics)
-    t2 = time.perf_counter()
-    return zusammenfassung(recs, liste, {"generierung_s": round(t1 - t0, 2), "empfehlungen_s": round(t2 - t1, 2)})
+    orig_kandidaten = pl._kandidaten_fuer_paar
+    try:
+        if ohne_kandidaten:
+            pl._kandidaten_fuer_paar = lambda *a, **k: []   # Vergleichslauf ohne Kandidatenpfad
+        pl.reset_pair_candidate_cache()
+        t0 = time.perf_counter()
+        liste = pl.generate_playlist(tracks, mode=strategie, bpm_tolerance=bpm)
+        t1 = time.perf_counter()
+        metrics = pl.compute_adjacent_transition_metrics(liste, bpm, {})
+        recs = pl.compute_transition_recommendations(liste, bpm, scoring_context={}, transition_metrics=metrics)
+        t2 = time.perf_counter()
+        return zusammenfassung(recs, liste, {"generierung_s": round(t1 - t0, 2), "empfehlungen_s": round(t2 - t1, 2)})
+    finally:
+        if ohne_kandidaten:
+            pl._kandidaten_fuer_paar = orig_kandidaten
+            pl.reset_pair_candidate_cache()
 
 
 def main() -> int:

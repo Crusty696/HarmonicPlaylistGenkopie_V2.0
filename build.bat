@@ -29,7 +29,7 @@ if defined GITHUB_ACTIONS (
         echo [ERROR] Python 3.12 nicht gefunden!
         echo [INFO]  Erwarteter Pfad: %LOCALAPPDATA%\Programs\Python\Python312\python.exe
         echo [INFO]  Numba ist inkompatibel mit Python 3.13 und hoeher.
-        echo [INFO]  Download: https://www.python.org/downloads/release/python-3120/
+        echo [INFO]  Download: https://www.python.org/downloads/ (Python 3.12.1 oder neuer innerhalb 3.12)
         exit /b 1
     )
 )

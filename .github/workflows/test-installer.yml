@@ -106,15 +106,7 @@ jobs:
     - name: Check Code Quality
       run: |
         Write-Host "Checking Python file compilation..."
-        Get-ChildItem -Path "hpg_core" -Filter "*.py" -File | ForEach-Object {
-          Write-Host "  Checking: $($_.Name)"
-          python -m py_compile $_.FullName
-          if ($LASTEXITCODE -ne 0) {
-            Write-Error "Failed to compile $($_.Name)"
-            exit 1
-          }
-        }
-        python -m py_compile main.py
+        python -m compileall -q main.py hpg_core tools
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         Write-Host "✅ All Python files compile successfully"
       shell: pwsh

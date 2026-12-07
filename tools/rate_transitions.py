@@ -40,6 +40,7 @@ import math
 import ntpath
 import os
 import random
+import re
 import shutil
 import sqlite3
 import statistics

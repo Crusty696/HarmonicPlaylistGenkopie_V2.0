@@ -11,6 +11,7 @@ Aufruf:
 
 import sys
 import io
+import math
 import os
 import argparse
 from pathlib import Path
@@ -83,16 +84,26 @@ def dj_report(track_path: str) -> bool:
     print(f"  Dauer   : {track.duration:.1f}s ({track.duration / 60:.1f} min)")
 
     # Phrasing-Grundlagen
+    if not isinstance(track.bpm, (int, float)) or not math.isfinite(track.bpm) or track.bpm <= 0:
+        print(f"  {ERR}Ungueltiger BPM-Wert ({track.bpm!r}) - Phrasing-Analyse nicht moeglich!")
+        return False
     seconds_per_bar = (60.0 / track.bpm) * 4
     phrase_unit = max(1, int(getattr(track, "phrase_unit", 8) or 8))
-    phrase_anchor = float(getattr(track, "phrase_anchor", 0.0) or 0.0)
+    raw_anchor = getattr(track, "phrase_anchor", None)
+    phrase_anchor = (
+        float(raw_anchor)
+        if isinstance(raw_anchor, (int, float)) and not isinstance(raw_anchor, bool) and math.isfinite(raw_anchor)
+        else None
+    )
     seconds_per_phrase = seconds_per_bar * phrase_unit
-    seconds_per_grid = seconds_per_phrase
 
     print(f"\n[2] Phrasing-Analyse (BPM={track.bpm:.1f})")
     print(f"  Sekunden/Bar    : {seconds_per_bar:.2f}s")
     print(f"  Sekunden/Phrase : {seconds_per_phrase:.2f}s ({phrase_unit} Bars)")
-    print(f"  Phrasen-Anker   : {phrase_anchor:.2f}s")
+    if phrase_anchor is None:
+        print("  Phrasen-Anker   : n/a (unbekannt)")
+    else:
+        print(f"  Phrasen-Anker   : {phrase_anchor:.2f}s")
 
     # Mix-Punkte
     mix_in = track.mix_in_point
@@ -107,33 +118,32 @@ def dj_report(track_path: str) -> bool:
     bars_at_mix_out = mix_out / seconds_per_bar
     outro_bars = (track.duration - mix_out) / seconds_per_bar
 
-    grid_at_mix_in = (mix_in - phrase_anchor) / seconds_per_grid
-    grid_deviation = abs(grid_at_mix_in - round(grid_at_mix_in)) * seconds_per_grid
-
-    phrase_at_mix_in = (mix_in - phrase_anchor) / seconds_per_phrase
-    phrase_deviation = (
-        abs(phrase_at_mix_in - round(phrase_at_mix_in)) * seconds_per_phrase
-    )
-
     print("\n[4] Phrase-Alignment Check")
-    print(
-        f"  Mix-In bei Bar  : {bars_at_mix_in:.1f}  "
-        f"(Phrasen-Grid: {grid_at_mix_in:.2f}, {phrase_unit}-Bar-Phrase: {phrase_at_mix_in:.2f})"
-    )
-
-    # 4-Bar-Grid Bewertung
-    grid_status = (
-        OK if grid_deviation < 0.5 else (WARN if grid_deviation < 2.0 else ERR)
-    )
-    if grid_deviation < 0.5 and phrase_deviation < 0.5:
-        grid_label = f"Exakt auf {phrase_unit}-Bar-Phrasegrenze"
-    elif grid_deviation < 0.5:
-        grid_label = f"Auf Phrasen-Grid (Abw. {phrase_deviation:.1f}s)"
-    elif grid_deviation < 2.0:
-        grid_label = f"Leichte Grid-Abweichung ({grid_deviation:.1f}s)"
+    if phrase_anchor is None:
+        phrase_deviation = None
+        print(f"  Mix-In bei Bar  : {bars_at_mix_in:.1f}  ({phrase_unit}-Bar-Phrase: n/a)")
+        print(f"  Phrasen-Abw.    : {WARN}Phrasen-Anker unbekannt (Alignment nicht pruefbar)")
     else:
-        grid_label = f"NICHT auf Grid! ({grid_deviation:.1f}s)"
-    print(f"  Phrasen-Abw.    : {grid_deviation:.1f}s  {grid_status}{grid_label}")
+        phrase_at_mix_in = (mix_in - phrase_anchor) / seconds_per_phrase
+        phrase_deviation = (
+            abs(phrase_at_mix_in - round(phrase_at_mix_in)) * seconds_per_phrase
+        )
+        print(
+            f"  Mix-In bei Bar  : {bars_at_mix_in:.1f}  "
+            f"({phrase_unit}-Bar-Phrase: {phrase_at_mix_in:.2f})"
+        )
+
+        # Phrasen-Raster Bewertung
+        phrase_status = (
+            OK if phrase_deviation < 0.5 else (WARN if phrase_deviation < 2.0 else ERR)
+        )
+        if phrase_deviation < 0.5:
+            phrase_label = f"Exakt auf {phrase_unit}-Bar-Phrasengrenze"
+        elif phrase_deviation < 2.0:
+            phrase_label = f"Leichte Phrasen-Abweichung ({phrase_deviation:.1f}s)"
+        else:
+            phrase_label = f"NICHT auf {phrase_unit}-Bar-Phrasengrenze! ({phrase_deviation:.1f}s)"
+        print(f"  Phrasen-Abw.    : {phrase_deviation:.1f}s  {phrase_status}{phrase_label}")
 
     # Outro
     print(f"  Mix-Out bei Bar : {bars_at_mix_out:.1f}")
@@ -190,8 +200,10 @@ def dj_report(track_path: str) -> bool:
     issues = []
     warnings = []
 
-    if grid_deviation >= 2.0:
-        issues.append(f"Mix-In nicht auf 4-Bar-Grid ({grid_deviation:.1f}s Abweichung)")
+    if phrase_deviation is None:
+        warnings.append("Phrasen-Anker unbekannt (Phrase-Alignment nicht geprueft)")
+    elif phrase_deviation >= 2.0:
+        issues.append(f"Mix-In nicht auf {phrase_unit}-Bar-Phrase ({phrase_deviation:.1f}s Abweichung)")
     if outro_bars < 4:
         issues.append(f"Zu wenig Outro ({outro_bars:.1f} Bars)")
     elif outro_bars < 8:

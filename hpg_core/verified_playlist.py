@@ -140,25 +140,37 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
              for i, track in enumerate(extras)}
     ranked = {}
 
+    def rank(left, right, *, exhaustive=False):
+        key = left.occurrence_id, right.occurrence_id, exhaustive
+        if key not in ranked:
+            ranked[key] = _rank_fixed_boundaries(
+                (left, right), base.bpm_tolerance, context, choices, cancel_check, 30,
+                exhaustive=exhaustive,
+            )
+        return ranked[key]
+
     def build(sequence, pinned, required, audible=None):
         snapshots, maps = [], []
         saved = 0
         for position, (left, right) in enumerate(zip(sequence, sequence[1:])):
             _check_cancel(cancel_check)
-            key = left.occurrence_id, right.occurrence_id
-            if key not in ranked:
-                ranked[key] = _rank_fixed_boundaries(
-                    (left, right), base.bpm_tolerance, context, choices, cancel_check, 30,
-                )
-            candidates, pair_maps, pair_saved = ranked[key]
+            candidates, pair_maps, pair_saved = rank(left, right)
             options = candidates[0]
             if position in pinned:
                 previous = pinned[position]
-                options = tuple(candidate for candidate in options if previous is not None
-                                and candidate.key[:-1] == previous.key[:-1]
-                                and candidate.overlap_sec == previous.overlap_sec)
-                if previous is not None and not options:
-                    return None
+                options = ()
+                if previous is not None:
+                    def matches(candidate):
+                        return (candidate.key[:-1], candidate.t_out, candidate.t_in, candidate.overlap_sec) == (
+                            previous.key[:-1], previous.t_out, previous.t_in, previous.overlap_sec)
+
+                    options = tuple(candidate for candidate in candidates[0] if matches(candidate))
+                    if not options:
+                        # Die verifizierte Suche kann Kandidaten ausserhalb der Kurzliste waehlen.
+                        candidates, pair_maps, pair_saved = rank(left, right, exhaustive=True)
+                        options = tuple(candidate for candidate in candidates[0] if matches(candidate))
+                    if not options:
+                        return None
             elif position in required:
                 options = tuple(candidate for candidate in options
                                 if round(candidate.score * 100) >= MIN_PASSEND_PERCENT)

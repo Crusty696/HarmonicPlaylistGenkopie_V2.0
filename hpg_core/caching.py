@@ -544,9 +544,7 @@ def track_to_dict(track: Track) -> dict:
     return {field.name: _snapshot_value(getattr(track, field.name)) for field in fields(Track)}
 
 
-def dict_to_track(d: dict) -> Track:
-    """Creates a Track object from a dictionary, ensuring all keys are present."""
-    d = validate_track_dict(_snapshot_value(d))
+def _invalidate_stale_features(d: dict) -> None:
     from .ai_models.deep_features import _empty, config_fingerprint
     try:
         feature_fingerprints = config_fingerprint()
@@ -562,6 +560,13 @@ def dict_to_track(d: dict) -> Track:
                      or snapshot.get('fingerprint') != feature_fingerprint)):
             d[field_name] = _empty(kind, d['duration'],
                 feature_fingerprint or '0'*64, 'unavailable', 'stale_feature_producer')
+
+
+def dict_to_track(d: dict, *, check_feature_producer: bool = True) -> Track:
+    """Restore a validated track, checking cache freshness by default."""
+    d = validate_track_dict(_snapshot_value(d))
+    if check_feature_producer:
+        _invalidate_stale_features(d)
     filePath = d['filePath']
     fileName = d['fileName']
     track = Track(filePath=filePath, fileName=fileName)
