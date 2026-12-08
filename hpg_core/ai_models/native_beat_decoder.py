@@ -1,9 +1,9 @@
-"""Native Beatzeiten und Taktpositionen ohne nachträgliche HPG-Rotation."""
+"""Beatzeiten und Taktpositionen eines Fensters ohne nachträgliche HPG-Rotation."""
 import math
 
 import numpy as np
 
-from .native_beat_worker import CONTRACT_VERSION, MAX_FRAMES, decode
+from .beat_grid_decoder import CONTRACT_VERSION, MAX_FRAMES, decode
 
 
 ALGORITHM_VERSION = f'{CONTRACT_VERSION}-activation-neighborhood-v1'

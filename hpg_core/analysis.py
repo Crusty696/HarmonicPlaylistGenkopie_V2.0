@@ -2436,6 +2436,59 @@ def _apply_kick_evidence(file_path, duration, bpm, y, sr, grid, reference_bpm):
     return result
 
 
+def _build_model_grid(file_path, duration, y, sr):
+    """Eigenes Raster fuer Tracks ohne Rekordbox-Raster, ohne rekordbox.exe.
+
+    Beatmodelle nur an kickreichen Fenstern; ein gemeinsames Raster wird erst
+    uebernommen, wenn die Attack-Messung an denselben Fenstern die 6-ms-Grenze
+    haelt (ein in allen Fenstern gleicher Versatz wird eingerechnet). Sonst
+    None, dann gilt unveraendert der bisherige Audiopfad.
+    """
+    from .ai_models.native_evidence_energy import source_energy
+    from .grid_evidence import evaluate_grid, pick_kick_rich_starts
+    from .model_grid import fit_model_grid
+    try:
+        energy = source_energy(file_path, duration, y, sr, _load_analysis_audio)
+        starts = pick_kick_rich_starts(energy, _BEATGRID_WINDOW_SECONDS)
+        if not starts:
+            return None
+        beat_windows = _collect_beat_windows(file_path, duration, y, sr, window_starts=starts)
+        grid = fit_model_grid(beat_windows)
+        if grid is None:
+            return None
+        clips, rate = [], None
+        for start in starts:
+            audio, loaded_sr = _load_analysis_audio(
+                file_path, sr=sr, offset=float(start), duration=_BEATGRID_WINDOW_SECONDS)
+            rate = int(loaded_sr)
+            clips.append((float(start), np.asarray(audio)))
+        evidence = evaluate_grid(clips, rate, grid.bpm, grid.anchor_s)
+        if evidence.method != 'native_attack_v1' or evidence.verdict not in {'aligned', 'constant_offset'}:
+            return None
+        anchor = grid.anchor_s
+        if evidence.verdict == 'constant_offset':
+            anchor = (anchor + evidence.offset_ms / 1000.0) % (4 * 60.0 / grid.bpm)
+        details = {}
+        validation = _validate_track_beatgrid(
+            file_path, duration, grid.bpm, anchor, head_audio=y, head_sr=sr,
+            diagnostics=details, window_starts=starts, phase_method='native_attack_v1')
+    except (OSError, RuntimeError, ValueError, sf.LibsndfileError) as error:
+        logger.warning('Eigenes Modellraster nicht moeglich: %s', type(error).__name__)
+        return None
+    if validation.status != 'verified' or details.get('decode_failures'):
+        return None
+    decision = dict(
+        source='audio', method='model_grid', anchor_s=float(anchor),
+        confidence=grid.confidence, reference=None,
+        bar_position_comparison=_unknown_bar_position_comparison(),
+        neural=dict(reason='model_grid_adopted', transient=False, windows=[],
+                    candidate_anchor_s=float(anchor)))
+    diagnostic = dict(reason='external_alignment', stage='external_alignment',
+                      beats_detected=grid.beats_used, beats_used=grid.beats_used)
+    return dict(bpm=grid.bpm, beat_windows=beat_windows, anchor_result=(
+        float(anchor), grid.confidence, 'audio', validation, diagnostic, details, decision, None))
+
+
 def _grid_measurement_choice(grid, beatgrid_source, validation):
     """Messverfahren und eingerechneter Versatz des uebernommenen Rekordbox-Rasters.
 
@@ -4561,6 +4614,7 @@ def _analyze_audio_path(
                 file_path, duration, bpm, y, sr, rekordbox_grid, rekordbox_data.bpm)
         native_context = _prepare_native_beats(file_path, duration, y, sr,
             **({'snapshot': native_snapshot} if native_snapshot is not None else {}))
+        own_grid = None
         if native_context['accepted']:
             bpm = native_context['analysis']['bpm']
             reference_attempt, beat_windows = _native_reference_candidate_windows(
@@ -4571,11 +4625,17 @@ def _analyze_audio_path(
             )
             tempo_transient, tempo_diagnostic = False, None
         else:
-            beat_windows = _collect_beat_windows(file_path, duration, y, sr)
-            bpm, reference_attempt, tempo_transient, tempo_diagnostic = _resolve_track_tempo(
-                file_path, duration, bpm, y, sr, rekordbox_grid, beat_windows,
-                reference_bpm=rekordbox_data.bpm if rekordbox_data is not None else None,
-                reference_path_match=getattr(rekordbox_data, "path_match", "unknown"))
+            own_grid = (None if rekordbox_grid
+                        else _build_model_grid(file_path, duration, y, sr))
+            if own_grid is not None:
+                bpm, beat_windows = own_grid['bpm'], own_grid['beat_windows']
+                reference_attempt, tempo_transient, tempo_diagnostic = None, False, None
+            else:
+                beat_windows = _collect_beat_windows(file_path, duration, y, sr)
+                bpm, reference_attempt, tempo_transient, tempo_diagnostic = _resolve_track_tempo(
+                    file_path, duration, bpm, y, sr, rekordbox_grid, beat_windows,
+                    reference_bpm=rekordbox_data.bpm if rekordbox_data is not None else None,
+                    reference_path_match=getattr(rekordbox_data, "path_match", "unknown"))
 
         rekordbox_key = (
             REVERSE_CAMELOT_MAP.get(rekordbox_data.camelot_code)
@@ -4639,11 +4699,12 @@ def _analyze_audio_path(
 
         phrase_unit = GENRE_PHRASE_UNITS.get(genre_result.genre, 8)
         (first_downbeat, downbeat_confidence, beatgrid_source, beatgrid_validation,
-         downbeat_diagnostics, grid_diagnostics, anchor_decision, phrase_estimate) = _resolve_track_anchor(
-            file_path, duration, bpm, y, sr, rekordbox_grid, beat_windows,
-            reference_bpm=rekordbox_data.bpm if rekordbox_data is not None else None,
+         downbeat_diagnostics, grid_diagnostics, anchor_decision, phrase_estimate) = (
+            own_grid['anchor_result'] if own_grid is not None else _resolve_track_anchor(
+                file_path, duration, bpm, y, sr, rekordbox_grid, beat_windows,
+                reference_bpm=rekordbox_data.bpm if rekordbox_data is not None else None,
                 reference_attempt=reference_attempt, phrase_unit=phrase_unit, native_context=native_context,
-                reference_path_match=getattr(rekordbox_data, "path_match", "unknown"))
+                reference_path_match=getattr(rekordbox_data, "path_match", "unknown")))
         anchor_decision["neural"]["transient"] |= tempo_transient or native_context.get('transient', False)
         phrase_usage_blocked = bar_position_usage_blocked(anchor_decision)
         bar_position_status = _classify_bar_position_status(
@@ -4681,6 +4742,8 @@ def _analyze_audio_path(
         )
         grid_phase_method, grid_time_offset_ms = _grid_measurement_choice(
             rekordbox_grid, beatgrid_source, beatgrid_validation)
+        if own_grid is not None:
+            grid_phase_method = 'native_attack_v1'
         if grid_time_offset_ms:
             phrases = shift_phrases(phrases, grid_time_offset_ms, duration=file_duration)
             cue_points = shift_cues(cue_points, grid_time_offset_ms, duration=file_duration)

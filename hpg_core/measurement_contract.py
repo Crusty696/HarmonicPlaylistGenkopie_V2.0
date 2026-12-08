@@ -95,7 +95,7 @@ def _validate_anchor(value, *, schema_version=None):
         expected_anchor_fields.add('bar_position_comparison')
     if type(value) is not dict or set(value) != expected_anchor_fields:
         _error()
-    if type(value['method']) is not str or type(value['source']) is not str or value['method'] not in {'rekordbox', 'dsp', 'neural_audio', 'model_audio_rotation', 'model_audio_phase_offset', 'native_rekordbox', 'native_rekordbox_audio_offset'} or value['source'] != ('rekordbox' if value['method'] == 'rekordbox' else 'audio'):
+    if type(value['method']) is not str or type(value['source']) is not str or value['method'] not in {'rekordbox', 'dsp', 'neural_audio', 'model_audio_rotation', 'model_audio_phase_offset', 'native_rekordbox', 'native_rekordbox_audio_offset', 'model_grid'} or value['source'] != ('rekordbox' if value['method'] == 'rekordbox' else 'audio'):
         _error()
     _number(value['anchor_s'], nullable=False)
     _number(value['confidence'], maximum=1., nullable=False)
@@ -105,7 +105,7 @@ def _validate_anchor(value, *, schema_version=None):
         BEATGRID_MIN_WINDOWS, DOWNBEAT_RELIABLE_MIN,
         EXACT_BEAT_SYNC_TOLERANCE_SECONDS,
     )
-    if value['method'] in {'neural_audio', 'model_audio_rotation', 'model_audio_phase_offset'} and not DOWNBEAT_RELIABLE_MIN <= value['confidence'] < 1.:
+    if value['method'] in {'neural_audio', 'model_audio_rotation', 'model_audio_phase_offset', 'model_grid'} and not DOWNBEAT_RELIABLE_MIN <= value['confidence'] < 1.:
         _error()
     reference = value['reference']
     if reference is not None:
@@ -135,7 +135,7 @@ def _validate_anchor(value, *, schema_version=None):
     if type(neural) is not dict or set(neural) != {'reason', 'transient', 'windows', 'candidate_anchor_s'}:
         _error()
     if type(neural['reason']) is not str or neural['reason'] not in {'reference_preferred', 'baseline_preferred', 'no_candidates', 'insufficient_evidence',
-            'bar_conflict', 'insufficient_windows', 'final_grid_error', 'final_grid_rejected', 'adopted', 'bar_rotation_adopted', 'phase_offset_adopted', 'native_adopted', 'native_offset_adopted'}:
+            'bar_conflict', 'insufficient_windows', 'final_grid_error', 'final_grid_rejected', 'adopted', 'bar_rotation_adopted', 'phase_offset_adopted', 'native_adopted', 'native_offset_adopted', 'model_grid_adopted'}:
         _error()
     if type(neural['transient']) is not bool or type(neural['windows']) is not list or len(neural['windows']) > 6:
         _error()
@@ -144,7 +144,8 @@ def _validate_anchor(value, *, schema_version=None):
             or (value['method'] == 'model_audio_rotation') != (neural['reason'] == 'bar_rotation_adopted')
             or (value['method'] == 'model_audio_phase_offset') != (neural['reason'] == 'phase_offset_adopted')
             or (value['method'] == 'native_rekordbox') != (neural['reason'] == 'native_adopted')
-            or (value['method'] == 'native_rekordbox_audio_offset') != (neural['reason'] == 'native_offset_adopted')):
+            or (value['method'] == 'native_rekordbox_audio_offset') != (neural['reason'] == 'native_offset_adopted')
+            or (value['method'] == 'model_grid') != (neural['reason'] == 'model_grid_adopted')):
         _error()
     native_anchor = value['method'] in {'native_rekordbox', 'native_rekordbox_audio_offset'}
     if native_anchor:
@@ -152,7 +153,7 @@ def _validate_anchor(value, *, schema_version=None):
                 or value['confidence'] != 0. and not
                     DOWNBEAT_RELIABLE_MIN <= value['confidence'] < 1.):
             _error()
-    if neural['reason'] == 'adopted' and neural['candidate_anchor_s'] != value['anchor_s']:
+    if neural['reason'] in {'adopted', 'model_grid_adopted'} and neural['candidate_anchor_s'] != value['anchor_s']:
         _error()
 
     if schema_version in {5, 6, 7, 8}:

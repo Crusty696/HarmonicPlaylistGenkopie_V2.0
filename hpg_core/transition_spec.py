@@ -157,10 +157,9 @@ class TransitionClipSpec:
             from .ai_models.native_track_beats import has_verified_grid
             if has_verified_grid(track):
                 return track.native_beat_analysis.get('phase_method', 'bass_fold')
-            # Uebernommenes Rekordbox-Raster: das je Track gewaehlte Verfahren,
-            # mit dem es auch bestanden hat (Attack statt Bass-Fold).
-            if (getattr(track, "beatgrid_source", "") == "rekordbox"
-                    and getattr(track, "beatgrid_status", "") == "verified"):
+            # Verifiziertes Raster (Rekordbox oder eigenes Modellraster): das je
+            # Track gewaehlte Verfahren, mit dem es auch bestanden hat.
+            if getattr(track, "beatgrid_status", "") == "verified":
                 return getattr(track, "grid_phase_method", "bass_fold")
             return 'bass_fold'
         # Ein Plan-Render ist strikt beat-synchron. Fehlende/Null-BPM duerfen

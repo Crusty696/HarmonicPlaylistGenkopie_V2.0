@@ -827,9 +827,12 @@ def validate_grid_choice(data):
     method = data.get("grid_phase_method", "bass_fold")
     offset = data.get("grid_time_offset_ms", 0.0)
     adopted = source == "rekordbox" and status == "verified"
+    anchor = (data.get("measurement_diagnostics") or {}).get("anchor") or {}
+    # Eigenes Modellraster: an denselben Kickfenstern per Attack-Messung geprueft.
+    own_grid = source == "audio" and status == "verified" and anchor.get("method") == "model_grid"
     if method not in {"bass_fold", "native_attack_v1"}:
         raise CacheValidationError("grid_phase_method ist ungueltig")
     if not _is_finite_number(offset) or abs(offset) > 40.0 or (offset != 0.0 and not adopted):
         raise CacheValidationError("grid_time_offset_ms ist ungueltig")
-    if method != "bass_fold" and not adopted:
-        raise CacheValidationError("grid_phase_method braucht ein verifiziertes Rekordbox-Raster")
+    if method != "bass_fold" and not (adopted or own_grid):
+        raise CacheValidationError("grid_phase_method braucht ein verifiziertes Raster")

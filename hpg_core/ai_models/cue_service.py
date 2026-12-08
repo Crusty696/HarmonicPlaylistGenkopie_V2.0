@@ -135,7 +135,10 @@ def _fingerprint_components(config=None, *, include_deep_features=True):
                 identities[key] = hashlib.file_digest(stream, 'sha256').hexdigest()
         except (OSError, ValueError):
             identities[key] = None
-    components = dict(config=config, hashes=identities,
+    # Pfade enthalten die Rekordbox-Versionsnummer; den Inhalt decken die
+    # Pruefsummen ab. So bleibt der Cache nach einem Rekordbox-Update gueltig.
+    settings = {key: value for key, value in config.items() if not key.endswith('_path')}
+    components = dict(config=settings, hashes=identities,
                                      preprocess=PREPROCESS_VERSION, beat_preprocess=BEAT_PREPROCESS,
                                      beat_decoder=BEAT_DECODER_VERSION,
                                      native_phrase=native_phrase_identity(),
@@ -327,10 +330,8 @@ def handle_models(payload):
     if header.get('job') != 'beat':
         return handle_cue(payload)
     from .beat_predictor import infer_beat_activations, UnsupportedBeatModel, BeatModelUnavailable
-    from . import native_beat_decoder
     from .native_beat_decoder import decode_beat_activations
-    from .native_phrase_worker import EXE, SHA256, NativeContractError
-    from .rekordbox_runtime import pinned_native_exe_available
+    from .native_phrase_worker import NativeContractError
     config = header.get('config')
     if (type(config) is not dict
             or set(config) != {'samplecnn_path', 'cue_model_path', 'prefer_directml', 'beat_model7_path', 'beat_model8_path'}
@@ -338,17 +339,6 @@ def handle_models(payload):
             or type(config['prefer_directml']) is not bool):
         raise ValueError('Invalid beat owner configuration')
     duration = len(audio) / header['sample_rate']
-    if (getattr(infer_beat_activations, '__module__', '') == 'hpg_core.ai_models.beat_predictor'
-            and getattr(decode_beat_activations, '__module__', '') == 'hpg_core.ai_models.native_beat_decoder'
-            and getattr(native_beat_decoder.decode, '__module__', '') == 'hpg_core.ai_models.native_beat_worker'
-            and Path(config['beat_model7_path']).is_dir()
-            and Path(config['beat_model8_path']).is_dir()
-            and not pinned_native_exe_available(EXE, SHA256)):
-        window = _beat_failure_window(
-            header['window_start_s'], duration, 'unsupported_model', 'unsupported_rekordbox_executable'
-        )
-        _validate_beat_window(window)
-        return _json(window)
     window = _beat_failure_window(header['window_start_s'], duration, 'model_error', 'not_evaluated')
     for index, model_id in enumerate(('model7', 'model8')):
         try:
