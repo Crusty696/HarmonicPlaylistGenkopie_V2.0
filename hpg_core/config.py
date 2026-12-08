@@ -8,6 +8,7 @@ SUPPORTED_AUDIO_EXTENSIONS = (
     ".wav", ".wave", ".aiff", ".aif", ".mp3", ".flac", ".fla",
     ".mp4", ".m4a", ".aac", ".ogg", ".wma",
 )
+LIBRARY_EXTRA_LIST_NAME = "hpg-zusatztracks.txt"  # Zusatzdateien eines Bibliotheksordners
 HOP_LENGTH = 1024  # Frame hop for feature extraction
 METER = 4  # 4/4 time signature (beats per bar)
 MAX_TRANSITION_OVERLAP_SECONDS = 64.0
@@ -219,10 +220,13 @@ def analysis_timeout_seconds(worker_count: int = 1) -> float:
     extra += 180. if os.environ.get("HPG_EMBEDDINGS", "0") == "1" else 0.
     extra += 420. if native_beat_enabled() else 0.
     extra += 420. if native_phrase_enabled() else 0.
+    # Mehr Prozesse als Kerne verlaengern die Zeit je Track; per Umgebung, damit
+    # Hauptprozess und Worker dieselbe Frist sehen.
+    base = float(os.environ.get("HPG_ANALYSIS_TIMEOUT") or PARALLEL_ANALYSIS_TIMEOUT)
     if not extra:
-        return float(PARALLEL_ANALYSIS_TIMEOUT)
-    return min(float(PARALLEL_ANALYSIS_TIMEOUT) + worker_count * extra,
-               max(float(PARALLEL_ANALYSIS_TIMEOUT), PARALLEL_HANG_DEADLINE_MAX - 30.))
+        return base
+    return min(base + worker_count * extra,
+               max(base, PARALLEL_HANG_DEADLINE_MAX - 30.))
 
 # === Structure Analysis ===
 SECTION_ENERGY_THRESHOLD = 0.3  # Novelty-Peak Threshold fuer Sektions-Erkennung (0.1-0.5)

@@ -8158,7 +8158,12 @@ if __name__ == "__main__":
     # Wartung nutzt denselben App-Worker, ohne gespeicherte Ordnerwahl,
     # Strategie oder andere Bedienwerte fuer diesen Lauf umzuschreiben.
     if len(sys.argv) >= 2 and sys.argv[1] in {"--prepare-library", "--verify-library-cache"}:
-        library_folders = tuple(arg for arg in sys.argv[2:] if arg != "--exit-when-done")
+        library_folders = tuple(arg for arg in sys.argv[2:]
+                                if arg != "--exit-when-done" and not arg.startswith("--workers="))
+        # Ausdrueckliche Prozesszahl nur fuer diesen Lauf (sonst automatisch).
+        for arg in sys.argv[2:]:
+            if arg.startswith("--workers="):
+                window.library_panel.analysis_workers_box.setValue(int(arg.removeprefix("--workers=")))
         if not library_folders or not all(os.path.isdir(path) for path in library_folders):
             raise SystemExit("Bibliotheksordner fehlen oder sind nicht erreichbar")
         if "--exit-when-done" in sys.argv[2:]:

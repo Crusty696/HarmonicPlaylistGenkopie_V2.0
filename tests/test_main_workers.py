@@ -966,6 +966,38 @@ def test_library_preparation_scans_all_roots_once(tmp_path):
   assert worker.new_analyses == 0
 
 
+def test_library_folder_includes_listed_extra_tracks_once(tmp_path):
+  library = tmp_path / "bibliothek"
+  outside = tmp_path / "anderswo"
+  library.mkdir()
+  outside.mkdir()
+  own = library / "eigen.wav"
+  listed = outside / "zusatz Ø.mp3"
+  unlisted = outside / "nicht-gelistet.mp3"
+  note = outside / "notiz.txt"
+  for source in (own, listed, unlisted, note):
+    source.write_bytes(b"fixture")
+  (library / "hpg-zusatztracks.txt").write_text(
+    "\n".join(["# Kommentar", str(listed), str(listed), str(own), str(note),
+               str(outside / "fehlt.wav"), "relativ.wav", ""]),
+    encoding="utf-8-sig")
+  captured = []
+
+  class Analyzer:
+    def analyze_files(self, paths, **kwargs):
+      captured.extend(paths)
+      return [SimpleNamespace(filePath=path, analysis_mode="librosa_full_or_tail",
+                              analysis_origin="cache") for path in paths]
+
+  worker = main.AnalysisWorker(str(library), cache_policy="only")
+  worker._create_analyzer = Analyzer
+  worker._filter_tracks = lambda tracks: tracks
+  worker._report_rekordbox_coverage = Mock()
+  worker.run()
+  assert sorted(captured) == sorted([str(own), str(listed)])
+  assert worker.scan_count == 2
+
+
 def test_library_preparation_does_not_generate_playlist_or_change_settings(qtbot, monkeypatch):
   window = _window(qtbot, monkeypatch)
   before = window.library_panel.get_current_settings()

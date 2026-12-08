@@ -522,6 +522,26 @@ class AnalysisWorker(QThread):
                                 seen.add(identity)
                                 audio_files.append(candidate)
 
+                # Ausdruecklich aufgelistete Dateien duerfen ausserhalb liegen.
+                extra_list = os.path.join(folder, hpg_config.LIBRARY_EXTRA_LIST_NAME)
+                if not os.path.isfile(extra_list):
+                    continue
+                with open(extra_list, encoding="utf-8-sig") as handle:
+                    entries = [line.strip() for line in handle]
+                for entry in entries:
+                    if not entry or entry.startswith("#"):
+                        continue
+                    if not (os.path.isabs(entry)
+                            and entry.lower().endswith(self.supported_formats)
+                            and os.path.isfile(entry)):
+                        logger.warning("Zusatztrack nicht lesbar, uebersprungen: %s", entry)
+                        continue
+                    candidate = os.path.abspath(entry)
+                    identity = os.path.normcase(os.path.realpath(candidate))
+                    if identity not in seen:
+                        seen.add(identity)
+                        audio_files.append(candidate)
+
             total_files = len(audio_files)
             self.scan_count = total_files
             if total_files == 0:
