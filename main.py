@@ -7791,9 +7791,15 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             )
             playlist_name = f"HPG - {mode}"
             report = exporter.export(self.playlist, file_path, playlist_name)
+            set_warning = ""
             if report.status == "success" and self.current_generation_result is not None:
                 from hpg_core.saved_set import save_result
-                save_result(Path(file_path).with_suffix(".hpgset"), self.current_generation_result)
+                try:
+                    save_result(Path(file_path).with_suffix(".hpgset"), self.current_generation_result)
+                except (OSError, TypeError, ValueError) as exc:
+                    # Die M3U8 liegt bereits auf der Platte; nur das Zusatzset fehlt.
+                    logging.getLogger(__name__).warning("HPG-Set nicht gespeichert: %s", exc)
+                    set_warning = f"HPG-Set (.hpgset) nicht gespeichert: {exc}"
             history_warning = self._record_successful_playlist_export(report)
 
             message = (
@@ -7804,11 +7810,13 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             )
             if history_warning:
                 message += f"\n\n{history_warning}"
-            if report.status == "partial":
+            if set_warning:
+                message += f"\n\n{set_warning}"
+            if report.status == "partial" or set_warning:
                 QMessageBox.warning(
                     self,
                     "Export teilweise abgeschlossen",
-                    message + "\n\n" + "\n".join(report.errors),
+                    "\n\n".join([message, *(["\n".join(report.errors)] if report.errors else [])]),
                 )
             else:
                 QMessageBox.information(self, "Export abgeschlossen", message)

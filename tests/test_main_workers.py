@@ -2537,6 +2537,34 @@ def test_mainwindow_m3u8_and_partial_xml_export(qtbot, monkeypatch, tmp_path):
   assert "Titel: 1" in warning.call_args.args[2]
 
 
+def test_m3u8_export_stays_successful_when_set_file_cannot_be_saved(
+  qtbot, monkeypatch, tmp_path,
+):
+  from hpg_core import saved_set
+  from hpg_core.playlist import generate_playlist_result
+  window = _window(qtbot, monkeypatch)
+  window.playlist = [Track(filePath="C:/a.wav", fileName="a.wav", bpm=128., duration=300.)]
+  window.current_generation_result = generate_playlist_result(window.playlist, "Warm-Up")
+  exporter = Mock()
+  exporter.export.return_value = ExportReport(
+    status="success", output_path=str(tmp_path / "set.m3u8"),
+    tracks_written=1, cues_written=0, beatgrids_written=0,
+  )
+  monkeypatch.setattr(main, "M3U8Exporter", lambda: exporter)
+  monkeypatch.setattr(saved_set, "save_result", Mock(side_effect=OSError("Datei gesperrt")))
+  warning = Mock()
+  monkeypatch.setattr(main.QMessageBox, "warning", warning)
+  history = Mock(return_value="")
+  monkeypatch.setattr(window, "_record_successful_playlist_export", history)
+
+  window._export_m3u8(str(tmp_path / "set.m3u8"))
+
+  history.assert_called_once()
+  warning.assert_called_once()
+  assert "M3U8-Playlist exportiert" in warning.call_args.args[2]
+  assert "Datei gesperrt" in warning.call_args.args[2]
+
+
 @pytest.mark.parametrize(
   ("selected_filter", "suffix", "exporter_name", "localized_error"),
   [
