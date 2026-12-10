@@ -169,12 +169,62 @@ def get_optimal_worker_count(file_count: Optional[int] = None) -> int:
     return max_workers
 
 
+def _free_ram_bytes() -> Optional[int]:
+    """Freier physischer Speicher unter Windows, sonst None."""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + [
+            (name, ctypes.c_ulonglong)
+            for name in ("total", "available", "total_page", "free_page",
+                         "total_virtual", "free_virtual", "free_extended")
+        ]
+
+    status = MemoryStatus()
+    status.dwLength = ctypes.sizeof(status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return None
+    return status.available
+
+
+def adaptive_worker_target(
+    current: int, free_ram: Optional[int], ceiling: int, floor: int
+) -> int:
+    """Ein Schritt mehr oder weniger je nach freiem RAM, nie unter den Startwert.
+
+    Ruhende Prozesse behalten ihren Speicher: Drosseln unter den Startwert
+    gibt nichts frei und bremst nur.
+    """
+    if free_ram is None:
+        return min(current, ceiling)
+    spare = free_ram - config.PARALLEL_ADAPTIVE_RAM_RESERVE
+    if spare >= config.PARALLEL_ADAPTIVE_RAM_PER_WORKER:
+        current += 1
+    elif spare < 0:
+        current -= 1
+    return max(floor, min(current, ceiling))
+
+
+def _lower_own_priority() -> None:
+    """Analyseprozesse weichen ComfyUI und der Oberflaeche aus."""
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x4000)  # BELOW_NORMAL
+
+
 def _worker_init(cache_root: str, cue_client=None) -> None:
     """AUDIT-FIX P-01 (2026-07-24): Prozess-Initializer — waermt die
     Rekordbox-Importer-Singleton (kompletter master.db-Scan) EINMAL pro
     Worker-Prozess statt bei jedem ersten analyze_track-Aufruf. Zusammen mit
     groesseren Batches (weniger Pool-Neustarts) spart das bei grossen
     Rekordbox-Libraries einen Grossteil der Anlaufzeit."""
+    _lower_own_priority()
     cache = tempfile.mkdtemp(
         prefix=f"worker-{os.getpid()}-{uuid.uuid4().hex}-", dir=cache_root
     )
@@ -271,6 +321,19 @@ class ParallelAnalyzer:
             if self._explicit_max_workers
             else get_optimal_worker_count(total_files)
         )
+        # Nur "Automatisch" waechst im Lauf; feste Vorgaben bleiben fest.
+        adaptive = (
+            not self._explicit_max_workers
+            and config.PARALLEL_MAX_WORKERS is None
+            and total_files >= 20
+        )
+        in_flight = worker_count
+        if adaptive:
+            worker_count = max(
+                worker_count,
+                min(config.PARALLEL_ADAPTIVE_MAX_WORKERS, mp.cpu_count() - 2),
+            )
+        start_count = in_flight
         task_timeout = config.analysis_timeout_seconds(worker_count)
         # Batch mindestens 2 Tasks pro Worker, sonst laufen Prozesse leer
         # (Pool-Start ist teuer: Spawn + librosa-Import + Rekordbox-DB-Scan pro
@@ -296,6 +359,7 @@ class ParallelAnalyzer:
                 logger.info(f"Starte Batch {batch_start // BATCH_SIZE + 1} ({len(batch_paths)} Dateien)...")
 
                 pool_broken = False
+                adjusted_at = time.monotonic()
                 batch_results = {}  # index -> Track or None
 
                 try:
@@ -342,7 +406,7 @@ class ParallelAnalyzer:
                                 nonlocal next_batch_offset
                                 while (
                                     next_batch_offset < len(batch_paths)
-                                    and len(pending_futures) < worker_count
+                                    and len(pending_futures) < in_flight
                                 ):
                                     idx = batch_indices[next_batch_offset]
                                     submitted = time.monotonic()
@@ -453,6 +517,17 @@ class ParallelAnalyzer:
                                         except InterruptedError:
                                             terminate_executor()
                                             raise
+                                if adaptive and (
+                                    time.monotonic() - adjusted_at
+                                    >= config.PARALLEL_ADAPTIVE_INTERVAL_SECONDS
+                                ):
+                                    adjusted_at = time.monotonic()
+                                    target = adaptive_worker_target(
+                                        in_flight, _free_ram_bytes(), worker_count, start_count
+                                    )
+                                    if target != in_flight:
+                                        logger.info("Analyseprozesse angepasst: %d -> %d", in_flight, target)
+                                        in_flight = target
                                 if not pool_broken and overdue_futures.isdisjoint(pending_futures):
                                     submit_available()
                         except TimeoutError:
@@ -499,6 +574,10 @@ class ParallelAnalyzer:
 
                 # Recovery mode for unprocessed files in this batch if the pool crashed
                 if pool_broken:
+                    if adaptive:
+                        # Absturz: nicht weiter hochregeln, Rest wie bisher.
+                        adaptive = False
+                        worker_count = in_flight = start_count
                     unprocessed_indices = [idx for idx in batch_indices if idx not in batch_results]
                     logger.warning(f"Prozess-Pool abgestuerzt. Starte sicheren Recovery-Modus fuer {len(unprocessed_indices)} Dateien...")
 

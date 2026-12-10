@@ -194,6 +194,14 @@ PARALLEL_MAX_WORKERS = None  # None = automatisch (cpu_count basiert), oder fest
 # Windows fuehren mehr als vier parallele Decoder bei grossen AIFF/WAV-Dateien
 # zu C-Level-Abstuerzen des ProcessPools; explizite Nutzerlimits bleiben moeglich.
 PARALLEL_AUTO_MAX_WORKERS = 4
+# "Automatisch" startet mit dem Wert oben und waechst im Lauf, solange RAM frei
+# ist. Nach einem Pool-Absturz bleibt der Rest des Laufs beim Startwert.
+PARALLEL_ADAPTIVE_MAX_WORKERS = 12
+PARALLEL_ADAPTIVE_RAM_PER_WORKER = 2_200_000_000  # gemessen 1,5 bis 2,2 GB
+# Ein neuer Prozess belegt seinen Speicher erst nach Sekunden; ohne Abstand
+# sprang die Zahl bei Cache-Treffern sofort bis zur Obergrenze.
+PARALLEL_ADAPTIVE_INTERVAL_SECONDS = 20.0
+PARALLEL_ADAPTIVE_RAM_RESERVE = 5_000_000_000  # bleibt fuer ComfyUI und System
 # Gemeinsamer Cue-/Beat-Modellprozess: Obergrenze für zugesicherten Windows-
 # Job-Speicher, kein VRAM-Limit. Startbudget; Eignung erst im Abschlusstest messen.
 MODEL_PROCESS_MEMORY_LIMIT_BYTES = 4 * 1024 * 1024 * 1024
