@@ -4570,7 +4570,7 @@ class AnalyticsPanel(QWidget):
             QPushButton[qualityAction="true"], QPushButton[qualityAction="true"]:disabled {{
                 font-family: "Segoe UI";
                 font-size: 10px;
-                padding: 3px 1px;
+                padding: 3px 2px;
             }}
             QPushButton[qualityAction="true"]:disabled {{
                 color: {COLORS["text_secondary"]};
