@@ -233,40 +233,6 @@ def test_core_identity_does_not_read_deep_feature_artifacts(monkeypatch):
     assert len(cs.core_fingerprint()) == 64
 
 
-def test_legacy_identity_requires_unchanged_core(monkeypatch, tmp_path):
-    from hpg_core.ai_models import deep_features
-    config = dict(samplecnn_path=str(tmp_path/'sample'), cue_model_path=str(tmp_path/'cue'))
-    old = {'stems': 'a'*64, 'embedding': 'b'*64}
-    monkeypatch.setattr(deep_features, 'config_fingerprint', lambda: old)
-    original = cs.fingerprint(config)
-    monkeypatch.setattr(deep_features, 'config_fingerprint', lambda: {'stems': 'c'*64, 'embedding': 'd'*64})
-    assert cs.legacy_fingerprint(old, config) == original
-    assert cs.fingerprint(config) != original
-    (tmp_path/'cue').write_bytes(b'changed-cue-model')
-    assert cs.legacy_fingerprint(old, config) != original
-
-
-@pytest.mark.parametrize('value', [None, {}, {'stems': 'a'*64},
-    {'stems': 'a'*64, 'embedding': 'z'*64},
-    {'stems': 'a'*64, 'embedding': 'b'*64, 'extra': 'c'*64}])
-def test_legacy_identity_rejects_incomplete_or_invalid_payload(value):
-    with pytest.raises(ValueError):
-        cs.legacy_fingerprint(value)
-
-
-def test_legacy_core_matches_requires_both_provenance_bindings(monkeypatch):
-    from types import SimpleNamespace
-    monkeypatch.setattr(cs, 'legacy_fingerprint', lambda *a: 'a'*64)
-    track = SimpleNamespace(stem_analysis={'fingerprint': 'b'*64},
-        embedding_analysis={'fingerprint': 'c'*64},
-        rekordbox_signature='rb|neural:' + 'a'*64,
-        neural_analysis={'fingerprint': 'a'*64})
-    assert cs.legacy_core_matches(track, 'rb')
-    assert not cs.legacy_core_matches(track, 'changed-rb')
-    track.neural_analysis['fingerprint'] = 'd'*64
-    assert not cs.legacy_core_matches(track, 'rb')
-
-
 @pytest.mark.parametrize('mutation', ['nan', 'extra', 'shape', 'kind'])
 def test_strict_header(mutation):
     payload = cs.encode_audio(np.ones(20, np.float32), 22050, [dict(start_s=0., kind=1, mood=1)],
@@ -346,3 +312,30 @@ def test_terminal_broker_prevents_new_owner(monkeypatch):
     with cs.CueServiceOwner() as owner:
         assert worker_request(owner.register_generation())[0]['reason'] == 'service_cleanup_unconfirmed'
         assert owner._thread is None
+
+
+def test_generation_accepts_more_than_max_candidates_requests(monkeypatch):
+    class Lane:
+        pid = None
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def call(self, payload, **kwargs):
+            header, _ = cs.decode_audio(payload)
+            return cs._json(cs._diagnostics(header['candidates'], 'limit_probe'))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cs, 'OwnedModelProcess', Lane)
+    monkeypatch.setattr(cs, 'MAX_GENERATION_REQUESTS', cs.MAX_CANDIDATES + 1)
+    with cs.CueServiceOwner() as owner:
+        client = owner.register_generation()
+        generation = client.generation
+        owner._seen[generation].update(f'{i:032x}' for i in range(cs.MAX_CANDIDATES))
+        accepted = worker_request(client)
+        assert accepted[0]['reason'] == 'limit_probe'
+        rejected = worker_request(client)
+        assert rejected[0]['status'] == 'unavailable'
+        assert rejected[0]['reason'].startswith('service_error')

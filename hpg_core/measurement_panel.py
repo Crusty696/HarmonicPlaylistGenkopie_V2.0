@@ -485,7 +485,6 @@ def _deep_summary(track):
     for field, label, kind in (
         ("native_beat_analysis", "Native Beatverarbeitung", "beats"),
         ("native_phrase_analysis", "Native Phrasen", "phrases"),
-        ("stem_analysis", "Stem-Merkmale", "stems"),
         ("embedding_analysis", "Klang-Embedding", "embedding"),
     ):
         value = getattr(track, field, {})
@@ -509,10 +508,6 @@ def _deep_summary(track):
                 text = f"{len(value['grid'])} Beatpunkte; native Taktzahlen, musikalisch ungeprüft"
             elif kind == "phrases":
                 text = f"{len(value['phrases'])} Abschnitte; keine kalibrierte Trefferwahrscheinlichkeit"
-            elif kind == "stems":
-                text = (f"{duration:.1f} s abgedeckt, 1-s-Raster; "
-                        f"{value['data']['provider_request']} angefordert, Ausführungsgerät unbestätigt; "
-                        "unkalibriert, keine harte Vocal-Sperre")
             else:
                 visualization = value["data"].get("visualization")
                 projection_status = (

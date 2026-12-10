@@ -286,6 +286,15 @@ class TestM3U8EdgeCases:
     assert "#EXTM3U" in content
     assert "#EXTINF:" in content
 
+  def test_export_creates_missing_parent_directory(self, export_dir):
+    """Fehlendes Zielverzeichnis wird vor atomarem Export angelegt."""
+    tracks = [make_track(camelotCode="8A", bpm=128.0, duration=300.0)]
+    path = os.path.join(export_dir, "nested", "sub", "playlist.m3u8")
+    exporter = M3U8Exporter()
+    report = exporter.export(tracks, path)
+    assert report.status == "success"
+    assert os.path.isfile(path)
+
   def test_track_without_artist(self, export_dir):
     """Track ohne Artist-Info."""
     tracks = [

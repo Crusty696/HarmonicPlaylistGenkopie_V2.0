@@ -10,7 +10,7 @@ from .config import MIX_POINT_UNSET
 TRACK_REQUIRED_FIELDS = frozenset({
     "filePath", "fileName", "artist", "title", "genre", "duration", "bpm",
     "keyNote", "keyMode", "camelotCode", "energy", "bass_intensity",
-    "stem_analysis", "embedding_analysis",
+    "embedding_analysis",
     "avg_bass", "avg_mids", "avg_highs", "mix_in_point", "mix_out_point",
     "first_downbeat", "downbeat_confidence", "bar_position_status", "beatgrid_source",
     "beatgrid_status", "beatgrid_windows_checked",
@@ -33,7 +33,7 @@ TRACK_LIST_FIELDS = {
     "phrases", "cue_points", "phrase_grid", "mix_in_candidates", "mix_out_candidates",
 }
 TRACK_DICT_FIELDS = {"ai_metadata", "measurement_diagnostics", "neural_analysis", "native_phrase_analysis", "native_beat_analysis",
-                     "stem_analysis", "embedding_analysis"}
+                     "embedding_analysis"}
 TRACK_CONFIDENCE_FIELDS = {
     "downbeat_confidence", "phrase_confidence", "key_confidence",
     "genre_confidence",
@@ -442,7 +442,7 @@ def _validate_top_level_patterns(filtered: dict) -> None:
 
 def _validate_lufs_contract(filtered: dict, duration: float) -> None:
     status = filtered["lufs_status"]
-    if status not in {"unknown", "complete", "invalid", "error"}:
+    if status not in {"unknown", "complete", "partial", "invalid", "error"}:
         raise CacheValidationError("lufs_status ist ungueltig")
     lufs = filtered["lufs"]
     if not _is_finite_number(lufs):
@@ -452,9 +452,11 @@ def _validate_lufs_contract(filtered: dict, duration: float) -> None:
     )
     channels = _require_nonnegative_int(filtered, "lufs_channels")
     sample_rate = _require_nonnegative_int(filtered, "lufs_sample_rate")
-    if status == "complete":
+    if status in {"complete", "partial"}:
         if not -70.0 <= lufs < 0.0 or coverage <= 0.0 or not 1 <= channels <= 5 or sample_rate <= 0:
-            raise CacheValidationError("vollstaendiger LUFS-Record ist inkonsistent")
+            raise CacheValidationError(f"LUFS-Record mit Status {status} ist inkonsistent")
+        if status == "partial" and coverage >= duration:
+            raise CacheValidationError("Partielle LUFS-Messung erfordert eine kuerzere Abdeckung")
     elif status == "invalid":
         if lufs != 0.0 or coverage <= 0.0 or channels <= 0 or sample_rate <= 0:
             raise CacheValidationError("ungueltiger LUFS-Record ist inkonsistent")
@@ -719,12 +721,10 @@ def validate_track_dict(data: dict) -> dict:
     duration, _first_downbeat, _first_phrase = _validate_top_level_physics(filtered)
     from .ai_models.deep_features import source_duration_tolerance, validate as validate_deep_feature
     try:
-        for kind, field in (('stems', 'stem_analysis'), ('embedding', 'embedding_analysis')):
-            snapshot = filtered[field]
-            validate_deep_feature(
-                snapshot, kind=kind, duration=duration,
-                duration_tolerance=source_duration_tolerance(filtered['filePath']),
-            )
+        validate_deep_feature(
+            filtered['embedding_analysis'], kind='embedding', duration=duration,
+            duration_tolerance=source_duration_tolerance(filtered['filePath']),
+        )
     except (ValueError, TypeError, KeyError) as error:
         raise CacheValidationError(str(error)) from error
 

@@ -378,7 +378,6 @@ class Track:
     bpm: float = 0.0
     keyNote: str = ""
     keyMode: str = ""
-    stem_analysis: dict = field(default_factory=dict)
     embedding_analysis: dict = field(default_factory=dict)
     camelotCode: str = ""
     energy: int = 0

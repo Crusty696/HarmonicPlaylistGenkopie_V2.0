@@ -109,8 +109,8 @@ if sys.platform == "win32" and not getattr(sys, "frozen", False):
     import ctypes
     try:
         _system_cpp_runtime = ctypes.WinDLL("msvcp140.dll", winmode=0x800)
-    except FileNotFoundError:
-        # Machines without the system redistributable still use Qt's copy.
+    except OSError:
+        # Machines without (or with a broken) system redistributable still use Qt's copy.
         pass
 
 from PyQt6.QtWidgets import (
@@ -119,6 +119,7 @@ from PyQt6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
+    QGridLayout,
     QPushButton,
     QLabel,
     QStackedWidget,
@@ -126,12 +127,12 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QTableWidget,
     QTableWidgetItem,
-    QComboBox,
     QMessageBox,
     QGroupBox,
     QSlider,
     QCheckBox,
     QTextEdit,
+    QTextBrowser,
     QPlainTextEdit,
     QHeaderView,
     QAbstractItemView,
@@ -142,7 +143,6 @@ from PyQt6.QtWidgets import (
     QStyle,
     QRadioButton,
     QToolTip,
-    QSpinBox,
     QDialog,
     QMenu,
 )
@@ -172,8 +172,10 @@ from PyQt6.QtGui import (
     QCursor,
     QPainter,
     QPen,
+    QPolygonF,
     QBrush,
     QFont,
+    QFontMetrics,
     QDesktopServices,
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
@@ -184,6 +186,12 @@ from hpg_core.ui.track_details import playlist_track_details
 from hpg_core.ui.playlist_table import PlaylistTable
 from hpg_core.ui.navigation import SidebarWidget, ToolbarWidget, StatusBarWidget
 from hpg_core.ui.result_publication import ResultPublicationMixin
+from hpg_core.ui.info_tip import InfoTip, tooltip_html
+from hpg_core.ui.key_overview import KeyOverview
+from hpg_core.ui.phase_bar import PhaseBar
+from hpg_core.ui.stepper import BoolChoice, Choice, NumberChoice, Stepper
+from hpg_core.ui.theme_switcher import apply_theme, load_theme_name
+from hpg_core.ui.transition_list import TransitionList
 from hpg_core.parallel_analyzer import ParallelAnalyzer
 from hpg_core.models import get_camelot_components, seconds_to_bars
 from hpg_core.playlist import (
@@ -212,10 +220,8 @@ from hpg_core.theme import (
     TRANSITION_TYPE_DESCRIPTIONS,
     TRANSITION_SCORE_TEXT,
     MIN_PASSEND_PERCENT,
-    score_color,
     transition_score_style,
     html_style_block,
-    apply_dark_theme,
     FONT_FAMILY,
 )
 from hpg_core.error_reporter import get_error_reporter
@@ -639,6 +645,11 @@ class WaveformWidget(QWidget):
         p.end()
 
 
+class PreviewPositionSlider(QSlider):
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class TransitionPreviewWidget(QWidget):
     """
     Player-Widget fuer einen einzelnen Transitions-Preview-Clip.
@@ -679,7 +690,7 @@ class TransitionPreviewWidget(QWidget):
         # 1. Titel-Label
         self._base_title = f"▶ Hör-Vorschau Übergang {self._index + 1}"
         self._title_label = QLabel(self._base_title)
-        self._title_label.setStyleSheet("QLabel { font-size: 11px; font-weight: bold; color: #8b949e; }")
+        self._title_label.setStyleSheet(f"font-size: 11px; font-weight: bold; color: {COLORS['text_secondary']};")
         layout.addWidget(self._title_label)
 
         # 2. Segmentierter Balken
@@ -726,10 +737,13 @@ class TransitionPreviewWidget(QWidget):
         self.lbl_b = QLabel(f"B: {to_name}\n(Eingang: {mix_in:.1f}s)")
         self.lbl_b.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_b.setStyleSheet(seg_style.format(
-            bg="#12233a", fg=COLORS["accent_success"], bd=COLORS["accent_success"]))
+            bg=COLORS["bg_panel"], fg=COLORS["accent_success"], bd=COLORS["accent_success"]))
         self.lbl_b.setToolTip(f"Titel B: {to_track.fileName}\nSpielt ab Sekunde {30.0+crossfade:.1f} der Vorschau bis zum Ende.\nÜbergang startet bei Sekunde {mix_in:.1f} des Originaltitels B.")
 
         # Proportionale Weiten: 30s vor dem Mix, crossfade Sekunden mixen, 30s nach dem Mix
+        for label in (self.lbl_a, self.lbl_mix, self.lbl_b):
+            label.setWordWrap(True)
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.segments_layout.addWidget(self.lbl_a, 300)
         self.segments_layout.addWidget(self.lbl_mix, int(crossfade * 10))
         self.segments_layout.addWidget(self.lbl_b, 300)
@@ -750,14 +764,14 @@ class TransitionPreviewWidget(QWidget):
         self._play_btn.setEnabled(False)  # Erst aktivieren wenn clip_ready
         self._play_btn.setToolTip("Vorschau abspielen / pausieren")
 
-        self._slider = QSlider(Qt.Orientation.Horizontal)
+        self._slider = PreviewPositionSlider(Qt.Orientation.Horizontal)
         self._slider.setRange(0, 1000)
         self._slider.setValue(0)
         self._slider.setEnabled(False)
 
         self._time_label = QLabel("—")
         self._time_label.setMinimumWidth(90)
-        self._time_label.setStyleSheet("QLabel { font-size: 11px; color: #8b949e; }")
+        self._time_label.setStyleSheet(f"font-size: 11px; color: {COLORS['text_secondary']};")
 
         ctrl_layout.addWidget(self._play_btn)
         ctrl_layout.addWidget(self._slider, 1)
@@ -769,7 +783,8 @@ class TransitionPreviewWidget(QWidget):
         self._info_timeline_label = QLabel(
             f"Vorschau: 0:00–0:30 nur Titel A | 0:30–{30.0+crossfade:.1f}s Mischung ({t_label}) | ab {30.0+crossfade:.1f}s nur Titel B"
         )
-        self._info_timeline_label.setStyleSheet("QLabel { font-size: 10px; color: #8b949e; font-style: italic; }")
+        self._info_timeline_label.setWordWrap(True)
+        self._info_timeline_label.setStyleSheet(f"font-size: 10px; color: {COLORS['text_secondary']}; font-style: italic;")
         layout.addWidget(self._info_timeline_label)
         self._rate_button = QPushButton("Übergang bewerten")
         self._rate_button.setEnabled(False)
@@ -901,6 +916,8 @@ class TransitionPreviewWidget(QWidget):
         return f"{d // 60}:{d % 60:02d}"
 
     def _on_state_changed(self, state):
+        if state == QMediaPlayer.PlaybackState.PausedState:
+            self._play_btn.setText("▶")
         if state == QMediaPlayer.PlaybackState.StoppedState:
             self._play_btn.setText("▶")
             self._slider.blockSignals(True)
@@ -915,6 +932,10 @@ class TransitionPreviewWidget(QWidget):
         dur_ms = self._player.duration()
         if dur_ms > 0:
             self._player.setPosition(int(value * dur_ms / 1000))
+
+    def pause(self):
+        if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._player.pause()
 
     def stop_and_reset(self):
         """Playback stoppen, Datei-Handle freigeben und Slider zuruecksetzen."""
@@ -939,83 +960,76 @@ class AdvancedParametersWidget(QWidget):
         self.init_ui()
 
     def init_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setSpacing(12)
-        layout.setContentsMargins(8, 8, 8, 8)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(2, 0, 2, 0)
+        layout.setSpacing(6)
+        left = QVBoxLayout()
+        left.setSpacing(4)
+        right = QVBoxLayout()
+        right.setSpacing(4)
+        layout.addLayout(left, 1)
+        layout.addLayout(right, 1)
 
-        # Energy Direction Control
-        energy_group = QGroupBox("Energieverlauf (Context Flow)")
-        self.energy_group = energy_group
-        energy_group.setToolTip(
-            "Steuert den Energie-Verlauf der Playlist.\n"
-            "Bestimmt, wie sich die Intensität der Tracks\n"
-            "über die gesamte Playlist entwickelt."
-        )
-        energy_layout = QVBoxLayout(energy_group)
-
-        self.energy_direction = QComboBox()
+        self.energy_group, energy, self.energy_strategy_hint = self._group(left, "Energieverlauf")
+        self.energy_direction = Choice(columns=2)
         for label, value in (("Automatisch", "Auto"), ("Aufbauen", "Build Up"),
-                             ("Abbauen", "Cool Down"), ("Beibehalten", "Maintain")):
+                             ("Abbauen", "Cool Down"), ("Halten", "Maintain")):
             self.energy_direction.addItem(label, value)
-        self.energy_direction.setToolTip(
-            "Auto: Algorithmus wählt automatisch den besten Verlauf\n"
-            "Aufbauen: Energie steigt kontinuierlich\n"
-            "Abbauen: Energie fällt kontinuierlich\n"
-            "Beibehalten: Energie bleibt auf gleichem Niveau"
+        self._parameter(energy, "Richtung", "energy_direction", self.energy_direction)
+        self.peak_position_slider = self._stepper(40, 80, 70, suffix=" %")
+        self.peak_position_label = self._parameter(
+            energy, "Höhepunkt bei", "peak_position", self.peak_position_slider
         )
-        energy_layout.addWidget(QLabel("Energierichtung:"))
-        energy_layout.addWidget(self.energy_direction)
-
-        # Position des Höhepunkts Control
-        self.peak_position_slider = QSlider(Qt.Orientation.Horizontal)
-        self.peak_position_slider.setRange(40, 80)
-        self.peak_position_slider.setValue(70)
-        self.peak_position_slider.setToolTip(
-            "Wo soll der energetische Höhepunkt der Playlist liegen?\n"
-            "40% = früh (kurzes Warm-Up)\n"
-            "70% = klassisch (langes Build-Up, kurzes Cool-Down)\n"
-            "80% = spät (maximale Spannung bis zum Ende)"
-        )
-        self.peak_position_label = QLabel("Position des Höhepunkts: 70%")
-        self.peak_position_slider.valueChanged.connect(
-            lambda v: self.peak_position_label.setText(f"Position des Höhepunkts: {v}%")
+        self.target_energy_enabled = BoolChoice()
+        self.target_energy_enabled.toggled.connect(self._target_energy_mode_changed)
+        self._parameter(energy, "Feste Zielenergie", "target_energy_enabled", self.target_energy_enabled)
+        self.target_energy_slider = self._stepper(0, 100, 70)
+        self.target_energy_label = self._parameter(
+            energy, "Zielenergie (0–100)", "target_energy", self.target_energy_slider
         )
 
-        energy_layout.addWidget(self.peak_position_label)
-        energy_layout.addWidget(self.peak_position_slider)
+        self.harmony_group, harmony, self.harmony_strategy_hint = self._group(left, "Harmonische Übergänge")
+        self.harmonic_strictness = self._stepper(1, 10, 7, big_step=0)
+        self.harmony_label = self._parameter(harmony, "Strenge (1–10)", "harmonic_strictness", self.harmonic_strictness)
+        self.allow_experimental = BoolChoice(True)
+        self._parameter(harmony, "Experimentelle Übergänge", "allow_experimental", self.allow_experimental)
 
-        self.target_energy_enabled = QCheckBox("Feste Zielenergie verwenden")
-        self.target_energy_enabled.setChecked(False)
-        self.target_energy_enabled.setToolTip(
-            "Aus: Der Verlauf und die Peak-Position steuern die Energie.\n"
-            "An: Context Flow richtet jeden Playlist-Abschnitt auf dieselbe "
-            "Zielenergie aus; Verlauf und Peak-Position sind dann wirkungslos."
-        )
-        energy_layout.addWidget(self.target_energy_enabled)
+        self.genre_group, genre, self.genre_strategy_hint = self._group(left, "Genre Flow")
+        self.genre_mixing = BoolChoice(True)
+        self.genre_mixing.toggled.connect(self._refresh_genre_weight_state)
+        self._parameter(genre, "Genrewechsel erlauben", "genre_mixing", self.genre_mixing)
+        self.genre_weight = self._stepper(0, 100, 30, suffix=" %")
+        self.genre_weight_label = self._parameter(genre, "Genre-Ähnlichkeit zählt", "genre_weight", self.genre_weight)
+        left.addStretch()
 
-        self.target_energy_slider = QSlider(Qt.Orientation.Horizontal)
-        self.target_energy_slider.setRange(0, 100)
-        self.target_energy_slider.setValue(70)
-        self.target_energy_slider.setToolTip(
-            "Konstantes Energie-Ziel für Context Flow: 0 = ruhig, 100 = maximal."
-        )
-        self.target_energy_label = QLabel("Feste Zielenergie: 70/100")
-        self.target_energy_slider.valueChanged.connect(
-            lambda v: self.target_energy_label.setText(
-                f"Feste Zielenergie: {v}/100"
+        self.transition_weight_group, weights, hint = self._group(right, "Was zählt bei den Mixpunkten?")
+        hint.setText("Gilt für alle Strategien. Änderungen wirken ab dem nächsten Lauf.")
+        self.transition_weight_sliders = {}
+        self._transition_weight_values = {}
+        for key, label, value in (
+            ("kandidaten_groove_weight", "Groove", 26),
+            ("kandidaten_bass_weight", "Bassdruck", 7),
+            ("kandidaten_timbre_weight", "Klangfarbe", 4),
+            ("kandidaten_mood_weight", "Stimmung", 4),
+            ("kandidaten_loudness_weight", "Lautheit", 6),
+        ):
+            stepper = self._stepper(0, 99, value, suffix=" %")
+            stepper.valueChanged.connect(
+                lambda _value, key=key: self._on_transition_weight_value_changed(key)
             )
+            self.transition_weight_sliders[key] = stepper
+            self._parameter(weights, label, key, stepper)
+        reset = QPushButton("Eigene Werte verwerfen")
+        reset.clicked.connect(self._on_transition_weights_reset)
+        self._parameter(weights, "", "weights_reset", reset)
+        self.transition_weight_status = QLabel()
+        self.transition_weight_status.setWordWrap(True)
+        weights.addWidget(self.transition_weight_status)
+        self.transition_weight_status.setText(
+            "Änderungen wirken ab dem nächsten Lauf."
+            + self._lade_transition_regler() + self._praeferenz_hinweis()
         )
-        self.target_energy_enabled.toggled.connect(
-            lambda _checked: self._target_energy_mode_changed()
-        )
-        energy_layout.addWidget(self.target_energy_label)
-        energy_layout.addWidget(self.target_energy_slider)
-
-        self.energy_strategy_hint = QLabel()
-        self.energy_strategy_hint.setWordWrap(True)
-        energy_layout.addWidget(self.energy_strategy_hint)
-
-        layout.addWidget(energy_group)
+        right.addStretch()
 
         # AI Provider Selection — Auto-Detect & Auto-Start (Ollama / LM Studio)
         # Vom ai_launcher erkannte Werte; vom Detect-Worker befuellt.
@@ -1027,7 +1041,7 @@ class AdvancedParametersWidget(QWidget):
         self._test_worker = None
         self._pull_worker = None
 
-        self.provider_group = QGroupBox("Optionale KI-Metadaten")
+        self.provider_group = QGroupBox(self)
         provider_outer = QVBoxLayout(self.provider_group)
         provider_outer.setSpacing(8)
 
@@ -1061,7 +1075,7 @@ class AdvancedParametersWidget(QWidget):
         # Row 2: Model Selection Label & ComboBox
         model_layout = QHBoxLayout()
         model_label = QLabel("Lokales KI-Textmodell:")
-        self.model_combo = QComboBox()
+        self.model_combo = Choice()
         self.model_combo.setPlaceholderText("KI erkennen, um Modelle zu laden")
         self.model_combo.currentTextChanged.connect(self._on_model_changed)
 
@@ -1109,165 +1123,47 @@ class AdvancedParametersWidget(QWidget):
         provider_outer.insertWidget(1, self.ai_strategy_hint)
         self._set_ai_enabled(False)
 
-        layout.addWidget(self.provider_group)
+        self.provider_group.hide()
 
-        # Harmonische Strenge
-        harmony_group = QGroupBox("Harmonische Übergänge")
-        self.harmony_group = harmony_group
-        harmony_group.setToolTip(
-            "Einstellungen für harmonisches Mixing.\n"
-            "Harmonisches Mixing nutzt den Camelot-Wheel,\n"
-            "um Tracks mit kompatiblen Tonarten zu verbinden."
-        )
-        harmony_layout = QVBoxLayout(harmony_group)
+    @staticmethod
+    def _group(column, title):
+        group = QGroupBox(title)
+        group.setProperty("parameterGroup", True)
+        column.addWidget(group)
+        layout = QVBoxLayout(group)
+        layout.setContentsMargins(6, 3, 6, 5)
+        layout.setSpacing(3)
+        hint = QLabel()
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        return group, layout, hint
 
-        self.harmonic_strictness = QSlider(Qt.Orientation.Horizontal)
-        self.harmonic_strictness.setRange(1, 10)
-        self.harmonic_strictness.setValue(7)
-        self.harmonic_strictness.setToolTip(
-            "Wie streng soll die harmonische Kompatibilität sein?\n"
-            "1-3: Locker – erlaubt größere Tonart-Sprünge\n"
-            "4-6: Moderat – bevorzugt kompatible Tonarten\n"
-            "7-10: Streng – nur perfekte Camelot-Matches"
-        )
-        self.harmony_label = QLabel("Harmonische Strenge: 7/10")
-        self.harmonic_strictness.valueChanged.connect(
-            lambda v: self.harmony_label.setText(f"Harmonische Strenge: {v}/10")
-        )
+    @staticmethod
+    def _stepper(minimum, maximum, value, **options):
+        control = Stepper(**options)
+        control.setRange(minimum, maximum)
+        control.setValue(value)
+        return control
 
-        harmony_layout.addWidget(self.harmony_label)
-        harmony_layout.addWidget(self.harmonic_strictness)
-
-        self.allow_experimental = QCheckBox("Experimentelle Übergänge erlauben")
-        self.allow_experimental.setChecked(True)
-        self.allow_experimental.setToolTip(
-            "Erlaubt kreative Tonart-Wechsel jenseits des Camelot-Wheels.\n"
-            "Aktiviert: Auch Energy-Boost und Mood-Change Übergänge möglich\n"
-            "Deaktiviert: Nur sichere Camelot-kompatible Übergänge"
-        )
-        harmony_layout.addWidget(self.allow_experimental)
-
-        self.harmony_strategy_hint = QLabel()
-        self.harmony_strategy_hint.setWordWrap(True)
-        harmony_layout.addWidget(self.harmony_strategy_hint)
-
-        layout.addWidget(harmony_group)
-
-        # Genre Mixing
-        genre_group = QGroupBox("Genre Flow")
-        self.genre_group = genre_group
-        genre_group.setToolTip(
-            "Steuert, wie Genres in der Playlist gemischt werden.\n"
-            "Die App erkennt automatisch das Genre jedes Tracks\n"
-            "und kann ähnliche Genres bevorzugt zusammen sortieren."
-        )
-        genre_layout = QVBoxLayout(genre_group)
-
-        self.genre_mixing = QCheckBox("Genrewechsel erlauben")
-        self.genre_mixing.setChecked(True)
-        self.genre_mixing.setToolTip(
-            "Aktiviert: die Strategie Genre Flow sortiert nach Genre-Nähe\n"
-            "Deaktiviert: Genre Flow fällt auf Harmonic Flow zurück.\n"
-            "Die Genre-Ähnlichkeit geht in beiden Fällen in den\n"
-            "Übergangs-Score ein — dieser Schalter ändert nur die Sortierung."
-        )
-        genre_layout.addWidget(self.genre_mixing)
-
-        self.genre_weight = QSlider(Qt.Orientation.Horizontal)
-        self.genre_weight.setRange(0, 100)
-        self.genre_weight.setValue(30)
-        self.genre_weight.setToolTip(
-            "Wie stark soll Genre-Ähnlichkeit die Sortierung beeinflussen?\n"
-            "0%: Keine zusätzliche Genre-Priorität in der Sortierung\n"
-            "Höhere Werte priorisieren Genre-Ähnlichkeit stärker.\n"
-            "Der lokale Übergangskandidatenscore behält seinen eigenen Genre-Faktor."
-        )
-        self.genre_weight_label = QLabel("Gewichtung der Genreähnlichkeit: 30%")
-        self.genre_weight.valueChanged.connect(
-            lambda v: self.genre_weight_label.setText(f"Gewichtung der Genreähnlichkeit: {v}%")
-        )
-        self.genre_mixing.toggled.connect(self._refresh_genre_weight_state)
-
-        genre_layout.addWidget(self.genre_weight_label)
-        genre_layout.addWidget(self.genre_weight)
-
-        self.genre_strategy_hint = QLabel()
-        self.genre_strategy_hint.setWordWrap(True)
-        genre_layout.addWidget(self.genre_strategy_hint)
-
-        layout.addWidget(genre_group)
-
-        # Kandidaten-Gewichte gelten für die lokale Paarbewertung aller
-        # Strategien und bleiben deshalb unabhaengig von apply_strategy_support.
-        weight_group = QGroupBox("Editierbare Kandidaten-Toleranzbasis")
-        self.transition_weight_group = weight_group
-        weight_group.setToolTip(
-            "Editierbare Kandidaten-Toleranzbasis für Groove, Bassdruck,\n"
-            "Klangfarbe, Stimmung und Lautheit. Änderungen wirken ab dem\n"
-            "nächsten Lauf und erfordern keine Neuanalyse."
-        )
-        weight_layout = QVBoxLayout(weight_group)
-
-        self.transition_weight_sliders = {}
-        self._transition_weight_values = {}
-        for schluessel, label, start, erklaerung in (
-            ("kandidaten_groove_weight", "Groove", 26,
-             "Rhythmische Verzahnung von Bass und Anschlägen"),
-            ("kandidaten_bass_weight", "Bassdruck", 7,
-             "Bass-Kontinuität und Kick-/Bass-Konflikte"),
-            ("kandidaten_timbre_weight", "Klangfarbe", 4,
-             "Ähnlichkeit von Mitten und Höhen"),
-            ("kandidaten_mood_weight", "Stimmung", 4,
-             "Stimmungs- und Dur-/Moll-Passung"),
-            ("kandidaten_loudness_weight", "Lautheit", 6,
-             "Lautheitsunterschied am lokalen Übergang"),
-        ):
-            slider = QSlider(Qt.Orientation.Horizontal)
-            slider.setRange(0, 99)
-            slider.setValue(start)
-            slider.setToolTip(
-                f"{erklaerung}. Der Wert gewichtet nur die Rangfolge der "
-                "Mixpunkt-Kandidaten; Track-Gewichte bleiben unverändert."
-            )
-            # Waehrend des Ziehens NICHT schreiben: valueChanged feuert bei
-            # jeder Mausbewegung und wuerde die Override-Datei dutzendfach
-            # neu schreiben. sliderReleased deckt die Maus ab, valueChanged
-            # mit isSliderDown()-Guard die Tastatur und setValue().
-            slider.sliderReleased.connect(
-                lambda key=schluessel: self._on_transition_weight_changed(key)
-            )
-            slider.valueChanged.connect(
-                lambda _value, key=schluessel:
-                self._on_transition_weight_value_changed(key)
-            )
-            self.transition_weight_sliders[schluessel] = slider
-            weight_layout.addWidget(QLabel(f"{label}:"))
-            weight_layout.addWidget(slider)
-
-        # Eigenes Label: main.py hat KEINE QMainWindow-Statusleiste.
-        self.transition_weight_status = QLabel("")
-        self.transition_weight_status.setWordWrap(True)
-        self.transition_weight_status.setStyleSheet("font-size: 11px;")
-        weight_layout.addWidget(self.transition_weight_status)
-
-        reset_button = QPushButton("Eigene Kandidaten-Werte verwerfen")
-        reset_button.clicked.connect(self._on_transition_weights_reset)
-        weight_layout.addWidget(reset_button)
-
-        # Regler aus dem wirksamen Stand befuellen — sonst zeigen sie die
-        # hartkodierten Startwerte, waehrend real andere Gewichte gelten, und
-        # der erste Klick schreibt einen ganz anderen Zustand (siehe
-        # _lade_transition_regler). Bis 2026-08-21 wurde das nur im
-        # Reset-Handler gerufen, nie beim Aufbau.
-        gewicht_hinweis = self._lade_transition_regler()
-        self.transition_weight_status.setText(
-            "Editierbare Kandidaten-Toleranzbasis geladen — Änderungen wirken "
-            "ab dem nächsten Lauf."
-            + gewicht_hinweis
-            + self._praeferenz_hinweis()
-        )
-
-        layout.addWidget(weight_group)
+    @staticmethod
+    def _parameter(layout, title, key, control):
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        label = QLabel(title)
+        tip = InfoTip(key)
+        control.setAccessibleName(title or control.text())
+        control.setToolTip(tooltip_html(key))
+        if title:
+            row.addWidget(label)
+            row.addWidget(tip)
+            row.addStretch()
+            row.addWidget(control)
+        else:
+            row.addWidget(control)
+            row.addWidget(tip)
+            row.addStretch()
+        layout.addLayout(row)
+        return label
 
     def _on_transition_weight_value_changed(self, changed_key=None) -> None:
         """Schreibt nur, wenn der Wert nicht gerade gezogen wird.
@@ -1441,12 +1337,11 @@ class AdvancedParametersWidget(QWidget):
         """Kennzeichnet den optionalen KI-Bereich eindeutig als aktiv oder gesperrt."""
         if enabled:
             self.ai_strategy_hint.setText(
-                "<span style='color: #00E676;'>● AKTIV</span> "
+                f"<span style='color: {COLORS['accent_success']};'>● AKTIV</span> "
                 "Lokale KI kann konfiguriert werden."
             )
             self.provider_group.setStyleSheet(
-                "QGroupBox { border: 1px solid #00E676; background: #0a2e1a; }"
-                "QGroupBox::title { color: #00E676; }"
+                f"QGroupBox {{ border: 1px solid {COLORS['border']}; background: {COLORS['bg_card']}; }}"
             )
         else:
             self.ai_strategy_hint.setText(
@@ -1454,8 +1349,7 @@ class AdvancedParametersWidget(QWidget):
                 "Aktiviere oben die KI-Metadaten, um Provider und Modell zu wählen."
             )
             self.provider_group.setStyleSheet(
-                "QGroupBox { border: 1px solid #FFD740; background: #2a1a0a; }"
-                "QGroupBox::title { color: #FFD740; }"
+                f"QGroupBox {{ border: 1px solid {COLORS['border']}; background: {COLORS['bg_card']}; }}"
             )
 
     @staticmethod
@@ -1488,23 +1382,21 @@ class AdvancedParametersWidget(QWidget):
         compatible = ", ".join(self._strategies_for_parameter(parameter))
         if enabled:
             hint.setText(
-                "<span style='color: #00E676;'>● AKTIV</span> "
+                f"<span style='color: {COLORS['accent_success']};'>● AKTIV</span> "
                 f"Wird von <b>{strategy}</b> verwendet."
             )
             group.setStyleSheet(
-                "QGroupBox { border: 1px solid #00E676; background: #0a2e1a; }"
-                "QGroupBox::title { color: #00E676; }"
+                f"QGroupBox {{ border: 1px solid {COLORS['border']}; background: {COLORS['bg_card']}; }}"
             )
         else:
             reason = (
-                f"<span style='color: #FFD740;'>● IN DIESER STRATEGIE GESPERRT</span> "
+                f"<span style='color: {COLORS['accent_warning']};'>● IN DIESER STRATEGIE GESPERRT</span> "
                 f"<b>{strategy}</b> wertet diese Einstellung nicht aus. "
                 f"Verfügbar mit: {compatible}."
             )
             hint.setText(reason)
             group.setStyleSheet(
-                "QGroupBox { border: 1px solid #FFD740; background: #2a1a0a; }"
-                "QGroupBox::title { color: #FFD740; }"
+                f"QGroupBox {{ border: 1px solid {COLORS['border']}; background: {COLORS['bg_card']}; }}"
             )
 
     def refresh_ai_providers(self):
@@ -1872,7 +1764,7 @@ class AdvancedParametersWidget(QWidget):
     def get_parameters(self):
         """Return current parameter values as dict."""
         return {
-            "ai_enabled": self.ai_enabled_checkbox.isChecked(),
+            "ai_enabled": False,
             "energy_direction": self.energy_direction.currentData(),
             "peak_position": self.peak_position_slider.value(),
             "target_energy": (
@@ -1911,7 +1803,7 @@ class AdvancedParametersWidget(QWidget):
             )
         if aktive_parameter:
             self.energy_strategy_hint.setText(
-                "<span style='color: #00E676;'>● AKTIV</span> "
+                f"<span style='color: {COLORS['accent_success']};'>● AKTIV</span> "
                 f"<b>{strategy}</b> verwendet: {', '.join(aktive_parameter)}."
                 + (
                     " Verlauf und Peak-Position werden durch das konstante Ziel ersetzt."
@@ -1919,8 +1811,7 @@ class AdvancedParametersWidget(QWidget):
                 )
             )
             self.energy_group.setStyleSheet(
-                "QGroupBox { border: 1px solid #00E676; background: #0a2e1a; }"
-                "QGroupBox::title { color: #00E676; }"
+                f"QGroupBox {{ border: 1px solid {COLORS['border']}; background: {COLORS['bg_card']}; }}"
             )
         else:
             compatible = sorted(set(
@@ -1928,13 +1819,12 @@ class AdvancedParametersWidget(QWidget):
                 + self._strategies_for_parameter("peak_position")
             ))
             self.energy_strategy_hint.setText(
-                "<span style='color: #FFD740;'>● IN DIESER STRATEGIE GESPERRT</span> "
+                f"<span style='color: {COLORS['accent_warning']};'>● IN DIESER STRATEGIE GESPERRT</span> "
                 f"<b>{strategy}</b> wertet diese Einstellung nicht aus. "
                 f"Verfügbar mit: {', '.join(compatible)}."
             )
             self.energy_group.setStyleSheet(
-                "QGroupBox { border: 1px solid #FFD740; background: #2a1a0a; }"
-                "QGroupBox::title { color: #FFD740; }"
+                f"QGroupBox {{ border: 1px solid {COLORS['border']}; background: {COLORS['bg_card']}; }}"
             )
         self._set_strategy_control_state(
             self.harmony_group,
@@ -1951,6 +1841,10 @@ class AdvancedParametersWidget(QWidget):
             strategy,
         )
         self._refresh_genre_weight_state()
+
+    def refresh_theme(self):
+        if hasattr(self, "_active_strategy"):
+            self.apply_strategy_support(self._active_strategy)
 
     def _refresh_genre_weight_state(self):
         enabled = self.genre_mixing.isEnabledTo(self) and self.genre_mixing.isChecked()
@@ -2015,51 +1909,6 @@ class QtLoggingHandler(logging.Handler):
 global_log_emitter = QtLogSignalEmitter()
 
 
-class ShortcutsHelpWidget(QGroupBox):
-    """Small widget displaying keyboard shortcuts in a clean grid/list layout."""
-    
-    def __init__(self, parent=None):
-        super().__init__("Tastenkürzel", parent)
-        self.init_ui()
-        
-    def init_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(6)
-        
-        shortcuts = [
-            ("Ctrl+G", "Playlist generieren"),
-            ("Ctrl+E", "Playlist exportieren"),
-            ("Ctrl+1 - Ctrl+5", "Ansicht wechseln"),
-        ]
-        
-        for key, desc in shortcuts:
-            row = QHBoxLayout()
-            
-            key_lbl = QLabel(key)
-            key_lbl.setStyleSheet(f"""
-                QLabel {{
-                    background-color: {COLORS["bg_sidebar"]};
-                    color: {COLORS["accent_primary"]};
-                    font-family: "Consolas", "Courier New", monospace;
-                    font-weight: bold;
-                    font-size: 11px;
-                    border: 1px solid {COLORS["border"]};
-                    border-radius: 3px;
-                    padding: 2px 6px;
-                    min-width: 50px;
-                }}
-            """)
-            key_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            
-            desc_lbl = QLabel(desc)
-            desc_lbl.setStyleSheet(f"QLabel {{ color: {COLORS['text_secondary']}; font-size: 11px; }}")
-            
-            row.addWidget(key_lbl)
-            row.addWidget(desc_lbl, 1)
-            layout.addLayout(row)
-
-
 class AnalysisProgressWidget(QWidget):
     """Widget showing a 5-step status indicator, progress bar, and a live terminal log view."""
     
@@ -2077,6 +1926,7 @@ class AnalysisProgressWidget(QWidget):
         steps_layout.setSpacing(4)
         
         self.steps = []
+        self._step_states = ["inactive"] * 5
         step_labels = [
             "📁 DATEIEN",
             "🔊 AUDIO",
@@ -2102,80 +1952,82 @@ class AnalysisProgressWidget(QWidget):
             steps_layout.addWidget(frame, 1)
             self.steps.append(frame)
             
-        layout.addLayout(steps_layout)
+        self.log_details = QDialog(self)
+        self.log_details.setWindowTitle("Fortschrittsterminal")
+        self.log_details.resize(620, 300)
+        details = QVBoxLayout(self.log_details)
+        details.addLayout(steps_layout)
         
         # 2. Progress Bar
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self.progress_bar.setTextVisible(True)
-        self.progress_bar.setFixedHeight(42)
-        self.progress_bar.setFormat("0.00%")
-        self.progress_bar.setStyleSheet(f"""
-            QProgressBar {{
-                background-color: {COLORS["bg_card"]};
-                border: 2px solid {COLORS["border"]};
-                border-radius: 6px;
-                text-align: center;
-                color: #FFFFFF;
-                font-family: {FONT_FAMILY};
-                font-size: 16px;
-                font-weight: bold;
-            }}
-            QProgressBar::chunk {{
-                background-color: {COLORS["accent_primary"]};
-            }}
-        """)
-        layout.addWidget(self.progress_bar)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setAccessibleName("Analysefortschritt")
+        self.progress_bar.setFixedHeight(12)
+        self.progress_bar.setFormat("0,00 %")
+        progress_row = QHBoxLayout()
+        progress_row.addWidget(self.progress_bar, 1)
+        self.percent_label = QLabel(self.progress_bar.format())
+        self.percent_label.setMinimumWidth(78)
+        progress_row.addWidget(self.percent_label)
+        self.log_toggle = QPushButton("Fortschrittsterminal …")
+        self.log_toggle.clicked.connect(self.log_details.show)
+        progress_row.addWidget(self.log_toggle)
+        layout.addLayout(progress_row)
         
         # 3. Live Terminal
         self.terminal = QPlainTextEdit()
         self.terminal.setReadOnly(True)
         self.terminal.setMaximumBlockCount(1000)
-        self.terminal.setStyleSheet(f"""
-            QPlainTextEdit {{
-                background-color: #0E0E0E;
-                color: #DDDDDD;
-                font-family: "Consolas", "Courier New", monospace;
-                font-size: 11px;
-                border: 1px solid {COLORS["border"]};
-                padding: 5px;
-            }}
-        """)
-        self.terminal.setMinimumHeight(180)
-        layout.addWidget(self.terminal)
+        details.addWidget(self.terminal, 1)
+        self.refresh_theme()
 
     def _get_step_style(self, state):
-        if state == "inactive":
-            return f"QFrame {{ background-color: #2D2D2D; border: 1px solid {COLORS['border']}; border-radius: 2px; }}"
-        elif state == "working":
-            return "QFrame { background-color: #D4AF37; border: 1px solid #FFD700; border-radius: 2px; }"
-        elif state == "completed":
-            return "QFrame { background-color: #00FF66; border: 1px solid #33FF33; border-radius: 2px; }"
-        return ""
+        background = {
+            "working": COLORS["accent_primary"],
+            "completed": COLORS["accent_success"],
+        }.get(state, COLORS["bg_card"])
+        return f"QFrame {{ background: {background}; border: 1px solid {COLORS['border']}; }}"
 
     def set_step_status(self, step_idx, state):
-        """state can be 'inactive', 'working', 'completed'"""
         if 0 <= step_idx < len(self.steps):
-            self.steps[step_idx].setStyleSheet(self._get_step_style(state))
-            lbl = self.steps[step_idx].layout().itemAt(0).widget()
-            if state == "completed":
-                lbl.setStyleSheet("font-size: 10px; font-weight: bold; color: #000000;")
-            elif state == "working":
-                lbl.setStyleSheet("font-size: 10px; font-weight: bold; color: #000000;")
-            else:
-                lbl.setStyleSheet("font-size: 10px; font-weight: bold; color: #FFFFFF;")
-                
+            self._step_states[step_idx] = state
+            frame = self.steps[step_idx]
+            frame.setStyleSheet(self._get_step_style(state))
+            label = frame.layout().itemAt(0).widget()
+            color = COLORS["text_primary"] if state == "inactive" else COLORS["text_on_accent"]
+            label.setStyleSheet(f"font-size: 10px; font-weight: bold; color: {color};")
+
+    def refresh_theme(self):
+        self.progress_bar.setStyleSheet(f"""
+            QProgressBar {{
+                background: {COLORS["bg_card"]};
+                border: 1px solid {COLORS["border"]};
+                border-radius: 6px;
+            }}
+            QProgressBar::chunk {{ background: {COLORS["accent_primary"]}; }}
+        """)
+        self.percent_label.setStyleSheet(
+            f"color: {COLORS['accent_primary']}; font-size: 16px; font-weight: bold;"
+        )
+        self.terminal.setStyleSheet(
+            f"background: {COLORS['bg_input']}; color: {COLORS['text_primary']}; "
+            'font-family: Consolas, "Courier New", monospace; font-size: 11px;'
+        )
+        for index, state in enumerate(self._step_states):
+            self.set_step_status(index, state)
+
     def set_progress(self, value):
-        bounded = max(0, min(100, int(value)))
-        self.progress_bar.setValue(bounded)
-        self.progress_bar.setFormat(f"{bounded}%")
+        bounded = max(0.0, min(100.0, float(value)))
+        self.progress_bar.setValue(int(bounded))
+        self.progress_bar.setFormat(f"{bounded:.2f}".replace(".", ",") + " %")
+        self.percent_label.setText(self.progress_bar.format())
                 
     def reset_steps(self):
         for i in range(len(self.steps)):
             self.set_step_status(i, "inactive")
-        self.progress_bar.setValue(0)
-        self.progress_bar.setFormat("0.00%")
+        self.set_progress(0)
 
     def append_log(self, text, color=None):
         if color:
@@ -2198,213 +2050,89 @@ class LibraryPanel(QWidget):
         self.init_ui()
 
     def init_ui(self):
-        main_layout = QHBoxLayout(self)
-        main_layout.setContentsMargins(16, 12, 16, 12)
-        main_layout.setSpacing(16)
-
-        # Linke Seite — Hauptsteuerung
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(12)
-
-        # Ordner-Auswahl (kein GroupBox — kompakter)
-        section_label = QLabel("MUSIKBIBLIOTHEK")
-        section_label.setStyleSheet(f"""
-            QLabel {{
-                color: {COLORS["text_secondary"]};
-                font-family: {FONT_FAMILY};
-                font-size: 10px;
-                font-weight: bold;
-                padding-bottom: 4px;
-            }}
-        """)
-        left_layout.addWidget(section_label)
-
-        self.info_label = QLabel(
-            "Musikordner hier ablegen\noder über die Schaltfläche auswählen."
-        )
-        self.info_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.info_label.setStyleSheet(
-            f"QLabel {{ color: {COLORS['text_secondary']}; font-size: 13px; padding: 28px 20px; "
-            f"border: 2px dashed {COLORS['border']}; border-radius: 0px; "
-            f"background-color: {COLORS['bg_card']}; }}"
-        )
-        self.info_label.setToolTip(
-            "Waehle den Ordner mit deinen Audio-Dateien.\n"
-            "Unterstuetzte Formate: WAV, AIFF, MP3, FLAC, MP4/M4A, AAC, OGG\n"
-            "Unterordner werden automatisch durchsucht."
-        )
-        left_layout.addWidget(self.info_label)
-
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(5)
+        folder_row = QHBoxLayout()
+        self.info_label = QLabel("Musikordner hier ablegen")
+        self.info_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.info_label.setWordWrap(True)
+        folder_row.addWidget(self.info_label, 1)
         self.select_folder_button = QPushButton("Musikordner auswählen")
-        self.select_folder_button.setMinimumHeight(36)
-        self.select_folder_button.setObjectName("btn_secondary")
-        self.select_folder_button.setToolTip(
-            "Oeffnet einen Dialog zur Ordner-Auswahl "
-            "(WAV, AIFF, MP3, FLAC, MP4/M4A, AAC, OGG)"
-        )
-        left_layout.addWidget(self.select_folder_button)
+        folder_row.addWidget(self.select_folder_button)
+        self.settings_toggle = QPushButton("Einstellungen ▾")
+        self.settings_toggle.setCheckable(True)
+        folder_row.addWidget(self.settings_toggle)
+        layout.addLayout(folder_row)
 
-        # Strategie
-        strategy_label = QLabel("STRATEGIE")
-        strategy_label.setStyleSheet(f"""
-            QLabel {{
-                color: {COLORS["text_secondary"]};
-                font-family: {FONT_FAMILY};
-                font-size: 10px;
-                font-weight: bold;
-                padding-top: 8px;
-                padding-bottom: 4px;
-            }}
-        """)
-        left_layout.addWidget(strategy_label)
-
-        self.strategy_combo = QComboBox()
-        self.strategy_combo.addItems(list(STRATEGIES.keys()))
-        self.strategy_combo.setCurrentText("Harmonic Flow")
-        self.strategy_combo.setToolTip(
-            "Waehle den Algorithmus fuer die Playlist-Generierung.\n"
-            "Harmonic Flow und Peak-Time nutzen Look-Ahead bzw. Smoothing."
-        )
-        left_layout.addWidget(self.strategy_combo)
-
-        self.strategy_description = QLabel()
-        self.strategy_description.setWordWrap(True)
-        self.strategy_description.setStyleSheet(
-            f"QLabel {{ color: {COLORS['text_secondary']}; font-size: 10px; }}"
-        )
-        self._update_strategy_description()
-        self.strategy_combo.currentTextChanged.connect(
-            self._update_strategy_description
-        )
-        left_layout.addWidget(self.strategy_description)
-
-        playlist_length_label = QLabel("PLAYLIST-LÄNGE")
-        playlist_length_label.setStyleSheet(f"""
-            QLabel {{
-                color: {COLORS["text_secondary"]};
-                font-family: {FONT_FAMILY};
-                font-size: 10px;
-                font-weight: bold;
-                padding-top: 8px;
-                padding-bottom: 4px;
-            }}
-        """)
-        left_layout.addWidget(playlist_length_label)
-        self.playlist_length_box = QSpinBox()
-        self.playlist_length_box.setRange(0, 1000)
-        self.playlist_length_box.setValue(0)
-        self.playlist_length_box.setSpecialValueText("Alle")
-        self.playlist_length_box.setToolTip(
-            "Alle analysierten Titel verwenden oder die Playlist auf 1 bis 1000 Titel begrenzen.\n"
-            "Bei einer Begrenzung erhalten laenger nicht exportierte Titel eine hoehere Auswahlchance."
-        )
-        left_layout.addWidget(self.playlist_length_box)
-        self.verify_audio_box = QCheckBox("Nur audiogeprüfte Übergänge (alle Strategien)")
-        self.verify_audio_box.setToolTip("Für jede Strategie Übergänge rendern und bei Bedarf Alternativen suchen. Auch mit Playlist-Länge Alle.")
-        left_layout.addWidget(self.verify_audio_box)
-        self.three_sets_box = QCheckBox("Techno + Progressive House: 15, 30 und 100 Titel")
-        self.three_sets_box.setToolTip("Alle drei Sets mit Audioprüfung, Playlist-Dateien und Screenshots erstellen.")
-        left_layout.addWidget(self.three_sets_box)
-
-        # BPM Tolerance — Kompakte Zeile
-        bpm_label = QLabel("BPM-TOLERANZ")
-        bpm_label.setStyleSheet(f"""
-            QLabel {{
-                color: {COLORS["text_secondary"]};
-                font-family: {FONT_FAMILY};
-                font-size: 10px;
-                font-weight: bold;
-                padding-top: 8px;
-                padding-bottom: 4px;
-            }}
-        """)
-        left_layout.addWidget(bpm_label)
-
-        bpm_row = QHBoxLayout()
-        self.bpm_tolerance_slider = QSlider(Qt.Orientation.Horizontal)
-        # Der lokale Paarvertrag ist hart auf PAAR_BPM_MAX=2.0 begrenzt. Die
-        # GUI darf keinen groesseren Wert versprechen oder weiterreichen.
+        self.settings_scroll = QWidget()
+        settings = QGridLayout(self.settings_scroll)
+        settings.setContentsMargins(4, 4, 4, 4)
+        settings.setColumnStretch(0, 1)
+        self.bpm_tolerance_slider = NumberChoice([1, 2], custom=False, prefix="±")
         self.bpm_tolerance_slider.setRange(1, 2)
-        # Spec 2026-08-21 Abschnitt 4: App-Default 2.0 (Gate des Hoertests und
-        # der Paar-Kandidaten, PAAR_BPM_MAX); der Slider bleibt einstellbar.
         self.bpm_tolerance_slider.setValue(2)
-        self.bpm_tolerance_slider.setToolTip(
-            "Effektive BPM-Grenze für den Übergangsplan (einstellbar: ±1 bis ±2 BPM).\n"
-            "Direktes Tempo sowie erkannte Halb-/Doppeltempo-Beziehungen werden geprüft. "
-            "Der Regler garantiert nicht, dass jedes benachbarte Paar planbar ist: "
-            "scheitert dieses oder ein anderes Kandidaten-Gate, bleibt der Übergang "
-            "nicht geplant und wird nicht gerendert."
-        )
-        self.bpm_value_label = QLabel("±2")
-        self.bpm_value_label.setFixedWidth(30)
-        self.bpm_value_label.setStyleSheet(
-            f"QLabel {{ color: {COLORS['accent_primary']}; font-weight: bold; }}"
-        )
-        self.bpm_tolerance_slider.valueChanged.connect(
-            lambda v: self.bpm_value_label.setText(f"±{v}")
-        )
-        bpm_row.addWidget(self.bpm_tolerance_slider, 1)
-        bpm_row.addWidget(self.bpm_value_label)
-        left_layout.addLayout(bpm_row)
-
-        left_layout.addWidget(QLabel("Analyseprozesse"))
-        self.analysis_workers_box = QSpinBox()
+        self.verify_audio_box = BoolChoice()
+        self.three_sets_box = BoolChoice()
+        self.analysis_workers_box = NumberChoice([0, 4, 8, 12, 16])
         self.analysis_workers_box.setRange(0, os.cpu_count() or 1)
         self.analysis_workers_box.setSpecialValueText("Automatisch")
-        self.analysis_workers_box.setToolTip("Parallele Prozesse für den nächsten Sammlungslauf")
-        left_layout.addWidget(self.analysis_workers_box)
-
-        # Generate-Button
-        self.start_button = QPushButton("PLAYLIST GENERIEREN")
-        self.start_button.setObjectName("btn_primary")
-        self.start_button.setMinimumHeight(44)
-        self.start_button.setToolTip(
-            "Startet die Audio-Analyse und Playlist-Generierung.\n"
-            f"Multi-Core-Verarbeitung: nutzt bis zu "
-            f"{hpg_config.PARALLEL_AUTO_MAX_WORKERS} parallele Analyseprozesse."
+        for row, (title, key, control) in enumerate((
+            ("BPM-Toleranz", "bpm_tolerance", self.bpm_tolerance_slider),
+            ("Nur audiogeprüfte Übergänge (alle Strategien)", "verify_audio", self.verify_audio_box),
+            ("Techno + Progressive House: 15, 30 und 100 Titel", "three_sets", self.three_sets_box),
+            ("Analyseprozesse", "analysis_workers", self.analysis_workers_box),
+        )):
+            label = QLabel(title)
+            label.setWordWrap(True)
+            settings.addWidget(label, row, 0)
+            settings.addWidget(InfoTip(key), row, 1)
+            settings.addWidget(control, row, 2)
+            control.setAccessibleName(title)
+            control.setToolTip(tooltip_html(key))
+        self.advanced_toggle = QPushButton("Erweiterte Parameter …")
+        settings.addWidget(self.advanced_toggle, 4, 0, 1, 3, Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self.settings_scroll)
+        self.settings_scroll.hide()
+        self.settings_toggle.toggled.connect(self.settings_scroll.setVisible)
+        self.settings_toggle.toggled.connect(
+            lambda opened: self.settings_toggle.setText("Einstellungen ▴" if opened else "Einstellungen ▾")
         )
+
+        self.strategy_combo = Choice(columns=4)
+        self.strategy_combo.addItems([
+            "Harmonic Flow", "Warm-Up", "Peak-Time", "Cool-Down",
+            "Energy Wave", "Genre Flow", "Consistent", "Context Flow",
+        ])
+        layout.addWidget(self.strategy_combo)
+        self.strategy_description = QLabel()
+        self.strategy_description.setWordWrap(True)
+        self.strategy_combo.currentTextChanged.connect(self._update_strategy_description)
+        layout.addWidget(self.strategy_description)
+
+        length_row = QHBoxLayout()
+        length_row.addWidget(QLabel("Länge"))
+        self.playlist_length_box = NumberChoice([15, 30, 62, 100, 0])
+        self.playlist_length_box.setRange(0, 1000)
+        self.playlist_length_box.setSpecialValueText("Alle")
+        self.playlist_length_box.setAccessibleName("Playlist-Länge")
+        self.playlist_length_box.setToolTip(
+            "Alle analysierten Titel verwenden oder eine Länge von 1 bis 1000 wählen. "
+            "Bei begrenzter Länge erhalten länger nicht exportierte Titel eine höhere Auswahlchance."
+        )
+        length_row.addWidget(self.playlist_length_box, 1)
+        self.start_button = QPushButton("Playlist generieren")
+        self.start_button.setObjectName("btn_primary")
         self.start_button.setEnabled(False)
         self.start_button.clicked.connect(self.start_analysis.emit)
-        left_layout.addWidget(self.start_button)
+        length_row.addWidget(self.start_button)
+        layout.addLayout(length_row)
 
-        # Progress & Terminal Widget
         self.progress_widget = AnalysisProgressWidget()
-        left_layout.addWidget(self.progress_widget)
-
-        # Rechte Seite — Advanced Parameters (feste Spalte)
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(12)
-
-        self.advanced_toggle = QCheckBox("Erweiterte Einstellungen anzeigen")
-        right_layout.addWidget(self.advanced_toggle)
-        self.advanced_params = AdvancedParametersWidget()
-        self.advanced_params.apply_strategy_support(
-            self.strategy_combo.currentText()
-        )
-        right_layout.addWidget(self.advanced_params)
+        layout.addWidget(self.progress_widget)
+        self.advanced_params = AdvancedParametersWidget(self)
         self.advanced_params.hide()
-        self.advanced_toggle.toggled.connect(self.advanced_params.setVisible)
-
-        self.shortcuts_help = ShortcutsHelpWidget()
-        right_layout.addWidget(self.shortcuts_help)
-        right_layout.addStretch()
-
-        self.settings_scroll = QScrollArea()
-        self.settings_scroll.setWidgetResizable(True)
-        self.settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.settings_scroll.setWidget(right)
-        self.settings_scroll.setFixedWidth(420)
-
-        self.library_scroll = QScrollArea()
-        self.library_scroll.setWidgetResizable(True)
-        self.library_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.library_scroll.setWidget(left)
-        main_layout.addWidget(self.library_scroll, 1)
-        main_layout.addWidget(self.settings_scroll, 0)
+        self._update_strategy_description()
 
     def _update_strategy_description(self):
         strategy = self.strategy_combo.currentText()
@@ -2441,24 +2169,14 @@ class LibraryPanel(QWidget):
     def set_folder_path(self, path):
         """Programmatically set folder path."""
         if os.path.isdir(path):
-            # W8: Pruefen ob Ordner lesbar ist
             if not os.access(path, os.R_OK):
-                self.info_label.setText(f"Keine Leseberechtigung: {os.path.basename(path)}")
-                self.info_label.setStyleSheet(
-                    f"QLabel {{ color: {COLORS['accent_danger']}; font-size: 13px; padding: 20px 28px; "
-                    f"border: 2px solid {COLORS['accent_danger']}; border-radius: 0px; "
-                    f"background-color: {COLORS['bg_card']}; }}"
-                )
+                self.info_label.setText(f"Keine Leseberechtigung: {path}")
                 return
             self.current_folder = path
-            self.folder_selected.emit(path)
+            self.info_label.setText(path)
+            self.info_label.setToolTip(path)
             self.start_button.setEnabled(True)
-            self.info_label.setText(f"✓  {os.path.basename(path)}")
-            self.info_label.setStyleSheet(
-                f"QLabel {{ color: {COLORS['accent_success']}; font-size: 13px; padding: 20px 28px; "
-                f"border: 2px solid {COLORS['border_active']}; border-radius: 0px; "
-                f"background-color: {COLORS['accent_primary_bg']}; }}"
-            )
+            self.folder_selected.emit(path)
 
     def get_advanced_parameters(self):
         return self.advanced_params.get_parameters()
@@ -2524,7 +2242,27 @@ class EnergyBarDelegate(QStyledItemDelegate):
 
 
 class TransitionScoreDelegate(QStyledItemDelegate):
-    """Rendert die Uebergangs-Passung als deutliches, farbiges Badge."""
+    """Zeigt die Passung und öffnet geplante Übergänge zur Hörprobe."""
+
+    preview_requested = pyqtSignal(int)
+    PREVIEW_ROLE = int(Qt.ItemDataRole.UserRole) + 12
+
+    @staticmethod
+    def _preview_rect(option):
+        rect = option.rect.adjusted(4, 3, -3, -3)
+        rect.setWidth(20)
+        return rect
+
+    def editorEvent(self, event, model, option, index):
+        if (
+            event.type() == QEvent.Type.MouseButtonRelease
+            and event.button() == Qt.MouseButton.LeftButton
+            and index.data(self.PREVIEW_ROLE)
+            and self._preview_rect(option).contains(event.position().toPoint())
+        ):
+            self.preview_requested.emit(index.row() - 1)
+            return True
+        return super().editorEvent(event, model, option, index)
 
     def paint(self, painter, option, index):
         score = index.data(Qt.ItemDataRole.UserRole)
@@ -2549,19 +2287,64 @@ class TransitionScoreDelegate(QStyledItemDelegate):
         painter.fillRect(option.rect, QColor(cell_background))
         painter.fillRect(option.rect.adjusted(3, 3, -3, -3), QColor(accent_color))
 
-        font = painter.font()
+        font = QFont(option.font)
         font.setBold(True)
         painter.setFont(font)
         painter.setPen(QColor(TRANSITION_SCORE_TEXT))
-        painter.drawText(
-            option.rect,
-            Qt.AlignmentFlag.AlignCenter,
-            str(index.data(Qt.ItemDataRole.DisplayRole) or ""),
+        text_rect = option.rect
+        if index.data(self.PREVIEW_ROLE):
+            painter.drawText(self._preview_rect(option), Qt.AlignmentFlag.AlignCenter, "▶")
+            text_rect = option.rect.adjusted(20, 0, 0, 0)
+        label = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        if not index.data(self.PREVIEW_ROLE):
+            label = label.split(":", 1)[0]
+        label = QFontMetrics(font).elidedText(
+            label, Qt.TextElideMode.ElideRight, max(0, text_rect.width() - 10)
         )
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, label)
         painter.restore()
 
     def sizeHint(self, option, index):
         return QSize(130, 24)
+
+
+class PlaylistEnergyCurve(QWidget):
+    row_requested = pyqtSignal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._values = []
+        self.setFixedHeight(23)
+        self.setAccessibleName("Energieverlauf der Playlist")
+        self.setToolTip("Energieverlauf. Klick springt zum Titel in der Playlist.")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hide()
+
+    def set_playlist(self, tracks):
+        self._values = [max(0, min(100, track.energy)) for track in tracks]
+        self.setVisible(len(self._values) > 1)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor(COLORS["bg_card"]))
+        painter.setPen(QPen(QColor(COLORS["accent_primary"]), 2))
+        width = self.width() - 8
+        height = self.height() - 8
+        if len(self._values) > 1:
+            painter.drawPolyline(QPolygonF([
+                QPointF(4 + index * width / (len(self._values) - 1), 4 + (100 - value) * height / 100)
+                for index, value in enumerate(self._values)
+            ]))
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and len(self._values) > 1:
+            relative = (event.position().x() - 4) / max(1, self.width() - 8)
+            self.row_requested.emit(max(0, min(len(self._values) - 1, round(relative * (len(self._values) - 1)))))
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class PlaylistPanel(QWidget):
@@ -2572,6 +2355,8 @@ class PlaylistPanel(QWidget):
     restart_clicked = pyqtSignal()
     playlist_reordered = pyqtSignal(object)
     reorder_failed = pyqtSignal(str)
+
+    transition_preview_requested = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2590,14 +2375,7 @@ class PlaylistPanel(QWidget):
     def init_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(6)
-
-        # Quality-Metrics Header (horizontale Badges)
-        self.quality_widget = QWidget()
-        self.quality_layout = QHBoxLayout(self.quality_widget)
-        self.quality_layout.setContentsMargins(4, 4, 4, 4)
-        self.quality_layout.setSpacing(0)
-        layout.addWidget(self.quality_widget)
+        layout.setSpacing(4)
 
         # Tabelle
         self.table = PlaylistTable()
@@ -2616,6 +2394,8 @@ class PlaylistPanel(QWidget):
         header = self.table.horizontalHeader()
         header.setStretchLastSection(True)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(23)
 
         # rowsMoved Signal
         self.table.model().rowsAboutToBeMoved.connect(
@@ -2627,19 +2407,23 @@ class PlaylistPanel(QWidget):
         self._energy_delegate = EnergyBarDelegate(self.table)
         self.table.setItemDelegateForColumn(PlaylistColumn.ENERGY, self._energy_delegate)
         self._transition_score_delegate = TransitionScoreDelegate(self.table)
+        self._transition_score_delegate.preview_requested.connect(self.transition_preview_requested)
         self.table.setItemDelegateForColumn(PlaylistColumn.TRANSITION, self._transition_score_delegate)
 
         self._table_stack = QStackedWidget()
         self._table_stack.addWidget(self.table)
         self.live_table = QTableWidget(0, 4)
         self.live_table.setHorizontalHeaderLabels(["#", "Titel", "Interpret", "BPM"])
-        self.live_table.setColumnWidth(1, 420)
-        self.live_table.setColumnWidth(2, 250)
+        self.live_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.live_table.verticalHeader().hide()
+        self.live_table.verticalHeader().setDefaultSectionSize(23)
+        self.live_table.setColumnWidth(2, 125)
+        self.live_table.setColumnWidth(3, 64)
         self.live_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._table_stack.addWidget(self.live_table)
         self.empty_playlist_label = QLabel(
             "Noch keine Playlist vorhanden.\n"
-            "Erstelle zuerst eine Playlist in der Bibliothek."
+            "Strategie und Länge wählen, dann „Playlist generieren“."
         )
         self.empty_playlist_label.setObjectName("playlistEmptyState")
         self.empty_playlist_label.setAccessibleName("Keine Playlist vorhanden")
@@ -2656,17 +2440,20 @@ class PlaylistPanel(QWidget):
         self.extended_columns.setAccessibleName("Erweiterte Playlist-Spalten")
         self.extended_columns.toggled.connect(self._apply_column_visibility)
         self.details_toggle = QCheckBox("Details anzeigen")
-        self.details_toggle.setChecked(True)
+        self.details_toggle.setChecked(False)
         view_options.addWidget(self.extended_columns)
         view_options.addWidget(self.details_toggle)
-        view_options.addStretch()
+        self.energy_curve = PlaylistEnergyCurve()
+        self.energy_curve.row_requested.connect(self._jump_to_track)
+        view_options.addWidget(self.energy_curve, 1)
         layout.addLayout(view_options)
         self._table_layout = QHBoxLayout()
         self._table_layout.addWidget(self._table_stack, 3)
         self.details_text = QPlainTextEdit()
         self.details_text.setReadOnly(True)
         self.details_text.setAccessibleName("Titel- und Übergangsdetails")
-        self.details_text.setMinimumWidth(240)
+        self.details_text.setMinimumWidth(180)
+        self.details_text.hide()
         self._table_layout.addWidget(self.details_text, 1)
         layout.addLayout(self._table_layout, 1)
         self.details_toggle.toggled.connect(self.details_text.setVisible)
@@ -2690,32 +2477,37 @@ class PlaylistPanel(QWidget):
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(8)
 
-        self.export_button = QPushButton("PLAYLIST EXPORTIEREN")
+        self.export_button = QPushButton("Playlist exportieren")
         self.export_button.setObjectName("btn_primary")
-        self.export_button.setMinimumHeight(36)
+        self.export_button.setMinimumHeight(26)
         self.export_button.setEnabled(False)
         self.export_button.setToolTip(
             "Exportiert die Playlist als M3U oder Rekordbox XML."
         )
         self.export_button.clicked.connect(self.export_clicked.emit)
 
-        self.preview_button = QPushButton("ÜBERGÄNGE PRÜFEN")
+        self.preview_button = QPushButton("Übergänge prüfen")
         self.preview_button.setObjectName("btn_secondary")
-        self.preview_button.setMinimumHeight(36)
+        self.preview_button.setMinimumHeight(26)
         self.preview_button.setEnabled(False)
         self.preview_button.setToolTip("Zeigt eine Vorschau der Uebergaenge.")
         self.preview_button.clicked.connect(self.preview_clicked.emit)
 
-        self.restart_button = QPushButton("ZUR BIBLIOTHEK")
+        self.restart_button = QPushButton("Neu beginnen")
         self.restart_button.setObjectName("btn_secondary")
-        self.restart_button.setMinimumHeight(36)
-        self.restart_button.setToolTip("Zur Bibliothek zurück. Die Playlist geht verloren.")
+        self.restart_button.setMinimumHeight(26)
+        self.restart_button.setToolTip("Playlist verwerfen und neu beginnen.")
         self.restart_button.clicked.connect(self.restart_clicked.emit)
 
-        btn_layout.addWidget(self.export_button)
-        btn_layout.addWidget(self.preview_button)
         btn_layout.addWidget(self.restart_button)
+        btn_layout.addWidget(self.preview_button)
+        btn_layout.addStretch()
+        btn_layout.addWidget(self.export_button)
         layout.addLayout(btn_layout)
+
+    def _jump_to_track(self, row):
+        self.table.setCurrentCell(row, PlaylistColumn.TITLE)
+        self.table.scrollToItem(self.table.item(row, PlaylistColumn.TITLE))
 
     def _apply_column_visibility(self, expanded):
         for column in PLAYLIST_COLUMNS:
@@ -2795,68 +2587,7 @@ class PlaylistPanel(QWidget):
         else:
             self.transition_recommendations = transition_recommendations
 
-        self._update_quality_display()
         self._populate_table()
-
-    def _update_quality_display(self):
-        """Quality-Metriken als horizontale Badges."""
-        while self.quality_layout.count():
-            child = self.quality_layout.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
-
-        if not self.quality_metrics:
-            return
-
-        metrics = [
-            ("GESAMT", self.quality_metrics.get("overall_score", 0)),
-            ("HARMONIE", self.quality_metrics.get("harmonic_flow", 0)),
-            ("ENERGIE", self.quality_metrics.get("energy_consistency", 0)),
-            ("BPM", self.quality_metrics.get("bpm_smoothness", 0)),
-        ]
-
-        metric_tooltips = {
-            "GESAMT": "Gesamtqualitaet der Playlist (0-100%).",
-            "HARMONIE": "Harmonischer Flow — Camelot-Kompatibilitaet.",
-            "ENERGIE": "Energie-Konsistenz — smoothe Uebergaenge.",
-            "BPM": "BPM-Smoothness — sanfte Tempo-Wechsel.",
-        }
-
-        for name, value in metrics:
-            badge = QWidget()
-            badge_layout = QVBoxLayout(badge)
-            badge_layout.setContentsMargins(12, 2, 12, 2)
-            badge_layout.setSpacing(0)
-            badge.setToolTip(metric_tooltips.get(name, ""))
-
-            score_lbl = QLabel(f"{value:.0%}")
-            score_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            score_lbl.setStyleSheet(f"""
-                QLabel {{
-                    font-size: 16px;
-                    font-weight: 700;
-                    color: {score_color(value)};
-                    font-family: {FONT_FAMILY};
-                }}
-            """)
-
-            name_lbl = QLabel(name)
-            name_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            name_lbl.setStyleSheet(f"""
-                QLabel {{
-                    font-size: 10px;
-                    font-weight: 500;
-                    color: {COLORS["text_secondary"]};
-                    font-family: {FONT_FAMILY};
-                    letter-spacing: 1px;
-                }}
-            """)
-
-            badge_layout.addWidget(score_lbl)
-            badge_layout.addWidget(name_lbl)
-            self.quality_layout.addWidget(badge)
-
-        self.quality_layout.addStretch()
 
     def _passung_tooltip(self, metrics) -> str:
         """Zeigt die zehn lokal gemessenen Faktoren des aktiven Mixpaars."""
@@ -2930,13 +2661,15 @@ class PlaylistPanel(QWidget):
         item.setBackground(QColor(accent_color))
         item.setForeground(QColor(TRANSITION_SCORE_TEXT))
         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-        item.setToolTip(f"{label}: {int(score)}% Passung zum vorherigen Track.")
+        item.setData(TransitionScoreDelegate.PREVIEW_ROLE, True)
+        item.setToolTip(f"{label}: {int(score)}% Passung zum vorherigen Track. ▶ öffnet die Hörprobe.")
         return item
 
     @staticmethod
     def _make_unplanned_transition_score_item(reason="Keine Übergangsfreigabe"):
         item = PlaylistPanel._make_transition_score_item(0)
         item.setText("Kein Übergang: " + reason.splitlines()[0])
+        item.setData(TransitionScoreDelegate.PREVIEW_ROLE, False)
         item.setToolTip(
             reason + "\nFür dieses Paar wurde kein ausführbarer Übergang freigegeben. "
             "Das ist keine Bewertung der Musik als schlecht."
@@ -2998,6 +2731,7 @@ class PlaylistPanel(QWidget):
         return item
 
     def _populate_table(self):
+        self.energy_curve.set_playlist(self.playlist)
         """Tabelle mit Performance-Optimierung befuellen."""
         self.export_button.setEnabled(bool(self.playlist))
         self.preview_button.setEnabled(len(self.playlist) >= 2)
@@ -3032,7 +2766,12 @@ class PlaylistPanel(QWidget):
 
             items = [
                 QTableWidgetItem(str(i + 1)),
-                QTableWidgetItem(track.fileName),
+                # Tag-Titel zeigen; "Unknown" ist der Platzhalter ohne Tag.
+                QTableWidgetItem(
+                    track.title
+                    if track.title and track.title != "Unknown"
+                    else track.fileName
+                ),
                 QTableWidgetItem(track.artist),
                 QTableWidgetItem(
                     f"{int(track.duration // 60)}:{int(track.duration % 60):02d}"
@@ -3261,6 +3000,7 @@ class PlaylistPanel(QWidget):
 
     def _update_table_after_reorder(self):
         """Nummerierung, Textur-Klangwerte und Transition-Scores fehlerfrei aktualisieren."""
+        self.energy_curve.set_playlist(self.playlist)
         # Erst den neuen Paarvertrag berechnen; die Zeilen duerfen nicht mehr
         # auf Empfehlungen der alten Reihenfolge zugreifen.
         self.quality_metrics = calculate_playlist_quality(
@@ -3271,7 +3011,6 @@ class PlaylistPanel(QWidget):
             bpm_tolerance=self.bpm_tolerance,
             scoring_context=self.scoring_context,
         )
-        self._update_quality_display()
         for i in range(self.table.rowCount()):
             self.table.setItem(i, PlaylistColumn.POSITION, QTableWidgetItem(str(i + 1)))
 
@@ -3348,20 +3087,44 @@ class MixTipsPanel(QWidget):
         self.init_ui()
 
     def init_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        self.transition_list = TransitionList()
+        self.transition_list.setFixedWidth(220)
+        self.transition_list.current_changed.connect(self._show_transition)
+        layout.addWidget(self.transition_list)
         self.scroll = QScrollArea()
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setWidgetResizable(True)
-        layout.addWidget(self.scroll)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        layout.addWidget(self.scroll, 1)
 
         self.container = QWidget()
         self.container_layout = QVBoxLayout(self.container)
         self.container_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self.container_layout.setContentsMargins(8, 8, 8, 8)
-        self.container_layout.setSpacing(8)
+        self.container_layout.setContentsMargins(0, 0, 4, 0)
+        self.container_layout.setSpacing(6)
         self.scroll.setWidget(self.container)
+        self._detail_cards = {}
+        self._pair_indices = []
         self._populate()
+
+    def selected_transition(self):
+        index = self.transition_list.current_index()
+        return self._pair_indices[index] if 0 <= index < len(self._pair_indices) else None
+
+    def select_transition(self, pair_index):
+        if pair_index in self._pair_indices:
+            self.transition_list.set_current_index(self._pair_indices.index(pair_index))
+
+    def _show_transition(self, row):
+        selected = self.selected_transition()
+        for index, card in self._detail_cards.items():
+            card.setVisible(index == selected)
+        for index, preview in self._preview_widgets.items():
+            if index != selected:
+                preview.pause()
+        self.scroll.verticalScrollBar().setValue(0)
 
     def set_recommendations(self, recommendations, playlist=None):
         self.transition_recommendations = recommendations
@@ -3389,6 +3152,10 @@ class MixTipsPanel(QWidget):
         self._card_layouts = {}
         self._repair_buttons = []
         self._kandidaten_tabellen = {}
+        self._candidate_buttons = {}
+        self._active_candidate_keys = {}
+        self._detail_cards = {}
+        self._preview_placeholders = {}
 
         empfehlungen_nach_index = {
             int(getattr(rec, "index", position)): rec
@@ -3408,7 +3175,11 @@ class MixTipsPanel(QWidget):
         else:
             eintraege = sorted(empfehlungen_nach_index.items())
 
+        previous = self.selected_transition()
+        self._pair_indices = [index for index, _ in eintraege]
+        self.transition_list.setVisible(bool(eintraege))
         if not eintraege:
+            self.transition_list.set_items([])
             empty_label = QLabel("Noch keine Übergänge vorhanden. Zuerst eine Playlist erstellen.")
             empty_label.setStyleSheet(
                 f"QLabel {{ color: {COLORS['text_secondary']}; font-style: italic; margin: 12px; }}"
@@ -3417,7 +3188,14 @@ class MixTipsPanel(QWidget):
             self.container_layout.addStretch()
             return
 
+        list_items = []
         for card_index, rec in eintraege:
+            card = QFrame()
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(8, 8, 8, 8)
+            card_layout.setSpacing(5)
+            self._detail_cards[card_index] = card
+            self.container_layout.addWidget(card)
             if rec is None:
                 von = getattr(self._playlist_for_tips[card_index], "fileName", "Track A")
                 nach = getattr(
@@ -3432,36 +3210,30 @@ class MixTipsPanel(QWidget):
                     f"QLabel {{ color: {COLORS['accent_danger']}; margin: 12px; padding: 10px; "
                     f"border: 2px solid {COLORS['accent_danger']}; }}"
                 )
-                self.container_layout.addWidget(label)
-                self._add_repair_button(self.container_layout, card_index)
+                list_items.append((von, nach, None))
+                card_layout.addWidget(label)
+                self._add_repair_button(card_layout, card_index)
                 continue
 
             ausfuehrbar = getattr(rec, "plan", None) is not None
             sichtbarer_score = int(rec.compatibility_score) if ausfuehrbar else 0
-            accent_color, bg_color, fit_label = transition_score_style(
+            accent_color, _background, fit_label = transition_score_style(
                 sichtbarer_score / 100.0
             )
 
-            card = QFrame()
+            list_items.append((rec.from_track.title or rec.from_track.fileName,
+                               rec.to_track.title or rec.to_track.fileName,
+                               rec.compatibility_score if ausfuehrbar else None))
             card.setObjectName("transitionCard")
-            card.setFrameShape(QFrame.Shape.StyledPanel)
-            card.setStyleSheet(f"""
-                QFrame#transitionCard {{
-                    background-color: {bg_color};
-                    border-radius: 0px;
-                    border: 2px solid {accent_color};
-                    padding: 12px;
-                }}
-            """)
-
-            card_layout = QVBoxLayout(card)
-            card_layout.setSpacing(6)
+            card.setStyleSheet(f"QFrame#transitionCard {{ border: 1px solid {accent_color}; "
+                               f"background: {COLORS['bg_card']}; border-radius: 6px; }}")
 
             # Titel
             from_genre = resolve_track_genre(rec.from_track)
             to_genre = resolve_track_genre(rec.to_track)
             title_text = (
-                f"{rec.index + 1}. {rec.from_track.fileName} -> {rec.to_track.fileName}"
+                f"{rec.index + 1}. {rec.from_track.title or rec.from_track.fileName} → "
+                f"{rec.to_track.title or rec.to_track.fileName}"
             )
             title = QLabel(title_text)
             title.setTextFormat(Qt.TextFormat.PlainText)
@@ -3506,6 +3278,12 @@ class MixTipsPanel(QWidget):
             if not ausfuehrbar or sichtbarer_score < MIN_PASSEND_PERCENT:
                 self._add_repair_button(card_layout, card_index)
 
+            if ausfuehrbar:
+                mix_out, mix_in, overlap = resolve_transition_mix_points(rec)
+                placeholder = self._preview_placeholder(mix_out, mix_in, overlap)
+                self._preview_placeholders[card_index] = placeholder
+                card_layout.addWidget(placeholder)
+
             # Transition-Typ Badge
             t_type = getattr(rec, "transition_type", "blend") if ausfuehrbar else ""
             t_label = TRANSITION_TYPE_LABELS.get(t_type, t_type)
@@ -3527,7 +3305,6 @@ class MixTipsPanel(QWidget):
             # Der Plan der TransitionRecommendation ist der aktive, bereits
             # auf die Kandidatenwahl aufgeloeste Zeitvertrag.
             if ausfuehrbar:
-                mix_out, mix_in, overlap = resolve_transition_mix_points(rec)
                 timing_text = (
                     f"Mix-Out A: {mix_out:.1f}s | Mix-In B: {mix_in:.1f}s | "
                     f"Überlappung: {overlap:.1f}s "
@@ -3539,16 +3316,6 @@ class MixTipsPanel(QWidget):
             timing.setWordWrap(True)
             timing.setStyleSheet(f"QLabel {{ color: {COLORS['text_secondary']}; }}")
             card_layout.addWidget(timing)
-
-            # Kandidatentabelle (Spec 2026-08-21 Abschnitt 4): alle PairCandidates
-            # des Paars; Klick = Kandidat aktiv -> Preview, Timeline, Export folgen.
-            kandidaten = list(getattr(rec, "kandidaten", []) or [])
-            if kandidaten:
-                tabelle = self._baue_kandidaten_tabelle(
-                    card_index, kandidaten, int(getattr(rec, "kandidat_aktiv", 0) or 0)
-                )
-                self._kandidaten_tabellen[card_index] = tabelle
-                card_layout.addWidget(tabelle)
 
             # Notes in drei Kategorien aufsplitten
             notes_text = rec.notes or ""
@@ -3640,6 +3407,22 @@ class MixTipsPanel(QWidget):
                 )
                 card_layout.addWidget(meta_label)
 
+            candidates = list(getattr(rec, "kandidaten", []) or [])
+            if candidates:
+                table = self._baue_kandidaten_tabelle(
+                    card_index, candidates, int(getattr(rec, "kandidat_aktiv", 0) or 0)
+                )
+                self._kandidaten_tabellen[card_index] = table
+                choose = QPushButton("Diesen Kandidaten übernehmen")
+                choose.setEnabled(False)
+                choose.clicked.connect(lambda checked, i=card_index: self._confirm_candidate(i))
+                self._candidate_buttons[card_index] = choose
+                candidate_header = QVBoxLayout()
+                candidate_header.addWidget(QLabel("<b>Kandidaten</b>"))
+                candidate_header.addWidget(choose, alignment=Qt.AlignmentFlag.AlignLeft)
+                card_layout.addLayout(candidate_header)
+                card_layout.addWidget(table)
+
             # Karten-Layout merken fuer spaeteres Einhaengen des PreviewWidgets
             self._card_layouts[card_index] = card_layout
 
@@ -3648,13 +3431,37 @@ class MixTipsPanel(QWidget):
             for label in card.findChildren(QLabel):
                 label.setWordWrap(True)
                 label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            self.container_layout.addWidget(card)
-
+        self.transition_list.set_items(list_items)
+        self.select_transition(previous)
+        self._show_transition(self.transition_list.current_index())
         self.container_layout.addStretch()
 
     # ------------------------------------------------------------------
     # Kandidatentabelle (Teil 4)
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _preview_placeholder(mix_out, mix_in, overlap):
+        box = QWidget()
+        layout = QVBoxLayout(box)
+        layout.setSpacing(3)
+        layout.setContentsMargins(0, 0, 0, 0)
+        segments = QHBoxLayout()
+        for text in (f"A · Ausgang {mix_out:.1f} s", f"⇄ Mix {overlap:.1f} s", f"B · Eingang {mix_in:.1f} s"):
+            label = QLabel(text)
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setWordWrap(True)
+            label.setStyleSheet(f"background: {COLORS['bg_input']}; border: 1px solid {COLORS['border']};")
+            segments.addWidget(label, 1)
+        layout.addLayout(segments)
+        waveform = QLabel("Wellenform nach dem Rendern")
+        waveform.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        waveform.setFixedHeight(33)
+        waveform.setStyleSheet(
+            f"background: {COLORS['bg_input']}; color: {COLORS['text_dim']}; border-radius: 5px;"
+        )
+        layout.addWidget(waveform)
+        return box
 
     KANDIDATEN_SPALTEN = ("Rang", "Mix-Out A", "Mix-In B", "Blende", "Schema", "Score",
                           "Teilwerte", "Begruendung")
@@ -3666,8 +3473,7 @@ class MixTipsPanel(QWidget):
         tabelle.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         tabelle.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         tabelle.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        tabelle.setToolTip("Kandidaten fuer diesen Uebergang — Klick macht einen Kandidaten aktiv "
-                           "(Vorschau, Zeitlinie und Export folgen; die Wahl wird gemerkt).")
+        tabelle.setToolTip("Zeile markieren und mit „Diesen Kandidaten übernehmen“ bestätigen.")
         tabelle.setEnabled(self._candidate_choices_enabled)
         tabelle.setStyleSheet(
             f"QTableWidget {{ background-color: {COLORS['bg_input']}; color: {COLORS['text_primary']}; "
@@ -3699,6 +3505,9 @@ class MixTipsPanel(QWidget):
                     item.setToolTip(str(k.get("begruendung", "")))
                     tabelle.setItem(zeile, spalte, item)
                 if int(k.get("rang", zeile + 1)) == aktiv:
+                    active_item = tabelle.item(zeile, 0)
+                    self._active_candidate_keys[card_index] = active_item.data(Qt.ItemDataRole.UserRole)
+                    active_item.setText(f"{active_item.text()} ✓")
                     tabelle.selectRow(zeile)
         finally:
             self._tabelle_fuellt = False
@@ -3733,22 +3542,30 @@ class MixTipsPanel(QWidget):
         self._candidate_choices_enabled = bool(enabled)
         for tabelle in self._kandidaten_tabellen.values():
             tabelle.setEnabled(self._candidate_choices_enabled)
+        for index in self._candidate_buttons:
+            self._on_kandidat_gewaehlt(index, self._kandidaten_tabellen[index])
         for button in self._repair_buttons:
             button.setEnabled(self._candidate_choices_enabled)
 
-    def _on_kandidat_gewaehlt(self, card_index: int, tabelle: QTableWidget) -> None:
-        if self._tabelle_fuellt or not self._candidate_choices_enabled:
-            return
-        zeilen = tabelle.selectionModel().selectedRows() if tabelle.selectionModel() else []
-        if not zeilen:
-            return
-        item = tabelle.item(zeilen[0].row(), 0)
-        if item is None:
-            return
-        candidate_key = item.data(Qt.ItemDataRole.UserRole)
-        if candidate_key is None:
-            return
-        self.candidate_chosen.emit(card_index, candidate_key)
+    @staticmethod
+    def _marked_candidate(table):
+        rows = table.selectionModel().selectedRows()
+        return rows[0].data(Qt.ItemDataRole.UserRole) if rows else None
+
+    def _on_kandidat_gewaehlt(self, card_index, table):
+        key = self._marked_candidate(table)
+        self._candidate_buttons[card_index].setEnabled(
+            self._candidate_choices_enabled
+            and key is not None
+            and key != self._active_candidate_keys.get(card_index)
+        )
+
+    def _confirm_candidate(self, card_index):
+        button = self._candidate_buttons[card_index]
+        if button.isEnabled():
+            self.candidate_chosen.emit(
+                card_index, self._marked_candidate(self._kandidaten_tabellen[card_index])
+            )
 
     def restore_candidate_selection(self, index, selected):
         table = self._kandidaten_tabellen.get(index)
@@ -3765,6 +3582,7 @@ class MixTipsPanel(QWidget):
                         break
         finally:
             table.blockSignals(blocked)
+        self._on_kandidat_gewaehlt(index, table)
 
     def verwerfe_preview(self, index: int) -> None:
         """Gerenderte Vorschau eines Paars verwerfen (der Plan hat sich geaendert)."""
@@ -3819,7 +3637,12 @@ class MixTipsPanel(QWidget):
             )
             self._preview_buttons[index] = button
             if index in self._card_layouts:
-                self._card_layouts[index].addWidget(button)
+                placeholder = self._preview_placeholders.get(index)
+                layout = self._card_layouts[index]
+                if placeholder is not None:
+                    layout.insertWidget(layout.indexOf(placeholder) + 1, button)
+                else:
+                    layout.addWidget(button)
 
     def _preview_source_signature(self, index: int):
         """Gibt eine leichte Dateisignatur der beiden Preview-Quellen zurueck."""
@@ -4068,7 +3891,13 @@ class MixTipsPanel(QWidget):
     def _insert_preview_widget(self, index: int, widget: TransitionPreviewWidget):
         """Haengt das Preview-Widget an das card_layout des jeweiligen Uebergangs."""
         if index in self._card_layouts:
-            self._card_layouts[index].addWidget(widget)
+            layout = self._card_layouts[index]
+            placeholder = self._preview_placeholders.get(index)
+            if placeholder is not None:
+                layout.insertWidget(layout.indexOf(placeholder), widget)
+                placeholder.hide()
+            else:
+                layout.addWidget(widget)
 
     def _cleanup_existing_previews(self):
         """Laufenden Worker stoppen, Widgets entfernen, Temp-Dateien loeschen."""
@@ -4218,19 +4047,68 @@ class TimelinePanel(QWidget):
 
     def init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(8, 8, 8, 8)
+        self.tiles = QWidget()
+        grid = QGridLayout(self.tiles)
+        grid.setContentsMargins(0, 0, 0, 0)
+        self._tile_labels = {}
+        for name, row, column, span in (
+            ("Gesamtzeit", 0, 0, 1), ("Zielzeit", 0, 1, 1),
+            ("Abweichung", 0, 2, 1), ("Titel", 0, 3, 1),
+            ("Titel am Höhepunkt", 1, 0, 2), ("Höhepunkt bei", 1, 2, 1),
+            ("Ø Dauer/Titel", 1, 3, 1),
+        ):
+            tile = QFrame()
+            tile.setObjectName("timelineTile")
+            tile_layout = QVBoxLayout(tile)
+            tile_layout.setContentsMargins(8, 4, 8, 4)
+            tile_layout.setSpacing(2)
+            tile_layout.addWidget(QLabel(name))
+            value = QLabel()
+            value.setTextFormat(Qt.TextFormat.PlainText)
+            value.setWordWrap(True)
+            value.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            tile_layout.addWidget(value)
+            self._tile_labels[name] = value
+            grid.addWidget(tile, row, column, 1, span)
+        layout.addWidget(self.tiles)
+        self.phase_hint = QLabel("Ablauf des Sets nach Energie-Phasen. Ein Klick springt zur Stelle in der Liste.")
+        self.phase_hint.setWordWrap(True)
+        layout.addWidget(self.phase_hint)
+        self.phase_bar = PhaseBar()
+        layout.addWidget(self.phase_bar)
+        self.text_edit = QTextBrowser()
+        self.text_edit.setOpenLinks(False)
+        self.text_edit.document().setDocumentMargin(0)
+        self.phase_bar.entry_requested.connect(
+            lambda index: self.text_edit.scrollToAnchor(f"track-{index}")
+        )
+        layout.addWidget(self.text_edit, 1)
+        self._timeline = None
+        self._show_empty("<p>Keine Playlist vorhanden.</p>")
 
-        self.text_edit = QTextEdit()
-        self.text_edit.setReadOnly(True)
-        self.text_edit.setHtml("<p>Keine Playlist vorhanden.</p>")
-        layout.addWidget(self.text_edit)
+    def _show_empty(self, message):
+        self._timeline = None
+        self.tiles.hide()
+        self.phase_hint.hide()
+        self.phase_bar.hide()
+        self.phase_bar.set_entries([])
+        self.text_edit.setHtml(message)
+
+    def refresh_theme(self):
+        self.tiles.setStyleSheet(f"QFrame#timelineTile {{ background: {COLORS['bg_card']}; "
+                                 f"border: 1px solid {COLORS['border']}; border-radius: 6px; }}")
+        if self._timeline is not None:
+            scroll = self.text_edit.verticalScrollBar().value()
+            self._render_timeline(self._timeline)
+            self.text_edit.verticalScrollBar().setValue(scroll)
 
     def set_timeline(
         self, playlist, transition_recommendations=None, scoring_context=None
     ):
         """Timeline aus Playlist berechnen und als HTML rendern."""
         if not playlist:
-            self.text_edit.setHtml("<p>Keine Playlist vorhanden.</p>")
+            self._show_empty("<p>Keine Playlist vorhanden.</p>")
             return
 
         plans = transition_plans_fuer_timeline(
@@ -4265,99 +4143,50 @@ class TimelinePanel(QWidget):
                     ],
                 },
             )
-            self.text_edit.setHtml(
+            self._show_empty(
                 f"{html_style_block()}<h3>Set-Zeitlinie</h3>"
                 "<p><b>Zeitlinie ungültig:</b> "
                 f"{html_mod.escape(str(exc))}</p>"
             )
             return
+        self._timeline = timeline
+        self.tiles.show()
+        self.phase_hint.show()
+        self.phase_bar.show()
+        self.phase_bar.set_entries(timeline.entries)
+        self.refresh_theme()
+
+    def _render_timeline(self, timeline):
         summary = get_set_timing_summary(timeline)
+        peak = next((entry for entry in timeline.entries if entry.is_peak), None)
+        overflow = summary["overflow_seconds"]
+        values = {
+            "Gesamtzeit": format_seconds_centiseconds(timeline.total_duration_minutes * 60),
+            "Zielzeit": format_seconds_centiseconds(timeline.target_duration_minutes * 60),
+            "Abweichung": ("+" if overflow > 0 else "") + format_seconds_centiseconds(overflow),
+            "Titel": str(summary["track_count"]),
+            "Titel am Höhepunkt": str(summary.get("peak_track", "—")),
+            "Höhepunkt bei": format_seconds_centiseconds(peak.start_time) if peak else "—",
+            "Ø Dauer/Titel": format_seconds_centiseconds(summary["avg_track_duration"]),
+        }
+        for name, value in values.items():
+            self._tile_labels[name].setText(value)
+            self._tile_labels[name].setToolTip(value)
 
         phase_colors = PHASE_COLORS
         phase_labels = PHASE_LABELS
-
-        html = f"{html_style_block()}<h3>Set-Zeitlinie</h3>"
-
-        # Uebersicht
-        overflow = summary.get("overflow_seconds", 0)
-        overflow_sign = "+" if overflow > 0 else ""
-        peak_entry = next((entry for entry in timeline.entries if entry.is_peak), None)
-        total_display = format_seconds_centiseconds(
-            timeline.total_duration_minutes * 60.0
-        )
-        target_display = format_seconds_centiseconds(
-            timeline.target_duration_minutes * 60.0
-        )
-        overflow_display = format_seconds_centiseconds(overflow)
-        peak_display = (
-            format_seconds_centiseconds(peak_entry.start_time)
-            if peak_entry is not None
-            else "—"
-        )
-        avg_display = format_seconds_centiseconds(summary["avg_track_duration"])
-        html += f"""
-      <table style="margin: 10px 0; border-collapse: collapse;">
-        <tr>
-          <td style="padding: 4px 12px; font-weight: bold;">Gesamtzeit:</td>
-          <td style="padding: 4px 12px;">{total_display}</td>
-        </tr>
-        <tr>
-          <td style="padding: 4px 12px; font-weight: bold;">Zielzeit:</td>
-          <td style="padding: 4px 12px;">{target_display}</td>
-        </tr>
-        <tr>
-          <td style="padding: 4px 12px; font-weight: bold;">Abweichung:</td>
-          <td style="padding: 4px 12px;">{overflow_sign}{abs(overflow):.2f}s ({overflow_display})</td>
-        </tr>
-        <tr>
-          <td style="padding: 4px 12px; font-weight: bold;">Titel am Höhepunkt:</td>
-          <td style="padding: 4px 12px;">{html_mod.escape(str(summary.get("peak_track", "-")))}</td>
-        </tr>
-        <tr>
-          <td style="padding: 4px 12px; font-weight: bold;">Höhepunkt bei:</td>
-          <td style="padding: 4px 12px;">{peak_display}</td>
-        </tr>
-        <tr>
-          <td style="padding: 4px 12px; font-weight: bold;">Titel:</td>
-          <td style="padding: 4px 12px;">{summary["track_count"]}</td>
-        </tr>
-        <tr>
-          <td style="padding: 4px 12px; font-weight: bold;">Ø Dauer/Titel:</td>
-          <td style="padding: 4px 12px;">{avg_display}</td>
-        </tr>
-      </table>
-      """
-
-        # Phasen-Uebersicht
-        phase_breakdown = summary.get("phase_breakdown", {})
-        if phase_breakdown:
-            html += "<h4>Energie-Phasen</h4>"
-            html += "<table style='margin: 8px 0; border-collapse: collapse;'>"
-            for phase, count in phase_breakdown.items():
-                color = phase_colors.get(phase, COLORS["text_secondary"])
-                label = phase_labels.get(phase, phase)
-                html += (
-                    f"<tr>"
-                    f"<td style='padding: 3px 10px;'>"
-                    f"<span style='color: {color}; font-weight: bold;'>●</span></td>"
-                    f"<td style='padding: 3px 10px;'>{label}</td>"
-                    f"<td style='padding: 3px 10px; text-align: right;'>"
-                    f"{count} Titel</td>"
-                    f"</tr>"
-                )
-            html += "</table>"
+        html = f"<div style='font-family: Segoe UI; font-size: 12px; color: {COLORS['text_primary']};'>"
 
         # Timeline-Details
-        html += "<h4>Zeitlinie</h4>"
         html += (
-            "<table style='margin: 8px 0; border-collapse: collapse; width: 100%;'>"
+            "<table width='100%' cellspacing='0' cellpadding='4'>"
             f"<tr style='background: {COLORS['bg_panel']}; font-weight: bold;'>"
-            "<td style='padding: 5px 8px;'>#</td>"
-            "<td style='padding: 5px 8px;'>Titel</td>"
-            "<td style='padding: 5px 8px;'>Start</td>"
-            "<td style='padding: 5px 8px;'>Ende</td>"
+            "<td width='5'></td><td>#</td>"
+            "<td width='35%'>Titel</td>"
+            "<td style='padding: 5px 8px;'>Läuft ab</td>"
+            "<td style='padding: 5px 8px;'>bis</td>"
             "<td style='padding: 5px 8px;'>Dauer</td>"
-            "<td style='padding: 5px 8px;'>Überlappung</td>"
+            "<td style='padding: 5px 8px;'>Blende danach</td>"
             "<td style='padding: 5px 8px;'>Phase</td>"
             "</tr>"
         )
@@ -4376,12 +4205,13 @@ class TimelinePanel(QWidget):
             if entry.transition_planned is True:
                 overlap_str = f"{entry.overlap_with_next:.2f}s"
             elif entry.transition_planned is False:
-                overlap_str = "NICHT GEPLANT"
+                overlap_str = f"<span style='color: {COLORS['accent_danger']};'>nicht geplant</span>"
             else:
                 overlap_str = "—"
             html += (
                 f"<tr style='background: {bg};'>"
-                f"<td style='padding: 4px 8px;'>{i + 1}</td>"
+                f"<td width='5' bgcolor='{color}'></td>"
+                f"<td style='padding: 4px 8px;'><a name='track-{i}'></a>{i + 1}</td>"
                 f"<td style='padding: 4px 8px;'>{html_mod.escape(str(entry.track.title))}{peak_marker}</td>"
                 f"<td style='padding: 4px 8px;'>{format_seconds_centiseconds(entry.start_time)}</td>"
                 f"<td style='padding: 4px 8px;'>{format_seconds_centiseconds(entry.end_time)}</td>"
@@ -4396,11 +4226,8 @@ class TimelinePanel(QWidget):
         html += "</table>"
 
         # Legende
-        html += "<hr>"
         html += f"<p style='color: {COLORS['text_secondary']}; font-size: 11px;'>"
-        html += "* = Titel am Höhepunkt | Überlappung = Übergangszeit zum nächsten Titel"
-        html += "</p>"
-
+        html += "* = Titel am Höhepunkt | Blende danach = Übergangszeit zum nächsten Titel</p></div>"
         self.text_edit.setHtml(html)
 
 
@@ -4546,7 +4373,7 @@ class CamelotWheelWidget(QWidget):
 
 
 class AnalyticsPanel(QWidget):
-    """Quality Analysis — Camelot-Rad + HTML Bericht."""
+    """Tonarten, Qualitätswerte und Hörtest-Aktionen."""
 
     hearing_prepare_requested = pyqtSignal()
     hearing_open_requested = pyqtSignal()
@@ -4569,34 +4396,97 @@ class AnalyticsPanel(QWidget):
 
     def init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setContentsMargins(8, 6, 8, 8)
+        layout.setSpacing(5)
 
         # Signature: Camelot-Rad mit Set-Pfad (Ink Navy Gold)
         self.wheel = CamelotWheelWidget()
-        self.wheel.setFixedHeight(320)
-        layout.addWidget(self.wheel)
+        self.wheel.setMinimumSize(0, 0)
+        top = QHBoxLayout()
+        self.key_overview = KeyOverview(self.wheel)
+        self.key_overview.setFixedWidth(218)
+        top.addWidget(self.key_overview)
+        self.report = QWidget()
+        report_layout = QVBoxLayout(self.report)
+        report_layout.setContentsMargins(4, 2, 4, 2)
+        report_layout.setSpacing(5)
+        self.meters = QWidget()
+        meter_layout = QGridLayout(self.meters)
+        meter_layout.setContentsMargins(0, 0, 0, 0)
+        meter_layout.setVerticalSpacing(3)
+        meter_layout.addWidget(QLabel("<b>Playlist-Qualität</b>"), 0, 0, 1, 3)
+        self._meter_values = {}
+        for row, (key, label) in enumerate((
+            ("overall_score", "Gesamtqualität"),
+            ("harmonic_flow", "Harmonischer Fluss"),
+            ("energy_consistency", "Energiekonsistenz"),
+            ("bpm_smoothness", "BPM-Stetigkeit"),
+        ), 1):
+            bar = QProgressBar()
+            bar.setRange(0, 1000)
+            bar.setTextVisible(False)
+            bar.setFixedHeight(8)
+            bar.setAccessibleName(label)
+            value = QLabel()
+            meter_layout.addWidget(QLabel(label), row, 0)
+            meter_layout.addWidget(bar, row, 1)
+            meter_layout.addWidget(value, row, 2)
+            self._meter_values[key] = bar, value
+        meter_layout.setColumnStretch(1, 1)
+        report_layout.addWidget(self.meters)
+        self.summary = QWidget()
+        summary_layout = QVBoxLayout(self.summary)
+        summary_layout.setContentsMargins(0, 0, 0, 0)
+        summary_layout.setSpacing(4)
+        summary_layout.addWidget(QLabel("<b>Einzelwerte</b>"))
+        facts = QGridLayout()
+        facts.setSpacing(2)
+        self._facts = {}
+        for row, (key, label) in enumerate((
+            ("avg_harmonic_score", "Durchschnittliche Harmonikbewertung"),
+            ("avg_energy_jump", "Durchschnittlicher Energiesprung"),
+            ("avg_bpm_jump", "Durchschnittlicher BPM-Sprung"),
+        )):
+            facts.addWidget(QLabel(label), row, 0)
+            value = QLabel()
+            value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            facts.addWidget(value, row, 1)
+            self._facts[key] = value
+        summary_layout.addLayout(facts)
+        summary_layout.addWidget(QLabel("<b>Hinweise</b>"))
+        self._advice = []
+        for _ in range(4):
+            hint = QLabel()
+            hint.setWordWrap(True)
+            hint.setTextFormat(Qt.TextFormat.RichText)
+            summary_layout.addWidget(hint)
+            self._advice.append(hint)
+        report_layout.addWidget(self.summary)
+        self.empty_report = QLabel("Keine Analyse-Daten vorhanden.")
+        report_layout.addWidget(self.empty_report)
+        report_layout.addStretch()
+        top.addWidget(self.report, 1)
+        layout.addLayout(top, 1)
+        self._quality_metrics = {}
 
-        self.text_edit = QTextEdit()
-        self.text_edit.setReadOnly(True)
-        layout.addWidget(self.text_edit, 1)
-
-        hearing_box = QGroupBox("Hörtest-Kalibrierung")
-        hearing_layout = QVBoxLayout(hearing_box)
+        self.hearing_box = QFrame()
+        hearing_box = self.hearing_box
+        hearing_box.setObjectName("qualityActions")
+        hearing_layout = QGridLayout(hearing_box)
+        hearing_layout.setContentsMargins(5, 4, 5, 4)
+        hearing_layout.setVerticalSpacing(4)
         self.collection_button = QPushButton("Sammlung verwalten")
         self.collection_button.setToolTip(
             "Musikordner inventarisieren und Änderungen prüfen. Liest Dateipfade, "
             "Größen und Änderungszeiten; führt keine Audioanalyse aus."
         )
         self.collection_button.clicked.connect(self.collection_requested)
-        hearing_layout.addWidget(self.collection_button)
         self.measurement_button = QPushButton("Messdiagnosen anzeigen")
         self.measurement_button.setToolTip(
             "Gespeicherte Messgründe und Fenster der aktuell analysierten Titel ansehen. "
             "Keine erneute Analyse. Fehlende Diagnosen bleiben unbekannt; dies ist kein musikalischer Qualitätsnachweis."
         )
         self.measurement_button.clicked.connect(self.measurement_requested)
-        hearing_layout.addWidget(self.measurement_button)
         self.hearing_prepare_button = QPushButton("Hörtest erstellen")
         self.hearing_open_button = QPushButton("Satz öffnen")
         self.hearing_discovery_button = QPushButton("Sätze / Fortschritt")
@@ -4629,73 +4519,103 @@ class AnalyticsPanel(QWidget):
         self.hearing_csv_fit_button.clicked.connect(self.hearing_csv_fit_requested)
         self.hearing_audit_button.clicked.connect(self.hearing_audit_requested)
         self.hearing_cancel_button.clicked.connect(self.hearing_cancel_requested)
-        for buttons in (
-            (self.hearing_prepare_button, self.hearing_open_button, self.hearing_discovery_button),
-            (self.hearing_preview_button, self.hearing_rating_button, self.hearing_server_button),
-            (self.hearing_fit_button, self.hearing_audit_button, self.hearing_blind_button, self.hearing_cancel_button),
-            (self.hearing_csv_fit_button, self.hearing_blind_check_button),
-        ):
-            row = QHBoxLayout()
+        for row, (title, buttons) in enumerate((
+            ("Sammlung", (self.collection_button, self.measurement_button)),
+            ("Hörtest anlegen", (self.hearing_prepare_button, self.hearing_open_button,
+                                self.hearing_discovery_button, self.hearing_blind_button)),
+            ("Anhören & bewerten", (self.hearing_preview_button, self.hearing_rating_button,
+                                    self.hearing_server_button)),
+            ("Auswerten & prüfen", (self.hearing_fit_button, self.hearing_csv_fit_button,
+                                   self.hearing_audit_button, self.hearing_blind_check_button,
+                                   self.hearing_cancel_button)),
+        )):
+            row_label = QLabel(title)
+            row_label.setStyleSheet("font-size: 10px;")
+            hearing_layout.addWidget(row_label, row, 0)
+            controls = QHBoxLayout()
+            controls.setSpacing(2)
             for button in buttons:
-                row.addWidget(button)
-            hearing_layout.addLayout(row)
+                button.setProperty("qualityAction", True)
+                button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+                controls.addWidget(button)
+            controls.addStretch()
+            hearing_layout.addLayout(controls, row, 1)
+        hearing_layout.setColumnStretch(1, 1)
         layout.addWidget(hearing_box)
         self.hearing_status = QLabel("Hörtests vorbereiten, in der App anhören/bewerten und getrennt prüfen/auswerten.")
         self.hearing_status.setWordWrap(True)
         layout.addWidget(self.hearing_status)
+        self.refresh_theme()
 
     def set_analytics(
         self, quality_metrics, playlist=None, bpm_tolerance=6.0,
         transition_recommendations=None, scoring_context=None,
     ):
-        """Analytics: Camelot-Rad fuellen + HTML aus Quality-Metriken generieren."""
+        """Zeigt die publizierten Qualitätsmetriken und Tonartwechsel."""
         self.wheel.set_playlist(
             playlist or [], bpm_tolerance,
             transition_recommendations, scoring_context,
         )
+        context = scoring_context or {}
+        self.key_overview.set_playlist(
+            playlist or [], context.get("harmonic_strictness", 7),
+            context.get("allow_experimental", True),
+        )
+        self._quality_metrics = quality_metrics
+        self.refresh_theme()
+
+    def refresh_theme(self):
+        self.hearing_box.setStyleSheet(f"""
+            QFrame#qualityActions {{ background: {COLORS["bg_panel"]}; border-radius: 5px; }}
+            QPushButton[qualityAction="true"], QPushButton[qualityAction="true"]:disabled {{
+                font-family: "Segoe UI";
+                font-size: 10px;
+                padding: 3px 1px;
+            }}
+            QPushButton[qualityAction="true"]:disabled {{
+                color: {COLORS["text_secondary"]};
+                background: {COLORS["bg_main"]};
+                border-color: {COLORS["bg_main"]};
+            }}
+        """)
+        quality_metrics = self._quality_metrics
+        self.meters.setVisible(bool(quality_metrics))
+        self.summary.setVisible(bool(quality_metrics))
+        self.empty_report.setVisible(not quality_metrics)
+        for hint in self._advice:
+            hint.setStyleSheet(f"background: {COLORS['bg_card']}; padding: 3px 5px; border-radius: 5px;")
         if not quality_metrics:
-            self.text_edit.setHtml("<p>Keine Analyse-Daten vorhanden.</p>")
             return
 
-        html = f"""{html_style_block()}
-<h3>Playlist-Qualität</h3>
-
-<h4>Gesamtbewertungen</h4>
-<ul>
-<li><b>Gesamtqualität:</b> {quality_metrics.get("overall_score", 0):.1%}</li>
-<li><b>Harmonischer Fluss:</b> {quality_metrics.get("harmonic_flow", 0):.1%}</li>
-<li><b>Energiekonsistenz:</b> {quality_metrics.get("energy_consistency", 0):.1%}</li>
-<li><b>BPM-Stetigkeit:</b> {quality_metrics.get("bpm_smoothness", 0):.1%}</li>
-</ul>
-
-<h4>Einzelwerte</h4>
-<ul>
-<li><b>Durchschnittliche Harmonikbewertung:</b> {quality_metrics.get("avg_harmonic_score", 0):.1f}/100</li>
-<li><b>Durchschnittlicher Energiesprung:</b> {quality_metrics.get("avg_energy_jump", 0):.1f}</li>
-<li><b>Durchschnittlicher BPM-Sprung:</b> {quality_metrics.get("avg_bpm_jump", 0):.1f}</li>
-</ul>
-
-<h4>Hinweise</h4>
-"""
+        for key, (bar, value) in self._meter_values.items():
+            metric = quality_metrics.get(key, 0)
+            bar.setValue(round(metric * 1000))
+            bar.setStyleSheet(f"QProgressBar {{ background: {COLORS['bg_card']}; border: none; }} "
+                              f"QProgressBar::chunk {{ background: {COLORS['accent_primary']}; }}")
+            value.setText(f"{metric * 100:.1f}".replace(".", ",") + " %")
+        for key, value in self._facts.items():
+            formatted = f"{quality_metrics.get(key, 0):.1f}".replace(".", ",")
+            value.setText(formatted + ("/100" if key == "avg_harmonic_score" else ""))
 
         overall_score = quality_metrics.get("overall_score", 0)
         if overall_score >= 0.8:
-            html += "<p><b>Sehr gute Playlist!</b> Harmonischer Fluss für DJ-Sets.</p>"
+            overall_advice = "<b>Sehr gute Playlist!</b> Harmonischer Fluss für DJ-Sets."
         elif overall_score >= 0.6:
-            html += "<p><b>Gute Playlist.</b> Kleine Verbesserungen sind möglich.</p>"
+            overall_advice = "<b>Gute Playlist.</b> Kleine Verbesserungen sind möglich."
         else:
-            html += "<p><b>Anpassungen prüfen.</b> Andere Strategie oder BPM-Toleranz ausprobieren.</p>"
+            overall_advice = "<b>Anpassungen prüfen.</b> Andere Strategie oder BPM-Toleranz ausprobieren."
 
-        if quality_metrics.get("harmonic_flow", 0) < 0.6:
-            html += "<p>Harmonische Strenge erhöhen oder 'Harmonic Flow' wählen.</p>"
-        if quality_metrics.get("energy_consistency", 0) < 0.6:
-            html += "<p>Für einen besseren Energieverlauf 'Context Flow' oder 'Energy Wave' wählen.</p>"
-        if quality_metrics.get("bpm_smoothness", 0) < 0.6:
-            html += (
-                "<p>BPM-Toleranz erhöhen oder die Strategie 'Consistent' wählen.</p>"
-            )
-
-        self.text_edit.setHtml(html)
+        self._advice[0].setText(overall_advice)
+        self._advice[0].show()
+        for hint, key, message in zip(self._advice[1:], (
+            "harmonic_flow", "energy_consistency", "bpm_smoothness",
+        ), (
+            "Harmonische Strenge erhöhen oder „Harmonic Flow“ wählen.",
+            "Für einen besseren Energieverlauf „Context Flow“ oder „Energy Wave“ wählen.",
+            "BPM-Toleranz erhöhen oder „Consistent“ wählen.",
+        )):
+            hint.setText(message)
+            hint.setVisible(quality_metrics.get(key, 0) < 0.6)
 
 
 class ToolTipEventFilter(QObject):
@@ -4879,8 +4799,6 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         if model:
             advanced.model_combo.addItem(model)
             advanced.model_combo.setCurrentText(model)
-        if "ai_enabled" in state:
-            advanced.ai_enabled_checkbox.setChecked(state["ai_enabled"])
         if "folder" in state:
             panel.set_folder_path(state["folder"])
         self._set_playlist_strategy(panel.strategy_combo.currentText())
@@ -4927,7 +4845,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             "allow_experimental": advanced.allow_experimental.isChecked(),
             "genre_mixing": advanced.genre_mixing.isChecked(),
             "genre_weight": advanced.genre_weight.value(),
-            "ai_enabled": advanced.ai_enabled_checkbox.isChecked(),
+            "ai_enabled": False,
             "ai_provider": "LM Studio" if advanced.lmstudio_radio.isChecked() else "Ollama",
             "ai_model": advanced.model_combo.currentText().strip(),
         }
@@ -5013,10 +4931,9 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         warnings = []
         if not pedalboard_installed:
             warnings.append("• Pedalboard fehlt: Frequenzweichen (EQ-Swap) werden über eine SciPy-Alternative berechnet. Der echte Dynamik-Kompressor ist inaktiv.")
-        if not ai_online:
-            # M4-Fix: Hinweis passend zum gewaehlten Provider statt hardcodiert Ollama
-            port = "1234" if ai_provider == "LM Studio" else "11434"
-            warnings.append(f"• Lokaler KI-Server ({ai_provider}) ist offline: Optionale KI-Stimmungen und Subgenres werden nicht ergänzt; deterministische Übergangshinweise bleiben verfügbar. Bitte starten Sie {ai_provider} auf Port {port}.")
+        # Die KI-Metadaten sind in der Oberflaeche abgeschaltet (ai_enabled immer
+        # False); ein offener KI-Server ist deshalb keine Einschraenkung und
+        # darf keine dauerhafte Warnung in die Statusleiste setzen.
         if rekordbox_running:
             # Rekordbox checkpointet sein WAL erst beim Beenden nach master.db.
             # Waehrend es laeuft, liest HPG einen aelteren Stand.
@@ -5034,6 +4951,13 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
     def init_ui(self):
         # Zentrales Widget
         central = QWidget()
+        central.setObjectName("mainWorkspace")
+        central.setStyleSheet("""
+            #mainWorkspace QWidget { font-family: "Segoe UI"; font-size: 12px; }
+            #mainWorkspace QLabel { background: transparent; }
+            #mainWorkspace QGroupBox[parameterGroup="true"] { margin-top: 11px; padding-top: 9px; }
+            #mainWorkspace QPushButton { padding: 4px 8px; border-radius: 5px; }
+        """)
         main_layout = QHBoxLayout(central)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
@@ -5051,9 +4975,13 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         # Toolbar
         self.toolbar = ToolbarWidget()
         right_layout.addWidget(self.toolbar)
+        self.toolbar.hide()
 
         # Content-Stack (5 Panels statt 3 Views)
         self.content_stack = QStackedWidget()
+        self.content_stack.setMinimumSize(0, 0)
+        self.content_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.setMinimumSize(740, 560)
 
         self.library_panel = LibraryPanel()
         self.playlist_panel = PlaylistPanel()
@@ -5061,20 +4989,48 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self.timeline_panel = TimelinePanel()
         self.analytics_panel = AnalyticsPanel()
 
-        self.content_stack.addWidget(self.library_panel)  # Index 0
+        self.playlist_panel.layout().insertWidget(0, self.library_panel)
+        self.advanced_page = QWidget()
+        advanced_layout = QVBoxLayout(self.advanced_page)
+        advanced_header = QHBoxLayout()
+        back = QPushButton("← Zurück zur Playlist")
+        back.clicked.connect(lambda: self.sidebar.set_active(0))
+        advanced_header.addWidget(back)
+        advanced_header.addWidget(QLabel("<b>Erweiterte Parameter</b>"))
+        advanced_header.addStretch()
+        advanced_layout.addLayout(advanced_header)
+        advanced_scroll = QScrollArea()
+        advanced_scroll.setWidgetResizable(True)
+        advanced_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        advanced_scroll.setWidget(self.library_panel.advanced_params)
+        self.library_panel.advanced_params.show()
+        advanced_layout.addWidget(advanced_scroll, 1)
+        shortcut_hint = QLabel(
+            "Ctrl+G Playlist generieren · Ctrl+E Playlist exportieren · Ctrl+1 bis Ctrl+4 Ansicht wechseln"
+        )
+        shortcut_hint.setWordWrap(True)
+        advanced_layout.addWidget(shortcut_hint)
+        self.library_panel.advanced_toggle.clicked.connect(
+            lambda: self.content_stack.setCurrentWidget(self.advanced_page)
+        )
+        self.content_stack.addWidget(self.advanced_page)
         self.content_stack.addWidget(self.playlist_panel)  # Index 1
         self.content_stack.addWidget(self.mix_tips_panel)  # Index 2
         self.content_stack.addWidget(self.timeline_panel)  # Index 3
         self.content_stack.addWidget(self.analytics_panel)  # Index 4
 
+        self.content_stack.setCurrentWidget(self.playlist_panel)
         right_layout.addWidget(self.content_stack, 1)
 
         # StatusBar
         self.status_bar = StatusBarWidget()
+        self.status_bar.status_label.setAccessibleDescription(self.toolbar.workflow_label.text())
         right_layout.addWidget(self.status_bar)
 
         main_layout.addLayout(right_layout, 1)
         self.setCentralWidget(central)
+        self._theme_colors = dict(COLORS)
+        self.sidebar.theme_switcher.theme_changed.connect(self._refresh_theme)
 
     def open_saved_set(self, path=None):
         from hpg_core.saved_set import load_result
@@ -5087,8 +5043,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 result = load_result(path)
                 self._publiziere_generation_result(result)
                 self.analyzed_raw_tracks = list(result.tracks)
-                self.sidebar.set_active(2)
-                self.content_stack.setCurrentWidget(self.mix_tips_panel)
+                self.sidebar.set_active(1)
                 self.status_bar.set_status(f"{len(result.tracks)} Titel geladen")
             except Exception as exc:
                 QMessageBox.warning(self, "Set konnte nicht geöffnet werden", str(exc))
@@ -5103,8 +5058,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         QShortcut(QKeySequence("Ctrl+G"), self).activated.connect(self.start_analysis)
         # Ctrl+E → Export
         QShortcut(QKeySequence("Ctrl+E"), self).activated.connect(self.export_playlist)
-        # Ctrl+1..5 → Sidebar-Panel direkt anwaehlen
-        for i in range(5):
+        for i in range(len(self.sidebar.NAV_ITEMS)):
             shortcut = QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self)
             shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
             shortcut.activated.connect(
@@ -5128,7 +5082,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self.library_panel.strategy_combo.currentTextChanged.connect(
             self._set_playlist_strategy
         )
-        self.library_panel.start_analysis.connect(self.start_analysis)
+        self.library_panel.start_analysis.connect(self._generate_or_cancel)
 
         # Toolbar Quick-Actions und publizierbare Ergebnis-Panels
         self._connect_publication_signals(
@@ -5141,6 +5095,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self._connect_analytics_signals(self.analytics_panel)
 
     def _connect_analytics_signals(self, panel):
+        panel.key_overview.transition_requested.connect(self._show_transition)
         """Auch jede neu publizierte QUALITY-Ansicht muss bedienbar bleiben."""
         panel.collection_requested.connect(self._open_collection_dialog)
         panel.measurement_requested.connect(self._open_measurement_dialog)
@@ -6315,7 +6270,51 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self._update_hearing_buttons()
 
     def _on_nav_changed(self, index):
-        self.content_stack.setCurrentIndex(index)
+        if index != 1:
+            for preview in self.mix_tips_panel._preview_widgets.values():
+                preview.pause()
+        self.content_stack.setCurrentIndex(index + 1)
+
+    def _show_transition(self, index):
+        self.sidebar.set_active(1)
+        self.mix_tips_panel.select_transition(index)
+
+    def _open_transition_preview(self, index):
+        if self._run_is_active():
+            return
+        self._show_transition(index)
+        self.mix_tips_panel._request_preview(index)
+
+    def _refresh_theme(self, _name):
+        import re
+
+        changes = {
+            value.lower(): COLORS[key]
+            for key, value in self._theme_colors.items()
+            if value.startswith("#")
+        }
+        self._theme_colors = dict(COLORS)
+
+        def recolor(source):
+            return re.sub(r"#[0-9a-fA-F]{6}\b", lambda match: changes.get(
+                match[0].lower(), match[0]
+            ), source)
+
+        for widget in self.findChildren(QWidget):
+            style = widget.styleSheet()
+            if style:
+                widget.setStyleSheet(recolor(style))
+            if isinstance(widget, QLabel) and widget.textFormat() != Qt.TextFormat.PlainText:
+                content = widget.text()
+                if content.startswith("<"):
+                    widget.setText(recolor(content))
+        for widget in self.findChildren(QWidget):
+            refresh = getattr(widget, "refresh_theme", None)
+            if refresh is not None:
+                refresh()
+            widget.update()
+        panel = self.playlist_panel
+        panel._drag_info_style_default = recolor(panel._drag_info_style_default)
 
     def _on_folder_selected(self, path):
         """Folder ausgewaehlt — Toolbar aktualisieren."""
@@ -6348,7 +6347,6 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self._run_settings = settings
         if self.run_state == RunState.CANCELLED:
             self._set_run_state(RunState.IDLE)
-        self.library_panel.start_button.setEnabled(False)
         self.toolbar.set_generate_enabled(False)
         self.status_bar.show_progress()
         self.on_ai_worker_finished(ai_completed=False)
@@ -6357,12 +6355,23 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
     def _set_playlist_strategy(self, mode):
         self.current_playlist_mode = mode
 
+    def _generate_or_cancel(self):
+        if self.run_state in ACTIVE_RUN_STATES:
+            self.cancel_analysis()
+        else:
+            self.start_analysis()
+
     def _set_run_state(self, state: RunState) -> None:
         """Setzt den zentralen Pipelinezustand."""
         self.run_state = state
+        start = self.library_panel.start_button
+        can_cancel = state in {RunState.AUDIO, RunState.AI, RunState.PLAYLIST, RunState.PREVIEW}
+        start.setText("Abbrechen" if can_cancel else "Playlist generieren")
+        start.setEnabled(can_cancel or (state not in ACTIVE_RUN_STATES and bool(self.library_panel.current_folder)))
         toolbar = getattr(self, "toolbar", None)
         if toolbar is not None:
             toolbar.set_run_state(state)
+            self.status_bar.status_label.setAccessibleDescription(toolbar.workflow_label.text())
         # Reorder-Sperre und Slot-Guard verwenden dieselbe aktive Zustandsmenge.
         # So bietet die Tabelle keine Aktion an, die anschliessend zurueckrollt.
         panel = getattr(self, "playlist_panel", None)
@@ -6489,7 +6498,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         panel = self.playlist_panel
         if panel._table_stack.currentWidget() is panel.live_table:
             panel._table_stack.setCurrentWidget(panel.table if panel.playlist else panel.empty_playlist_label)
-        panel.quality_widget.show()
+        panel.energy_curve.set_playlist(panel.playlist)
         self._set_run_state(state)
         self.library_panel.start_button.setEnabled(True)
         self.toolbar.set_generate_enabled(True)
@@ -6609,7 +6618,6 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                             collection_set_length=15)
 
         # Buttons deaktivieren
-        self.library_panel.start_button.setEnabled(False)
         self.toolbar.set_generate_enabled(False)
 
         # StatusBar: Progress zeigen
@@ -6719,7 +6727,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             return
         scaled = map_phase_progress(percent, 0, 80)
         self.status_bar.set_progress(scaled)
-        self.library_panel.progress_widget.set_progress(scaled)
+        self.library_panel.progress_widget.set_progress(max(0, min(100, percent)) * 0.8)
 
     def _on_ai_progress(self, current, total, source_worker=None):
         if source_worker is not None and source_worker is not self.ai_worker:
@@ -6729,7 +6737,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             # AI-Analyse nimmt die verbleibenden 20% ein
             scaled = map_phase_progress(percent, 80, 95)
             self.status_bar.set_progress(scaled)
-            self.library_panel.progress_widget.set_progress(scaled)
+            self.library_panel.progress_widget.set_progress(80 + 15 * min(current, total) / total)
             self.status_bar.set_status(f"KI-Anreicherung läuft … ({current}/{total} Titel)")
 
     def cancel_analysis(self):
@@ -6805,8 +6813,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             4, "completed" if ai_completed else "inactive"
         )
         self.library_panel.progress_widget.set_step_status(2, "working")
-        self.library_panel.progress_widget.set_progress(95)
-        self.status_bar.set_progress(95)
+        # Die Analyse endet bei 80 %; die Live-Liste laeuft von dort bis 99 %.
+        # Ein Sprung auf 95 % wuerfe den Balken beim ersten Titel zurueck.
+        self.library_panel.progress_widget.set_progress(80)
+        self.status_bar.set_progress(80)
 
         settings = self._run_settings or self.library_panel.get_current_settings()
         mode = settings["strategy"]
@@ -6891,14 +6901,19 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             live_target = min(playlist_length, len(generation_tracks)) if playlist_length else len(generation_tracks)
             panel.live_table.setRowCount(0)
             panel._table_stack.setCurrentWidget(panel.live_table)
-            panel.quality_widget.hide()
-            self.sidebar.set_active(1)
-            self.content_stack.setCurrentWidget(panel)
+            panel.energy_curve.hide()
+            self.sidebar.set_active(0)
             self.status_bar.set_status(f"Vorläufige Playlist: 0 von {live_target} Titeln")
+            shown_progress = [80.0]
+
             def show_selection(size, track):
                 if worker is not self.playlist_worker or self.run_state != RunState.PLAYLIST:
                     return
                 panel.live_table.setRowCount(size)
+                if live_target:
+                    # Ein ersetzter Vorschau-Praefix meldet kleinere Zaehler: der Balken bleibt stehen.
+                    shown_progress[0] = max(shown_progress[0], 80 + 19 * min(size, live_target) / live_target)
+                    self.library_panel.progress_widget.set_progress(shown_progress[0])
                 if track is not None:
                     for column, value in enumerate((size, track.title or track.fileName, track.artist, f"{track.bpm:.1f}")):
                         panel.live_table.setItem(size-1, column, QTableWidgetItem(str(value)))
@@ -7020,8 +7035,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             f"Fertig — {len(self.playlist)} Titel, Qualität {overall:.0%}"
         )
         
-        # Automatisch zum Playlist-Panel wechseln
-        self.sidebar.set_active(1)
+        self.sidebar.set_active(0)
 
         finalize = bool(getattr(source_worker, "finalize_run", True))
         ai_failure = getattr(source_worker, "ai_failure", "")
@@ -7418,7 +7432,6 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             lambda: self._finish_verified_playlist_edit(worker, previous_state, commit)
         )
         self._set_run_state(RunState.PLAYLIST)
-        self.library_panel.start_button.setEnabled(False)
         self.toolbar.set_generate_enabled(False)
         self.status_bar.show_progress()
         self.status_bar.set_status("Audioprüfung der gewünschten Änderung läuft …")
@@ -7990,7 +8003,6 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self.toolbar.set_info("Kein Ordner ausgewählt")
         self.status_bar.set_status("Bereit")
         self.sidebar.set_active(0)
-        self.content_stack.setCurrentIndex(0)
 
     def _managed_workers_for_close(self):
         """Liefert jeden gehaltenen Worker genau einmal, inklusive Alt-Detects."""
@@ -8147,7 +8159,7 @@ if __name__ == "__main__":
 
     # Set application style
     app.setStyle("Fusion")
-    apply_dark_theme(app)
+    apply_theme(load_theme_name())
 
     # Create and show main window
     settings_file = os.environ.get("HPG_UI_SETTINGS_FILE")

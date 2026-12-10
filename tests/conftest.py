@@ -78,7 +78,6 @@ def native_phrase_explicit_opt_in(monkeypatch):
   # nicht implizit in jeden Analyse-/Cache-Unit-Test. Spezialtests setzen 1.
   monkeypatch.setenv('HPG_NATIVE_PHRASE', '0')
   monkeypatch.setenv('HPG_NATIVE_BEAT', '0')
-  monkeypatch.setenv('HPG_STEMS', '0')
   monkeypatch.setenv('HPG_EMBEDDINGS', '0')
 
 

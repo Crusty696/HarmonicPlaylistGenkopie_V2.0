@@ -39,11 +39,13 @@ def test_resort_loaded_playlist_after_completed_cancellation(qtbot, monkeypatch)
     assert window.regenerate_loaded_playlist()
     assert window.run_state == main.RunState.PLAYLIST
     worker.start.assert_called_once_with()
-    assert not window.library_panel.start_button.isEnabled()
+    assert window.library_panel.start_button.isEnabled()
+    assert window.library_panel.start_button.text() == "Abbrechen"
     assert not window.toolbar.generate_btn.isEnabled()
 
     window._finish_run(main.RunState.SUCCESS, "Fertig")
     assert window.library_panel.start_button.isEnabled()
+    assert window.library_panel.start_button.text() == "Playlist generieren"
     assert window.toolbar.generate_btn.isEnabled()
 
 

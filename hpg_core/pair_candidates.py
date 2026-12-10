@@ -35,7 +35,7 @@ from .dj_brain import (
 )
 from .mix_candidates import (
     CUE_IN_PATTERN, CUE_OUT_PATTERN, PROVENANCE_JE_SCHEMA, SCHEMA_PRIORITAET,
-    MixCandidate, _quantize, quantize_to_points,
+    MixCandidate, _pssi_mood_at, _quantize, quantize_to_points,
 )
 from .genres import CANONICAL_GENRES
 from .models import (
@@ -518,12 +518,13 @@ def _trusted_candidates(track: Track, candidates: list[MixCandidate]) -> list[Mi
     Zeitpunkt aber auf einem unabhaengig aktiven Track-Anker, ist der
     Mixpunkt-Zeitstempel selbst rastergeprueft und kann neutral weiterlaufen.
     """
-    if track.verified_pssi_phrase_grid:
-        return candidates
+    verified = track.verified_pssi_phrase_grid
     trusted = []
     for candidate in candidates:
-        schemas = [schema for schema in (candidate.schema or []) if schema != "pssi_phrase"]
-        if not schemas and "pssi_phrase" in (candidate.schema or []):
+        schemas = candidate.schema or []
+        if not verified:
+            schemas = [schema for schema in schemas if schema != "pssi_phrase"]
+        if not verified and not schemas and "pssi_phrase" in (candidate.schema or []):
             anchor = track.phrase_anchor
             if anchor is None:
                 anchor = _active_audio_phrase_anchor(track)
@@ -544,14 +545,26 @@ def _trusted_candidates(track: Track, candidates: list[MixCandidate]) -> list[Mi
                 aligned = False
             if not aligned:
                 continue
-        if len(schemas) != len(candidate.schema or []):
+        schema_removed = len(schemas) != len(candidate.schema or [])
+        mood = candidate.mood or {}
+        local_pssi_mood = _pssi_mood_at(track.phrases, candidate.t) if verified else None
+        mood_changed = (
+            mood.get("pssi_mood") != local_pssi_mood
+            or (not verified and "pssi_mood" in mood)
+        )
+        if schema_removed or mood_changed:
             # Track.mix_*_candidates kann bereits MixCandidate-Objekte enthalten.
             # Die Vertrauensfilterung ist eine Sicht fuer dieses Ranking und darf
             # deren gespeicherte Provenienz nicht dauerhaft am Track umschreiben.
             candidate = copy.copy(candidate)
+        if schema_removed:
             candidate.schema = schemas
             candidate.provenance = PROVENANCE_JE_SCHEMA.get(schemas[0], "") if schemas else ""
             candidate.phrase_label = ""
+        if mood_changed:
+            candidate.mood = {key: value for key, value in mood.items() if key != "pssi_mood"}
+            if local_pssi_mood is not None:
+                candidate.mood["pssi_mood"] = local_pssi_mood
         trusted.append(candidate)
     return trusted
 
@@ -1073,11 +1086,6 @@ def _embedding_ablation_weight() -> float:
     return _ablation_weight("HPG_EMBEDDING_SCORE_WEIGHT")
 
 
-def _stem_bass_ablation_weight() -> float:
-    """Standard bleibt das bisherige Scoring."""
-    return _ablation_weight("HPG_STEM_BASS_SCORE_WEIGHT")
-
-
 def score_pair(track_a: Track, track_b: Track, out_a: MixCandidate, in_b: MixCandidate,
                blend_bars: int, *, energy_direction=None, harmonic_strictness: int = 7,
                allow_experimental: bool = True, tolerances: dict | None = None,
@@ -1088,9 +1096,8 @@ def score_pair(track_a: Track, track_b: Track, out_a: MixCandidate, in_b: MixCan
     Half/Double: Gesamtscore x BPM_HALF_DOUBLE_PENALTY. Vocals beidseitig: -0.06.
     `blend_bars` ist bewusst KEIN Score-Merkmal (Spec Abschnitt 1: Blendenlaenge
     als Qualitaetsmerkmal widerlegt, rho -0.08); es dient nur den Gates/Flags.
-    CNN-Embeddings und Stem-Bass koennen nur als explizite Ablationen mit
-    HPG_EMBEDDING_SCORE_WEIGHT bzw. HPG_STEM_BASS_SCORE_WEIGHT einfliessen;
-    Standardgewichte sind null.
+    CNN-Embeddings koennen nur als explizite Ablation mit
+    HPG_EMBEDDING_SCORE_WEIGHT einfliessen; das Standardgewicht ist null.
     `bass_swap_geplant`: der Aufrufer rendert/plant einen Bass-/EQ-Swap — der
     Kick-Konflikt ist damit geloest, KICK_KONFLIKT_ABZUG entfaellt, das Flag
     `bass_swap_pflicht` bleibt gesetzt."""
@@ -1115,7 +1122,6 @@ def score_pair(track_a: Track, track_b: Track, out_a: MixCandidate, in_b: MixCan
     if additional:
         additional = dict(additional)
     embedding_weight = _embedding_ablation_weight()
-    stem_bass_weight = _stem_bass_ablation_weight()
     embedding_cosine = additional.get("embedding_cosine")
     timbre_score = _teil_timbre(out_a, in_b)
     bass_score = _teil_bass(out_a, in_b, tol, flags, bass_swap_geplant)
@@ -1129,18 +1135,6 @@ def score_pair(track_a: Track, track_b: Track, out_a: MixCandidate, in_b: MixCan
         additional["affects_score"] = True
     else:
         teil_timbre = timbre_score
-    stems_a, stems_b = additional.get("stems_a"), additional.get("stems_b")
-    bass_a = stems_a.get("bass") if type(stems_a) is dict else None
-    bass_b = stems_b.get("bass") if type(stems_b) is dict else None
-    if (stem_bass_weight > 0.0 and type(bass_a) in (int, float)
-            and type(bass_b) in (int, float) and math.isfinite(bass_a)
-            and math.isfinite(bass_b) and bass_a >= 0.0 and bass_b >= 0.0
-            and max(bass_a, bass_b) > 0.0 and bass_score is not None):
-        stem_bass_score = min(bass_a, bass_b) / max(bass_a, bass_b)
-        bass_score = ((1.0 - stem_bass_weight) * bass_score
-                      + stem_bass_weight * stem_bass_score)
-        additional["stem_bass_ablation_weight"] = stem_bass_weight
-        additional["affects_score"] = True
     if additional:
         flags['deep_features'] = additional
     teil = {
@@ -1192,24 +1186,14 @@ def _deep_feature_reason(flags: dict) -> str:
     if type(diagnostic) is not dict or diagnostic.get("calibrated") is not False:
         return ""
     details = []
-    stems_a, stems_b = diagnostic.get("stems_a"), diagnostic.get("stems_b")
-    if isinstance(stems_a, dict) or isinstance(stems_b, dict):
-        coverage = "A+B" if isinstance(stems_a, dict) and isinstance(stems_b, dict) else (
-            "A" if isinstance(stems_a, dict) else "B")
-        details.append(f"Stems Mixfenster {coverage} vorhanden")
     similarity = diagnostic.get("embedding_cosine")
     if type(similarity) in (int, float) and math.isfinite(similarity):
         details.append(f"Embedding-Rohähnlichkeit {similarity:.2f}")
     if diagnostic.get("affects_score") is True:
-        for key, label in (("embedding_ablation_weight", "Embedding"),
-                           ("stem_bass_ablation_weight", "Stem-Bass")):
-            weight = diagnostic.get(key)
-            if type(weight) in (int, float) and math.isfinite(weight):
-                details.append(f"{label}-Ablationsgewicht {weight:.2f}")
+        weight = diagnostic.get("embedding_ablation_weight")
+        if type(weight) in (int, float) and math.isfinite(weight):
+            details.append(f"Embedding-Ablationsgewicht {weight:.2f}")
         return "Unkalibrierte Deep-Feature-Ablation aktiv: " + ", ".join(details)
-    bass_swap = diagnostic.get("bass_swap")
-    if type(bass_swap) is dict and type(bass_swap.get("relative_bar")) is int:
-        details.append(f"Bass-Swap-Kandidat Takt {bass_swap['relative_bar']}")
     if not details:
         return ""
     return "Zusatzmerkmale unkalibriert, ohne Score-Einfluss: " + ", ".join(details)
@@ -1291,7 +1275,7 @@ def _optionale_pair_diagnostics(track_a, track_b, out_s, in_s, blend_bars,
             return {}
         return result
     except Exception as error:
-        logger.debug("Optionale Stem-/Embedding-Paarmerkmale ausgelassen: %s",
+        logger.debug("Optionale Embedding-Paarmerkmale ausgelassen: %s",
                      type(error).__name__)
         return {}
 
@@ -1396,6 +1380,7 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
                           preserve_choice: dict | None = None,
                           max_combinations: int | None = None,
                           gate_rejections: set[str] | None = None,
+                          quality_rejections: list[tuple[PairCandidate, list[str]]] | None = None,
                           exhaustive: bool = False) -> list[PairCandidate]:
     """Schritte 1–5 der Spec: Gates, Score, Blendenlaengen, Dedupe/Kappung,
     Rang + Begruendung. Liefert [] wenn keine Kombination die Gates besteht.
@@ -1438,9 +1423,7 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
     for c in outs + ins:
         schemata_vorhanden.update(c.schema or [])
     paare: list[PairCandidate] = []
-    deep_ablation_requested = (
-        _embedding_ablation_weight() > 0.0 or _stem_bass_ablation_weight() > 0.0
-    )
+    deep_ablation_requested = _embedding_ablation_weight() > 0.0
     # Laufzeit (gemessen 2026-08-22: ~9 ms je Paar bei 128 Kombinationen): der
     # Score haengt nicht von der Blende ab (Docstring score_pair), die Gates nur
     # ueber blende_im_outro — deshalb je (out, in) EINMAL Gates + Score, dann die
@@ -1555,6 +1538,15 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
                     teilwerte=dict(variant_teil), flags=variant_flags,
                     begruendung=begruendung_aus_teilwerten(variant_teil, variant_flags, bars),
                     bpm_relation=rel))
+    if quality_rejections is not None:
+        qualified = []
+        for pair in paare:
+            reasons = pair_quality_reasons(pair.score, pair.teilwerte, pair)
+            if reasons:
+                quality_rejections.append((pair, reasons))
+            else:
+                qualified.append(pair)
+        paare = qualified
     if not paare:
         return []
     if exhaustive:
@@ -1647,23 +1639,15 @@ def rank_pair_candidates(track_a: Track, track_b: Track, *, bpm_tolerance: float
     )
     w = wahl if wahl is not None else candidate_choices.hole(track_a.filePath, track_b.filePath)
     gate_rejections = set()
+    abgelehnt = []
     paare = build_pair_candidates(
         track_a, track_b, energy_direction=energy_direction, harmonic_strictness=harmonic_strictness,
         allow_experimental=allow_experimental, tolerances=tolerances, bass_swap_geplant=True,
-        schema_rang=effektiver_schema_rang,
+        schema_rang=effektiver_schema_rang, quality_rejections=abgelehnt,
         **({'gate_rejections': gate_rejections} if rejection_reasons is not None else {}),
         **({'preserve_choice': w} if w else {}),
         **({'exhaustive': True} if exhaustive else {}),
         **({'max_combinations': max_combinations} if max_combinations is not None else {}))
-    abgelehnt = []
-    qualifiziert = []
-    for p in paare:
-        gruende = pair_quality_reasons(p.score, p.teilwerte, p)
-        if gruende:
-            abgelehnt.append((p, gruende))
-        else:
-            qualifiziert.append(p)
-    paare = qualifiziert
     if not paare:
         if rejection_reasons is not None:
             rejection_reasons.extend(_rejection_description(track_a, track_b, abgelehnt))

@@ -18,12 +18,15 @@ from .playlist import _build_generation_result, _rank_fixed_boundaries, calculat
 from .playlist_results import TrackOccurrence
 from .playlist_selection import _eligible_unique, transition_history_key
 from .theme import MIN_PASSEND_PERCENT
-from .transition_renderer import BeatSyncError, TransitionClipSpec, TransitionLoudnessError
+from .transition_renderer import (
+    BeatSyncError, TransitionClipSpec, TransitionLoudnessError, TransitionSourceError, ReferenceDeckABeatSyncError, deck_a_window_key,
+)
 
 
 MAX_SEARCH_STATES = 5000
 MAX_SEARCH_SECONDS = 90.
 MAX_TOTAL_SEARCH_SECONDS = 300.
+MAX_AUDIO_REJECTIONS_BEFORE_ROTATION = 2
 
 
 class _MissingAudioSource(Exception):
@@ -96,12 +99,34 @@ def transitions_fit(result):
     return weak_transition_count(result) == 0
 
 
+def _skip_dead_deck_a_windows(render_clip):
+    """Ein A-Fenster ohne messbare Kickphase scheitert mit jedem Partner.
+
+    Die Suche probiert denselben Ausstieg mit vielen Titeln; nur der erste
+    Versuch wird gerendert. Die Audiokriterien bleiben unveraendert.
+    """
+    dead = set()
+
+    def render(spec, destination):
+        window = deck_a_window_key(spec)
+        if window is not None and window in dead:
+            raise ReferenceDeckABeatSyncError("Deck-A-Fenster bereits abgelehnt")
+        try:
+            render_clip(spec, destination)
+        except ReferenceDeckABeatSyncError:
+            if window is not None:
+                dead.add(window)
+            raise
+
+    return render
+
+
 def _renders_audibly(render_clip, clip, plan, first, second):
     """Rendert einen geplanten Uebergang und prueft das Ergebnis auf hoerbares, gueltiges Audio."""
     try:
         render_clip(TransitionClipSpec.from_plan(plan, first, second), str(clip))
         audio, _ = sf.read(clip, dtype="float32", always_2d=True)
-    except (BeatSyncError, TransitionLoudnessError, _MissingAudioSource):
+    except (BeatSyncError, TransitionLoudnessError, TransitionSourceError, _MissingAudioSource):
         return False
     return bool(audio.size and np.isfinite(audio).all() and .01 < np.max(np.abs(audio)) <= 1.0001)
 
@@ -346,6 +371,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
         )
 
     deferred = object()
+    audio_rejected = object()
 
     def options(a, previous, visited, cost, previous_repeat, matches_last):
         nonlocal rejected_dead_ends
@@ -359,10 +385,16 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 key=lambda i: (bool(use_count(a, i)), use_count(a, i),
                                preference(i), rotation.get(pool[i].track_id,0),
                                -calculate_compatibility(pool[a],pool[i],tolerance,**context),pool[i].track_id))
-        for b in neighbours[a]:
+        untried = ((b, None) for b in neighbours[a] if b not in visited)
+        retries = deque()
+        while True:
             _check_cancel(cancel_check)
-            if b in visited:
-                continue
+            target = next(untried, None)
+            if target is None:
+                if not retries:
+                    return
+                target = retries.popleft()
+            b, candidates = target
             uses = use_count(a, b)
             repeat = uses > 0
             matches_next = matches_last and identities[b] == last_order[len(visited)]
@@ -382,10 +414,11 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     (items[a],items[b]), tolerance, context, choices, cancel_check, 30,
                     **({"exhaustive": True} if identities else {}),
                 )
-            # Fruehere Einstiege lassen mehr Platz fuer den naechsten Ausstieg.
-            # Alle Kandidaten durchlaufen weiterhin Score-, Ketten- und Audiogates.
-            candidates = sorted(ranked[a,b][0][0], key=lambda c: (
-                getattr(c, 't_in', float('inf')), -getattr(c, 'score', 0.)))
+            if candidates is None:
+                # Fruehere Einstiege lassen mehr Platz fuer den naechsten Ausstieg.
+                candidates = iter(sorted(ranked[a,b][0][0], key=lambda c: (
+                    getattr(c, 't_in', float('inf')), -getattr(c, 'score', 0.))))
+            audio_rejections = 0
             for c in candidates:
                 key_state = state(b, c, visited | {b}, repeat, matches_next)
                 if scheduled_states.get(key_state, (float("inf"),)) <= next_cost:
@@ -406,15 +439,25 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     recommendation = result([a,b],[c], include_dj_notes=False).recommendations[0]
                     plan = recommendation.plan
                     ok = plan is not None and recommendation.compatibility_score >= MIN_PASSEND_PERCENT
-                    if ok and render_audio:
-                        ok = _renders_audibly(render_clip, clip, plan, pool[a], pool[b])
-                    verified[key] = ok
+                    if ok and render_audio and not _renders_audibly(render_once, clip, plan, pool[a], pool[b]):
+                        verified[key] = audio_rejected
+                    else:
+                        verified[key] = ok
+                if verified[key] is audio_rejected:
+                    audio_rejections += 1
+                    if audio_rejections >= MAX_AUDIO_REJECTIONS_BEFORE_ROTATION:
+                        # Andere Ziele prüfen, bevor dieses Paar erneut gerendert wird.
+                        retries.append((b, candidates))
+                        break
+                    continue
                 if verified[key]:
+                    audio_rejections = 0
                     yield b, c, next_cost, repeat, matches_next
                     # Während der Prüfung des Kindpfads ruhte dieser Iterator.
                     slice_start = time.monotonic()
 
     with TemporaryDirectory(prefix="hpg-verified-") as directory, _render_session(render_audio, cancel_check) as render_clip:
+        render_once = _skip_dead_deck_a_windows(render_clip)
         clip = Path(directory)/"transition.wav"
         from .playlist_results import OrderProgress
         display = OrderProgress(progress, cancel_check) if progress else None
@@ -422,13 +465,18 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             preference(i), rotation.get(pool[i].track_id, 0), abs(pool[i].bpm-126)))
         if start_track is not None:
             seeds = [i for i in seeds if pool[i] is start_track][:1]
-        rotations = 0
-        for seed in seeds:
+
+        def seed_frame(seed):
             visited = frozenset((seed,))
             initial_cost = (0, 0, 0)
             matches_last = bool(identities and len(last_order) == length and identities[seed] == last_order[0])
-            pending = deque([((seed,), (), visited, initial_cost, matches_last,
-                              options(seed, incoming_candidate, visited, initial_cost, False, matches_last))])
+            candidates = options(seed, incoming_candidate, visited, initial_cost, False, matches_last)
+            return (seed,), (), visited, initial_cost, matches_last, candidates
+
+        rotations = 0
+        remaining_seeds = iter(seeds)
+        for seed in remaining_seeds:
+            pending = deque([seed_frame(seed)])
             while pending:
                 _check_cancel(cancel_check)
                 frame = pending.popleft()
@@ -460,6 +508,11 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     continue
                 if step is deferred:
                     rotations += 1
+                    # Ein alleinstehender Suchzweig braucht ein anderes Ziel zum Abgeben.
+                    if not pending:
+                        next_seed = next(remaining_seeds, None)
+                        if next_seed is not None:
+                            pending.append(seed_frame(next_seed))
                     pending.append(frame)
                     continue
                 pending.appendleft(frame)

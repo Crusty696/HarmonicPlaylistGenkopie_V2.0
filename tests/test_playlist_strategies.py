@@ -661,6 +661,62 @@ class TestEdgeCases:
     assert abs(idx_120 - idx_60) == 1, f"Reihenfolge: {bpms}"
 
 
+def test_harmonic_fallback_measures_tempo_on_the_outgoing_deck(monkeypatch):
+  from hpg_core import playlist
+
+  first = _small_track("first", bpm=140.0)
+  half = _small_track("half", bpm=69.2)
+  direct = _small_track("direct", bpm=141.2)
+  pool = [first, half, direct] + [_small_track(f"filler-{i}", bpm=110.0) for i in range(10)]
+  monkeypatch.setattr(playlist, "_find_best_starting_track", lambda *args, **kwargs: first)
+  monkeypatch.setattr(playlist, "calculate_transition_objective", lambda *args, **kwargs: 0)
+  assert playlist._sort_harmonic_flow(pool, 3.0)[1].title == "direct"
+
+
+@pytest.mark.parametrize("sorter", ["_sort_consistent", "_sort_context_flow"])
+def test_other_strategy_tempo_choices_use_the_outgoing_scale(monkeypatch, sorter):
+  from hpg_core import playlist
+
+  # B and C are separated by the BPM scale, with identical energy and edge scores.
+  first = _small_track("first", bpm=140.0, energy=55)
+  half = _small_track("half", bpm=69.2, energy=60)
+  direct = _small_track("direct", bpm=141.2, energy=60)
+  distant = _small_track("distant", bpm=209.6, energy=60)
+  monkeypatch.setattr(playlist, "calculate_transition_objective", lambda *args, **kwargs: 0)
+  result = getattr(playlist, sorter)([first, half, direct, distant], 3.0)
+  assert [track.title for track in result[:2]] == ["first", "direct"]
+
+
+def test_genre_flow_enters_group_at_scored_track(monkeypatch):
+  from hpg_core import playlist
+
+  first_group = [_small_track(f"source-{i}", genre="Techno") for i in range(3)]
+  center = _small_track("center", genre="Psytrance")
+  entry = _small_track("entry", genre="Psytrance")
+
+  def objective(source, target, *args, **kwargs):
+    return 100 if source in first_group and target is entry else 0
+
+  monkeypatch.setattr(playlist, "calculate_transition_objective", objective)
+  assert playlist._sort_genre_flow(first_group + [center, entry], 3.0)[3].title == "entry"
+
+
+def test_context_flow_flat_energy_does_not_continue_a_falling_trend(monkeypatch):
+  from hpg_core import playlist
+
+  high = _small_track("high", energy=80)
+  middle = _small_track("middle", energy=65)
+  flat = _small_track("flat", energy=65, camelot="9A")
+  lower = _small_track("lower", energy=60)
+  scores = {("high", "middle"): 100, ("middle", "flat"): 52, ("middle", "lower"): 50}
+  monkeypatch.setattr(playlist, "_context_target_energy", lambda *args, **kwargs: 65)
+  monkeypatch.setattr(playlist, "calculate_transition_objective",
+                      lambda a, b, *args, **kwargs: scores.get((a.title, b.title), 0))
+  result = playlist._sort_context_flow([high, middle, flat, lower], 3.0,
+                                       energy_direction="Cool Down", genre_weight=0.0)
+  assert [track.title for track in result[:3]] == ["high", "middle", "lower"]
+
+
 def test_strategy_config_filtert_gueltige_sichtbare_parameter():
   from hpg_core.playlist import StrategyConfig
 

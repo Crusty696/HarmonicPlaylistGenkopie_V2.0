@@ -80,6 +80,27 @@ class TestErrorReporter:
 
     assert list(tmp_path.glob("*.tmp")) == []
 
+  def test_non_json_details_serialize_without_leaving_temp_files(self, tmp_path):
+    from pathlib import Path
+    reporter = ErrorReporter(log_dir=str(tmp_path))
+    reporter.log_error(
+      "analysis",
+      "non-json details",
+      details={"path": Path("music/track.mp3"), "tags": {"house"}, "err": ValueError("boom")},
+    )
+    errors = reporter.get_recent_errors()
+    assert len(errors) == 1
+    assert errors[0]["details"]["path"].endswith("track.mp3")
+    assert "boom" in errors[0]["details"]["err"]
+    assert list(tmp_path.glob("*.tmp")) == []
+
+  def test_unserializable_circular_details_cleans_up_temp_file(self, tmp_path):
+    reporter = ErrorReporter(log_dir=str(tmp_path))
+    cycle = {}
+    cycle["self"] = cycle
+    reporter.log_error("analysis", "cycle", details=cycle)
+    assert list(tmp_path.glob("*.tmp")) == []
+
 
 class TestPlaylistSecurity:
   def test_canonical_resource_limits_module_exports_sanitizer(self):

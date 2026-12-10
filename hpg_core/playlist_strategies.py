@@ -205,7 +205,7 @@ class PlaylistStrategies:
                 # (Half/Double-Time-bewusst) statt roher Kompatibilitaets-Maxima
                 fallback = min(
                     unprocessed,
-                    key=lambda t: effective_bpm_diff(t.bpm, current_track.bpm)[0],
+                    key=lambda t: effective_bpm_diff(current_track.bpm, t.bpm)[0],
                 )
                 final_playlist.append(fallback)
                 self.services._remove_track(unprocessed, fallback)
@@ -518,13 +518,14 @@ class PlaylistStrategies:
 
         # Start with the genre that has the most tracks
         current_genre = max(genre_groups.keys(), key=lambda g: len(genre_groups[g]))
+        entry_track = None
 
         while len(processed_genres) < len(genre_groups):
             self.services._check_cancel(cancel_check)
             if current_genre in genre_groups and current_genre not in processed_genres:
                 # Arrange tracks within current genre (pass kwargs for harmonic params)
                 genre_tracks = self._sort_consistent(
-                    genre_groups[current_genre], bpm_tolerance,
+                    genre_groups[current_genre], bpm_tolerance, start_track=entry_track,
                     **dict(kwargs, order_progress=None)
                 )
                 for track in genre_tracks:
@@ -534,6 +535,7 @@ class PlaylistStrategies:
 
             # Find best next genre
             best_next_genre = None
+            best_entry = None
             best_compatibility = 0
 
             for genre in genre_groups:
@@ -547,14 +549,15 @@ class PlaylistStrategies:
                     dj_compat = self.services.get_genre_compatibility(current_genre, genre)
                     current_track = result[-1]
                     transition_compat = 0
+                    group_entry = None
                     for candidate in genre_groups[genre]:
                         self.services._check_cancel(cancel_check)
-                        transition_compat = max(
-                            transition_compat,
-                            self.services.calculate_transition_objective(
-                                current_track, candidate, bpm_tolerance, **kwargs
-                            ),
+                        edge_score = self.services.calculate_transition_objective(
+                            current_track, candidate, bpm_tolerance, **kwargs
                         )
+                        if edge_score > transition_compat:
+                            transition_compat = edge_score
+                            group_entry = candidate
                     transition_compat /= 100.0
                     compatibility = (
                         (1.0 - genre_weight) * transition_compat
@@ -563,7 +566,9 @@ class PlaylistStrategies:
                     if compatibility > best_compatibility:
                         best_compatibility = compatibility
                         best_next_genre = genre
+                        best_entry = group_entry
 
+            entry_track = best_entry
             if best_next_genre:
                 current_genre = best_next_genre
             else:
@@ -582,7 +587,7 @@ class PlaylistStrategies:
 
     @_reports_final_order
     def _sort_consistent(self,
-        tracks: list[Track], bpm_tolerance: float, **kwargs
+        tracks: list[Track], bpm_tolerance: float, *, start_track: Track | None = None, **kwargs
     ) -> list[Track]:
         """Keep transitions smooth by minimising BPM/Energy jumps while preferring harmonic compatibility."""
         cancel_check = kwargs.get("cancel_check")
@@ -610,7 +615,7 @@ class PlaylistStrategies:
             )
             return bpm_deviation + energy_deviation
 
-        current = min(remaining, key=_center_distance)
+        current = start_track if start_track is not None else min(remaining, key=_center_distance)
         playlist = [current]
         _report_order(playlist, kwargs)
         self.services._remove_track(remaining, current)
@@ -620,7 +625,7 @@ class PlaylistStrategies:
 
             def _transition_cost(candidate: Track) -> float:
                 bpm_delta, _ = effective_bpm_diff(
-                    getattr(candidate, "bpm", current.bpm), getattr(current, "bpm", 0.0)
+                    getattr(current, "bpm", 0.0), getattr(candidate, "bpm", current.bpm)
                 )
                 energy_delta = (
                     abs(
@@ -782,7 +787,7 @@ class PlaylistStrategies:
                 # Trend-Fortfuehrung: Kandidat setzt erkennbare Richtung fort
                 if abs(trend) >= 5.0:
                     cand_delta = candidate.energy - current.energy
-                    if (trend > 0) == (cand_delta > 0) and abs(cand_delta) <= 25:
+                    if trend * cand_delta > 0 and abs(cand_delta) <= 25:
                         score += 5.0
                 if genre_mixing and genre_weight > 0.0:
                     # Genre-Matrix wirkt kontinuierlich: bei Gewicht 0 ist Genre
@@ -813,7 +818,7 @@ class PlaylistStrategies:
             if best_next is None:
                 best_next = min(
                     unprocessed,
-                    key=lambda t: effective_bpm_diff(t.bpm, current.bpm)[0],
+                    key=lambda t: effective_bpm_diff(current.bpm, t.bpm)[0],
                 )
             final_playlist.append(best_next)
             _report_order(final_playlist, kwargs)

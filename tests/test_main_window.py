@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 from PyQt6.QtGui import QCloseEvent
-from PyQt6.QtWidgets import QMessageBox
+from PyQt6.QtWidgets import QLabel, QMessageBox, QProgressBar
 
 import main
 
@@ -55,7 +55,7 @@ def test_visible_navigation_and_progress_counts_are_german(qtbot, monkeypatch):
     tooltip = window.playlist_panel.restart_button.toolTip()
     length_tooltip = window.library_panel.playlist_length_box.toolTip()
 
-    assert "Zur Bibliothek zurück" in tooltip
+    assert "Playlist verwerfen und neu beginnen" in tooltip
     assert "Library" not in tooltip
     assert "Titel" in length_tooltip
     assert "Tracks" not in length_tooltip
@@ -83,10 +83,14 @@ def test_analytics_quality_report_is_german(qtbot):
         bpm_tolerance=2.0,
     )
 
-    visible_text = panel.text_edit.toPlainText()
-    assert "Playlist-Qualität" in visible_text
-    assert "Gesamtbewertungen" in visible_text
-    assert "Gesamtqualität" in visible_text
+    visible_text = " ".join(label.text() for label in panel.summary.findChildren(QLabel))
+    headings = [label.text() for label in panel.meters.findChildren(QLabel)]
+    assert any("Playlist-Qualität" in title for title in headings)
+    assert "Gesamtqualität" in headings
+    assert "Harmonischer Fluss" in headings
+    bars = panel.meters.findChildren(QProgressBar)
+    assert len(bars) == 4
+    assert all(bar.value() == 500 for bar in bars)
     assert "Durchschnittliche Harmonikbewertung" in visible_text
     assert "Anpassungen prüfen" in visible_text
     assert "Playlist Quality Analysis" not in visible_text
@@ -100,7 +104,7 @@ def test_analytics_quality_report_is_german(qtbot):
         panel.set_analytics(
             {"overall_score": score}, playlist=[], bpm_tolerance=2.0
         )
-        assert expected in panel.text_edit.toPlainText()
+        assert expected in panel._advice[0].text()
 
 
 def test_quality_panel_actions_reach_mainwindow_handlers(qtbot, monkeypatch):

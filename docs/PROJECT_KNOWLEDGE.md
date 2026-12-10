@@ -66,8 +66,9 @@ Weg zum aktuellen Code. Sie ist keine Produktabnahme.
   `PlaylistGenerationResult`; Kettenwahl, GUI, Preview und Export müssen die
   darin festgehaltenen Pläne gemeinsam verwenden. Die acht Strategien stehen
   in `playlist.STRATEGIES`, ihre Details im aktuellen Code.
-- Stems/Embeddings besitzen eigene Module unter `hpg_core/ai_models/`.
+- Embeddings besitzen eigene Module unter `hpg_core/ai_models/`.
   Ihre Existenz ist weder ein Auftrag für neue Läufe noch ein Qualitätsnachweis.
+  Die Stem-Trennung wurde am 08.12.2026 ausgebaut (kein belegter Nutzen).
 
 ## Erhaltene Nutzervertraege: Soll, kein Implementierungsbeweis
 

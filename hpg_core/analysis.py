@@ -20,7 +20,6 @@ from .caching import (
     cache_track,
     generate_cache_key,
     get_cached_track,
-    get_legacy_cached_core,
 )
 from .config import (
     SUPPORTED_AUDIO_EXTENSIONS,
@@ -288,6 +287,8 @@ def _validate_track_beatgrid(
     """Laedt bis zu drei getrennte Fenster und prueft deren reale Kickphase."""
     if diagnostics is not None:
         diagnostics["decode_failures"] = []
+    if 0.0 < duration < 1.0:
+        return BeatgridValidation("unverifiable", 0, -1.0)
     span = min(_BEATGRID_WINDOW_SECONDS, max(1.0, float(duration)))
     raw_offsets = (
         0.0,
@@ -1535,9 +1536,14 @@ def extract_bpm_from_tags(file_path: str) -> float | None:
         audio = mutagen.File(file_path, easy=True)
         if audio is not None:
             # easy=True normalisiert Tags auf lowercase-Keys
-            bpm_val = audio.get("bpm") or audio.get("tempo")
-            if bpm_val:
-                bpm = float(str(bpm_val[0]).strip())
+            for key in ("bpm", "tempo"):
+                bpm_val = audio.get(key)
+                if not bpm_val:
+                    continue
+                try:
+                    bpm = float(str(bpm_val[0]).strip())
+                except (TypeError, ValueError, IndexError):
+                    continue
                 if 20.0 < bpm < 300.0:  # Plausibilitaetscheck
                     return round(bpm, 2)
         # Fallback: mutagen ohne easy=True fuer nicht-standardisierte Tags
@@ -1546,8 +1552,11 @@ def extract_bpm_from_tags(file_path: str) -> float | None:
             for key in ("TBPM", "BPM", "bpm", "tempo"):
                 if key in audio_raw:
                     tag = audio_raw[key]
-                    raw_val = str(tag.text[0]) if hasattr(tag, "text") else str(tag)
-                    bpm = float(raw_val.strip())
+                    try:
+                        raw_val = str(tag.text[0]) if hasattr(tag, "text") else str(tag)
+                        bpm = float(raw_val.strip())
+                    except (TypeError, ValueError, IndexError):
+                        continue
                     if 20.0 < bpm < 300.0:
                         return round(bpm, 2)
     except Exception as e:
@@ -1939,24 +1948,23 @@ def analyze_structure_windows(
         if duration <= head_duration + 1.0:
             return head, coverage, True
 
-        def mark_unanalysed_tail():
-            """Mache dieselbe Coverage-Luecke fuer beide Tail-Fehlerpfade sichtbar."""
+        def unanalysed_section(start, end):
             seconds_bar = seconds_per_bar or (
                 (60.0 / bpm) * METER if bpm > 0 else 0.0
             )
-            head.sections.append(
-                TrackSection(
-                    label="unanalysed",
-                    start_time=min(head_duration, duration),
-                    end_time=duration,
-                    start_bar=(
-                        int(round(head_duration / seconds_bar)) if seconds_bar else 0
-                    ),
-                    end_bar=(
-                        int(round(duration / seconds_bar)) if seconds_bar else 0
-                    ),
-                    avg_energy=0.0,
-                )
+            return TrackSection(
+                label="unanalysed",
+                start_time=start,
+                end_time=end,
+                start_bar=int(round(start / seconds_bar)) if seconds_bar else 0,
+                end_bar=int(round(end / seconds_bar)) if seconds_bar else 0,
+                avg_energy=0.0,
+            )
+
+        def mark_unanalysed_tail():
+            head.sections.append(unanalysed_section(head_duration, duration))
+            seconds_bar = seconds_per_bar or (
+                (60.0 / bpm) * METER if bpm > 0 else 0.0
             )
             head.total_bars = (
                 int(duration / seconds_bar) if seconds_bar else head.total_bars
@@ -2039,7 +2047,7 @@ def analyze_structure_windows(
                 section,
                 tail_start,
                 bpm,
-                duration,
+                tail_end,
                 seconds_per_bar=seconds_per_bar,
             )
             for section in tail.sections
@@ -2055,20 +2063,10 @@ def analyze_structure_windows(
 
         merged_sections = head_sections
         if tail_start > head_duration + 1.0:
-            seconds_bar = seconds_per_bar or ((60.0 / bpm) * METER if bpm > 0 else 0.0)
-            merged_sections.append(
-                TrackSection(
-                    label="unanalysed",
-                    # Dieselben ungerundeten Grenzen wie die Nachbarsektionen:
-                    # Aufrunden erzeugt sonst eine Überlappung im Cachevertrag.
-                    start_time=min(head_duration, duration),
-                    end_time=min(tail_start, duration),
-                    start_bar=int(round(head_duration / seconds_bar)) if seconds_bar else 0,
-                    end_bar=int(round(tail_start / seconds_bar)) if seconds_bar else 0,
-                    avg_energy=0.0,
-                )
-            )
+            merged_sections.append(unanalysed_section(head_duration, tail_start))
         merged_sections.extend(shifted_tail)
+        if tail_end < duration - 1.0:
+            merged_sections.append(unanalysed_section(tail_end, duration))
         total_bars = int(
             duration / (seconds_per_bar or ((60.0 / bpm) * METER))
         ) if bpm > 0 else 0
@@ -3712,8 +3710,7 @@ def _preserve_repair_features(track):
     try:
         return dict(path=os.path.normcase(os.path.abspath(track.filePath)),
                     identity=source_identity(Path(track.filePath)),
-                    values={name: deepcopy(getattr(track, name))
-                            for name in ('stem_analysis', 'embedding_analysis')})
+                    values={'embedding_analysis': deepcopy(track.embedding_analysis)})
     except (OSError, TypeError, ValueError):
         return None
 
@@ -3722,7 +3719,7 @@ def _finalize_analyzed_track(track, *, cache_key, cache_policy,
                             analysis_degraded, anchor_decision, preserved_features=None):
     """Ein Abschlussvertrag für beide Analysepfade."""
     from .analysis_pipeline import finalize_track
-    from .ai_models import deep_feature_runtime
+    from .ai_models import deep_features
     if preserved_features is not None:
         from copy import deepcopy
         from pathlib import Path
@@ -3742,7 +3739,7 @@ def _finalize_analyzed_track(track, *, cache_key, cache_policy,
         track, cache_policy=cache_policy, cache_key=cache_key,
         analysis_degraded=analysis_degraded,
         anchor_transient=anchor_decision["neural"]["transient"],
-        attach_features=deep_feature_runtime.attach,
+        attach_features=deep_features.attach,
         transient_failure=cue_service.transient_failure,
         persist=_persist_analysis_result, logger=logger,
     )
@@ -3847,15 +3844,18 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
                 Path(caching.CACHE_FILE).resolve().as_uri() + "?mode=ro", uri=True)
             try:
                 row = connection.execute(
-                    "SELECT data FROM cache WHERE key = ? AND version = ?",
+                    "SELECT filepath, data FROM cache WHERE key = ? AND version = ?",
                     (cache_key, caching.CACHE_VERSION),
                 ).fetchone()
             finally:
                 connection.close()
             if row is None:
                 return None
-            track = caching.dict_to_track(json.loads(row[0]))
-            if (generate_cache_key(file_path, track.rekordbox_signature) != cache_key
+            stored_path, data_json = row
+            track = caching.dict_to_track(json.loads(data_json))
+            if (track.filePath != stored_path
+                    or caching.cache_path_identity(stored_path) != caching.cache_path_identity(file_path)
+                    or generate_cache_key(file_path, track.rekordbox_signature) != cache_key
                     or track.analysis_mode not in VALID_ANALYSIS_MODES
                     or needs_refiner_repair(track.native_beat_analysis)):
                 return None
@@ -3866,14 +3866,9 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
             return None
 
     cached_track = None
-    migrated_core = False
     if cache_policy == "reuse":
         try:
             cached_track = get_cached_track(cache_key, file_path=file_path)
-            if cached_track is None:
-                source_signature = rekordbox_signature.rsplit('|neural:', 1)[0]
-                cached_track = get_legacy_cached_core(file_path, source_signature, neural_identity)
-                migrated_core = cached_track is not None
         except Exception as error:
             logger.warning("Cache-Lesefehler; Track wird neu analysiert: %s", error)
             cached_track = None
@@ -3883,16 +3878,13 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
     if cached_track is not None and needs_refiner_repair(cached_track.native_beat_analysis):
         preserved_features = _preserve_repair_features(cached_track)
         cached_track = None
-        migrated_core = False
         logger.info('Alte native Refinerablehnung wird einmal gezielt neu analysiert: %s',
                     os.path.basename(file_path))
 
     if cached_track:
         cached_mode = getattr(cached_track, "analysis_mode", None)
         if cached_mode in VALID_ANALYSIS_MODES:
-            if migrated_core and not cache_track(cache_key, cached_track):
-                logger.warning('Migrierte Kernanalyse konnte nicht gespeichert werden: %s', os.path.basename(file_path))
-            from .ai_models.deep_feature_runtime import attach as attach_deep_features
+            from .ai_models.deep_features import attach as attach_deep_features
             from .ai_models.deep_features import needs_refresh as deep_features_need_refresh
             if refresh_cached_features and deep_features_need_refresh(cached_track):
                 # Playlist-Erstellung liest gespeicherte Ergebnisse. Fehlende

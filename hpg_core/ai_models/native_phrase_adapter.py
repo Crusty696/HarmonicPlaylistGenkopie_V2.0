@@ -366,7 +366,8 @@ def _analyze_track_phrases(path, *, bpm, duration, first_downbeat, grid_usable,
         validate_snapshot(snapshot, duration=duration, grid_verified=grid_usable,
                           usage_blocked=usage_blocked)
     except ValueError:
-        snapshot.update(status='unavailable', reason='invalid_native_snapshot', phrases=[], input_grid={})
+        snapshot.update(status='unavailable', reason='invalid_native_snapshot',
+                        phrases=[], input_grid={}, reader_backend=None)
     return snapshot
 
 

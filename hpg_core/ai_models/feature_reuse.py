@@ -30,43 +30,24 @@ def load(track, fingerprint):
     project = Path(__file__).resolve().parents[2]
     # Der Fingerprint und die explizite Wiederverwendung binden denselben
     # vollständigen Produzentensatz, unabhängig vom gewählten Decoderpfad.
-    from .deep_features import (PRODUCER_FILES_BY_KIND, _empty,
+    from .deep_features import (PRODUCER_FILES_BY_KIND,
                                 source_duration_tolerance, validate)
-    if type(fingerprint) is str:
-        fingerprints = {'stems': fingerprint, 'embedding': fingerprint}
-    elif type(fingerprint) is dict and set(fingerprint) == {'stems', 'embedding'}:
-        fingerprints = fingerprint
-    else:
+    if type(fingerprint) is not str:
         raise ValueError('Invalid feature fingerprint contract')
-    invalid = set()
     code_hashes = report.get('code_sha256')
-    if type(code_hashes) is not dict:
-        invalid.update(('stems', 'embedding'))
-    else:
-        for kind, files in PRODUCER_FILES_BY_KIND.items():
-            for name in files:
-                saved = code_hashes.get(name.replace('/', '\\'), code_hashes.get(name))
-                if saved != digest(project / name):
-                    invalid.add(kind)
+    stale_code = type(code_hashes) is not dict or any(
+        code_hashes.get(name.replace('/', '\\'), code_hashes.get(name)) != digest(project / name)
+        for name in PRODUCER_FILES_BY_KIND['embedding'])
     for snapshot in root.glob('track-*.json'):
         data = json.loads(snapshot.read_text(encoding='utf-8'))
         if Path(data['filePath']).resolve() != path:
             continue
-        result = {}
-        for kind, field in (('stems', 'stem_analysis'), ('embedding', 'embedding_analysis')):
-            value = data[field]
-            validate(value, kind=kind, duration=track.duration,
-                     duration_tolerance=source_duration_tolerance(path))
-            expected_version = 5 if kind == 'embedding' else 3
-            if value.get('status') == 'ok' and value.get('version') != expected_version:
-                raise ValueError('Feature snapshot lacks reader provenance')
-            if (kind in invalid or value.get('status') != 'ok'
-                    or value['fingerprint'] != fingerprints[kind]):
-                result[field] = _empty(kind, track.duration, fingerprints[kind],
-                                       'unavailable', 'stale_feature_producer')
-            else:
-                result[field] = value
-        if all(value.get('reason') == 'stale_feature_producer' for value in result.values()):
+        value = data['embedding_analysis']
+        validate(value, kind='embedding', duration=track.duration,
+                 duration_tolerance=source_duration_tolerance(path))
+        if value.get('status') == 'ok' and value.get('version') != 5:
+            raise ValueError('Feature snapshot lacks reader provenance')
+        if stale_code or value.get('status') != 'ok' or value['fingerprint'] != fingerprint:
             raise ValueError('No feature snapshot matches current producers')
-        return result
+        return {'embedding_analysis': value}
     raise ValueError('Feature reuse snapshot missing')

@@ -200,3 +200,81 @@ def test_slow_dead_end_yields_to_sibling_before_stall_timeout(monkeypatch):
                                             render_audio=False, preferred=tracks)
     assert [t.fileName for t in result.tracks] == ['0', '2', '3']
     assert 45 <= len(probes) < 90
+
+
+def test_slow_start_yields_to_another_start_before_stall_timeout(monkeypatch):
+    tracks = [Track(f"{i}.wav", str(i), bpm=126.) for i in range(50)]
+    clock = [0.]
+    audible_edges = {(1, 2), (2, 3)}
+
+    def rank(pair, *args):
+        edge = tuple(int(item.track.fileName) for item in pair)
+        candidates = (SimpleNamespace(key=edge),) if edge[0] == 0 or edge in audible_edges else ()
+        return (candidates,), ({},), 0
+
+    def build(**kwargs):
+        sequence = [item.track for item in kwargs['occurrences']]
+        candidates = [candidate for (candidate,) in kwargs['ranked_boundaries'][0]]
+        return SimpleNamespace(
+            tracks=sequence,
+            recommendations=[SimpleNamespace(plan=candidate.key, compatibility_score=80)
+                             for candidate in candidates],
+            path_stats=SimpleNamespace(planned=len(candidates)),
+        )
+
+    def verify_audio(render, clip, plan, first, second):
+        clock[0] += 4.
+        return plan in audible_edges
+
+    monkeypatch.setattr(verified, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(verified, '_rank_fixed_boundaries', rank)
+    monkeypatch.setattr(verified, '_build_generation_result', build)
+    monkeypatch.setattr(verified, '_candidate_link_consistent', lambda *args: True)
+    monkeypatch.setattr(verified, '_render_session', lambda *_: nullcontext())
+    monkeypatch.setattr(verified, '_renders_audibly', verify_audio)
+    monkeypatch.setattr(verified, 'calculate_compatibility', lambda *args, **kwargs: 80)
+
+    result = verified.generate_verified_set(tracks, 3, 2., {}, {}, None, preferred=tracks)
+
+    assert result.tracks == tracks[1:4]
+    assert clock[0] < verified.MAX_SEARCH_SECONDS
+
+
+@pytest.mark.parametrize('alternate_passes, expected', [(True, 'acb'), (False, 'abc')])
+def test_rejected_audio_yields_to_another_target_and_keeps_later_mixpoints(
+        monkeypatch, alternate_passes, expected):
+    tracks = [Track(f"{name}.wav", name, bpm=126.) for name in 'abc']
+    edges = {'ab': ('ab-first', 'ab-second', 'ab-later'), 'ac': ('ac',), 'bc': ('bc',), 'cb': ('cb',)}
+    probed = []
+
+    def rank(pair, *args):
+        edge = ''.join(item.track.fileName for item in pair)
+        candidates = tuple(SimpleNamespace(key=key) for key in edges.get(edge, ()))
+        return (candidates,), ({},), 0
+
+    def build(**kwargs):
+        sequence = [item.track for item in kwargs['occurrences']]
+        candidates = [candidate for (candidate,) in kwargs['ranked_boundaries'][0]]
+        return SimpleNamespace(
+            tracks=sequence,
+            recommendations=[SimpleNamespace(plan=candidate.key, compatibility_score=80)
+                             for candidate in candidates],
+            path_stats=SimpleNamespace(planned=len(candidates)),
+        )
+
+    def verify_audio(render, clip, plan, first, second):
+        probed.append(plan)
+        return plan not in ('ab-first', 'ab-second') and (plan != 'ac' or alternate_passes)
+
+    monkeypatch.setattr(verified, '_rank_fixed_boundaries', rank)
+    monkeypatch.setattr(verified, '_build_generation_result', build)
+    monkeypatch.setattr(verified, '_candidate_link_consistent', lambda *args: True)
+    monkeypatch.setattr(verified, '_render_session', lambda *_: nullcontext())
+    monkeypatch.setattr(verified, '_renders_audibly', verify_audio)
+    monkeypatch.setattr(verified, 'calculate_compatibility', lambda *args, **kwargs: 80)
+
+    result = verified.generate_verified_set(tracks, 3, 2., {}, {}, None, preferred=tracks)
+
+    assert ''.join(track.fileName for track in result.tracks) == expected
+    assert probed == (['ab-first', 'ab-second', 'ac', 'cb'] if alternate_passes else
+                      ['ab-first', 'ab-second', 'ac', 'ab-later', 'bc'])

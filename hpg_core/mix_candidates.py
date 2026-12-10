@@ -232,6 +232,12 @@ def _phrase_at(phrases: list[dict], t: float) -> dict | None:
     return None
 
 
+def _pssi_mood_at(phrases: list[dict], t: float) -> int | None:
+    phrase = _phrase_at(phrases, t)
+    mood = phrase.get("mood") if phrase else None
+    return int(mood) if mood is not None else None
+
+
 def _native_phrase_grid(phrases: list[dict] | None) -> list[float] | None:
     """Return validated native phrase boundaries; ``None`` means fail closed.
 
@@ -708,7 +714,7 @@ def build_track_candidates(file_path: str, *, bpm: float, duration: float, first
         measure_candidate_window(file_path, cand, bpm=bpm, first_downbeat=first_downbeat,
                                  downbeat_confidence=downbeat_confidence, grid_sec=grid_sec,
                                  duration=duration, sections=sections,
-                                 pssi_mood=int(phrases[0]["mood"]) if phrases else None,
+                                 pssi_mood=_pssi_mood_at(phrases or [], cand.t),
                                  native_grid_verified=native_grid_verified)
         sek = _section_at(sections, cand.t)
         # Coverage: die `unanalysed`-Sektionen SIND die Luecken aus

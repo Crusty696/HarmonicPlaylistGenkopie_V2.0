@@ -28,13 +28,12 @@ def test_scoring_cache_trennt_pfadgleiche_trackinstanzen():
     second.camelotCode = "2A"
     assert first.track_id == second.track_id
 
-    previous_cache = pl._COMPAT_CACHE
-    pl._COMPAT_CACHE = {}
+    cache_token = pl._COMPAT_CACHE.set({})
     try:
         first_score = pl.calculate_compatibility(first, target, 3.0)
         second_score = pl.calculate_compatibility(second, target, 3.0)
     finally:
-        pl._COMPAT_CACHE = previous_cache
+        pl._COMPAT_CACHE.reset(cache_token)
 
     assert first_score == 100
     assert second_score == pl._calculate_compatibility_inner(second, target, 3.0)

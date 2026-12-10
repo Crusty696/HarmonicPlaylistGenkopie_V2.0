@@ -512,19 +512,15 @@ def track_to_dict(track: Track) -> dict:
 def _invalidate_stale_features(d: dict) -> None:
     from .ai_models.deep_features import _empty, config_fingerprint
     try:
-        feature_fingerprints = config_fingerprint()
+        feature_fingerprint = config_fingerprint()['embedding']
     except Exception:
-        feature_fingerprints = {}
-    for kind, field_name in (('stems', 'stem_analysis'),
-                             ('embedding', 'embedding_analysis')):
-        snapshot = d[field_name]
-        feature_fingerprint = feature_fingerprints.get(kind)
-        expected_version = 5 if kind == 'embedding' else 3
-        if (snapshot.get('status') == 'ok'
-                and (snapshot.get('version') != expected_version or feature_fingerprint is None
-                     or snapshot.get('fingerprint') != feature_fingerprint)):
-            d[field_name] = _empty(kind, d['duration'],
-                feature_fingerprint or '0'*64, 'unavailable', 'stale_feature_producer')
+        feature_fingerprint = None
+    snapshot = d['embedding_analysis']
+    if (snapshot.get('status') == 'ok'
+            and (snapshot.get('version') != 5 or feature_fingerprint is None
+                 or snapshot.get('fingerprint') != feature_fingerprint)):
+        d['embedding_analysis'] = _empty('embedding', d['duration'],
+            feature_fingerprint or '0'*64, 'unavailable', 'stale_feature_producer')
 
 
 def dict_to_track(d: dict, *, check_feature_producer: bool = True) -> Track:
@@ -608,6 +604,10 @@ def init_cache() -> None:
             conn.close()
 
 
+def cache_path_identity(file_path: str) -> str:
+    return os.path.normcase(os.path.abspath(os.path.normpath(str(file_path))))
+
+
 def generate_cache_key(file_path: str, source_signature: str = "") -> str | None:
     """Generiert einen stabilen Key aus Pfad und mehreren Dateizeitstempeln."""
     if not file_path:
@@ -615,7 +615,7 @@ def generate_cache_key(file_path: str, source_signature: str = "") -> str | None
     # normpath: QFileDialog liefert D:/pfad, os.walk D:\pfad -- ohne
     # Normalisierung entstehen doppelte Cache-Eintraege und die GUI
     # verfehlt vorhandene Analysen (Cache-Miss trotz identischer Datei)
-    identifier = os.path.normcase(os.path.abspath(os.path.normpath(str(file_path))))
+    identifier = cache_path_identity(file_path)
     try:
         stat = os.stat(identifier)
         key = (
@@ -652,15 +652,18 @@ def get_cached_track(cache_key: str, file_path: str = None) -> Track | None:
             conn.commit()
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT data FROM cache WHERE key = ? AND version = ?",
+                "SELECT filepath, data FROM cache WHERE key = ? AND version = ?",
                 (cache_key, CACHE_VERSION),
             )
             row = cursor.fetchone()
 
             if row:
+                stored_path, data_json = row
                 try:
-                    data_dict = json.loads(row[0])
+                    data_dict = json.loads(data_json)
                     track = dict_to_track(data_dict)
+                    if track.filePath != stored_path:
+                        raise CacheValidationError("Cache-Zeile enthaelt widerspruechliche Dateipfade")
                 except (
                     json.JSONDecodeError,
                     CacheValidationError,
@@ -668,12 +671,14 @@ def get_cached_track(cache_key: str, file_path: str = None) -> Track | None:
                     ValueError,
                     OverflowError,
                 ) as error:
-                    _quarantine_cache_row_on_connection(conn, cache_key, row[0], error)
+                    _quarantine_cache_row_on_connection(conn, cache_key, data_json, error)
                     logger.warning("Ungueltiger Cache-Record %s quarantinisiert: %s", cache_key, error)
                     return None
 
                 # Validate cache key against physical file changes
                 if file_path:
+                    if cache_path_identity(stored_path) != cache_path_identity(file_path):
+                        return None
                     expected_key = generate_cache_key(
                         file_path, track.rekordbox_signature
                     )
@@ -693,51 +698,6 @@ def get_cached_track(cache_key: str, file_path: str = None) -> Track | None:
         # unsichtbar, User merkte nur "ploetzlich langsam".
         logger.warning(f"SQLite cache read error (Track wird neu analysiert): {e}")
         return None
-    finally:
-        if conn is not None:
-            conn.close()
-    return None
-
-
-def get_legacy_cached_core(file_path: str, rekordbox_signature: str, core_identity: str) -> Track | None:
-    """Liest nachweislich kompatible Altanalysen; schreibt keine Cache-Zeile um."""
-    from types import SimpleNamespace
-    from .ai_models import cue_service
-
-    if not os.path.isfile(file_path) or core_identity != cue_service.core_fingerprint():
-        return None
-    # Derselbe normalisierte Quellvertrag wie beim direkten Lookup; filepath
-    # kann aus QFileDialog oder os.walk unterschiedlich geschrieben sein.
-    source_prefix = generate_cache_key(file_path) + '-source-'
-    conn = None
-    try:
-        with file_lock(LOCK_FILE, timeout=CACHE_LOCK_TIMEOUT):
-            conn = _connect_cache()
-            rows = conn.execute(
-                'SELECT key, data FROM cache WHERE version = ? AND substr(key, 1, ?) = ? '
-                'ORDER BY rowid DESC LIMIT 32', (CACHE_VERSION, len(source_prefix), source_prefix)
-            ).fetchall()
-        for old_key, raw in rows:
-            try:
-                # Vor dict_to_track prüfen: diese Funktion entwertet veraltete
-                # Zusatzmerkmale und würde deren historische Identität verlieren.
-                payload = validate_track_dict(json.loads(raw))
-                old_signature = payload['rekordbox_signature']
-                if os.path.normcase(os.path.abspath(payload['filePath'])) != os.path.normcase(os.path.abspath(file_path)):
-                    continue
-                if generate_cache_key(file_path, old_signature) != old_key:
-                    continue
-                if not cue_service.legacy_core_matches(SimpleNamespace(**payload), rekordbox_signature):
-                    continue
-                payload['rekordbox_signature'] = f'{rekordbox_signature}|neural:{core_identity}'
-                payload['neural_analysis']['fingerprint'] = core_identity
-                track = dict_to_track(payload)
-                if generate_cache_key(file_path, old_signature) == old_key:
-                    return track
-            except (ValueError, TypeError, KeyError, OverflowError):
-                continue
-    except (sqlite3.DatabaseError, OSError, TimeoutError) as error:
-        logger.warning('Historische Kernanalyse nicht wiederverwendbar: %s', error)
     finally:
         if conn is not None:
             conn.close()

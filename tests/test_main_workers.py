@@ -72,7 +72,8 @@ def test_timeline_panel_zeigt_planstatus_overlap_und_praezision(qtbot):
   text = panel.text_edit.toPlainText()
   assert "01:00.00" in text
   assert "12.35s" in text
-  assert "NICHT GEPLANT" in text
+  assert "Blende danach" in text
+  assert "nicht geplant" in text
   assert "Titel" in text
   assert "Track" not in text
   assert "—" in text
@@ -2165,12 +2166,13 @@ def test_shortcuts_use_window_scoped_ctrl_navigation(qtbot, monkeypatch):
     for shortcut in window.findChildren(QShortcut)
   }
 
-  assert all(f"Ctrl+{index}" in shortcuts for index in range(1, 6))
+  assert all(f"Ctrl+{index}" in shortcuts for index in range(1, 5))
+  assert "Ctrl+5" not in shortcuts
   assert all(f"{index}" not in shortcuts for index in range(1, 6))
   assert all(
     shortcuts[f"Ctrl+{index}"]
     == main.Qt.ShortcutContext.WindowShortcut
-    for index in range(1, 6)
+    for index in range(1, 5)
   )
 
 
@@ -3048,8 +3050,18 @@ def test_dependency_warning_uses_normal_german_accents(qtbot, monkeypatch):
   )
   tooltip = window.status_bar.toolTip()
   assert "über eine SciPy-Alternative" in tooltip
-  assert "nicht ergänzt" in tooltip
-  assert "verfügbar" in tooltip
+  assert "Der echte Dynamik-Kompressor ist inaktiv" in tooltip
+
+
+def test_offline_ai_server_alone_gives_no_warning(qtbot, monkeypatch):
+  """Die KI-Metadaten sind abgeschaltet; ein offener KI-Server ist keine Einschränkung."""
+  window = _window(qtbot, monkeypatch)
+  window.status_bar.set_status("Bereit")
+
+  window._on_dependencies_checked(True, False, False, "Ollama")
+
+  assert window.status_bar.status_label.text() == "Bereit"
+  assert window.status_bar.toolTip() == ""
 
 
 # --- Rekordbox-Abdeckung nach dem Lauf --------------------------------------
@@ -3386,12 +3398,16 @@ def test_mix_tips_panel_zeigt_kandidatentabelle_und_sendet_wahl(qtbot):
   assert 0 in panel._kandidaten_tabellen
   tabelle = panel._kandidaten_tabellen[0]
   assert tabelle.rowCount() == 2 and tabelle.columnCount() == len(panel.KANDIDATEN_SPALTEN)
-  assert [tabelle.item(0, c).text() for c in range(3)] == ["1", "164.6 s", "82.3 s"]
+  assert [tabelle.item(0, c).text() for c in range(3)] == ["1 ✓", "164.6 s", "82.3 s"]
   assert tabelle.item(0, 7).text().startswith("Harmonie stark")      # Begruendung sichtbar
   assert [r.row() for r in tabelle.selectionModel().selectedRows()] == [0]   # aktive Zeile
   empfangen = []
   panel.candidate_chosen.connect(lambda i, r: empfangen.append((i, r)))
   tabelle.selectRow(1)
+  assert empfangen == []
+  button = panel._candidate_buttons[0]
+  assert button.isEnabled()
+  button.click()
   assert empfangen == [(0, 2)]
 
 
@@ -4147,7 +4163,8 @@ def test_app_bpm_default_ist_zwei(qtbot, monkeypatch):
   assert window.library_panel.playlist_length_box.value() == 0
   assert window.library_panel.playlist_length_box.specialValueText() == "Alle"
   assert window.library_panel.bpm_tolerance_slider.value() == 2
-  assert window.library_panel.bpm_value_label.text() == "\u00b12"
+  assert window.library_panel.bpm_tolerance_slider._presets[2].text() == "±2"
+  assert window.library_panel.bpm_tolerance_slider._presets[2].isChecked()
   assert window.library_panel.get_current_settings()["bpm_tolerance"] == 2.0
   assert window.playlist_panel.bpm_tolerance == 2.0
 
@@ -4594,16 +4611,12 @@ def test_gui_settings_stellt_alias_kanonisch_wieder_her(qtbot, monkeypatch):
   assert window.current_playlist_mode == "Harmonic Flow"
 
 
-def test_genre_regler_tooltip_beschreibt_getrennte_wirkungen(qtbot):
+def test_genre_regler_verwendet_abgenommenen_tooltip(qtbot):
+  from hpg_core.ui.info_tip import tooltip_html
+
   widget = main.AdvancedParametersWidget()
   qtbot.addWidget(widget)
-
-  tooltip = widget.genre_weight.toolTip()
-
-  assert "Genre-Priorität in der Sortierung" in tooltip
-  assert "lokale Übergangskandidatenscore" in tooltip
-  assert "komplett ignoriert" not in tooltip
-  assert "wichtigster Faktor" not in tooltip
+  assert widget.genre_weight.toolTip() == tooltip_html("genre_weight")
 
 
 def test_gui_settings_klemmt_alte_bpm_toleranz_auf_paarvertrag(qtbot, monkeypatch):
@@ -4747,6 +4760,7 @@ def test_planlose_empfehlung_bleibt_ungeplant_und_score_null(qtbot, monkeypatch)
   score_item = panel.table.item(1, 14)
   assert score_item.data(main.Qt.ItemDataRole.UserRole) == 0.0
   assert "Kein Übergang:" in score_item.text()
+  assert score_item.data(main.TransitionScoreDelegate.PREVIEW_ROLE) is False
 
   wheel = main.CamelotWheelWidget()
   qtbot.addWidget(wheel)
@@ -4758,7 +4772,7 @@ def test_planlose_empfehlung_bleibt_ungeplant_und_score_null(qtbot, monkeypatch)
   tips = main.MixTipsPanel()
   qtbot.addWidget(tips)
   tips.set_recommendations([rec])
-  labels = [label.text() for label in tips.layout().itemAt(0).widget().findChildren(main.QLabel)]
+  labels = [label.text() for label in tips.container.findChildren(main.QLabel)]
   assert any("Kein Übergang:" in text for text in labels)
   tips.setup_transition_previews([rec])
   preview = tips._preview_buttons[0]
@@ -4807,10 +4821,16 @@ def test_mix_tips_ordnet_geplante_und_ungeplante_paare_nach_playlist(qtbot):
 
   erster_eintrag = panel.container_layout.itemAt(0).widget()
   zweite_karte = panel.container_layout.itemAt(1).widget()
-  assert isinstance(erster_eintrag, main.QLabel)
-  assert "start.wav" in erster_eintrag.text()
-  assert rec.from_track.fileName in erster_eintrag.text()
-  assert "Kein Übergang:" in erster_eintrag.text()
+  assert panel.selected_transition() == 0
+  assert not erster_eintrag.isHidden()
+  assert zweite_karte.isHidden()
+  text = "\n".join(label.text() for label in erster_eintrag.findChildren(main.QLabel))
+  assert "start.wav" in text
+  assert rec.from_track.fileName in text
+  assert "Kein Übergang:" in text
+  panel.select_transition(1)
+  assert erster_eintrag.isHidden()
+  assert not zweite_karte.isHidden()
   assert not isinstance(zweite_karte, main.QLabel)
   assert 1 in panel._preview_buttons
   assert panel._preview_buttons[1].parent() is zweite_karte
@@ -4818,6 +4838,8 @@ def test_mix_tips_ordnet_geplante_und_ungeplante_paare_nach_playlist(qtbot):
   empfangen = []
   panel.candidate_chosen.connect(lambda index, rang: empfangen.append((index, rang)))
   panel._kandidaten_tabellen[1].selectRow(1)
+  assert empfangen == []
+  panel._candidate_buttons[1].click()
   assert empfangen == [(1, 2)]
 
 
@@ -5091,3 +5113,20 @@ def test_reorder_setzt_mixpunkt_spalten_aus_neuen_empfehlungen(qtbot, monkeypatc
   panel._update_table_after_reorder()
   assert panel.transition_recommendations == [rec2]
   assert panel.table.item(1, 10).text().startswith("01:49") and panel.table.item(0, 11).text().startswith("03:39")
+
+
+def test_windll_bootstrap_survives_any_oserror(monkeypatch):
+  """Fehlt oder klemmt die System-Runtime, startet die App trotzdem mit Qts Kopie."""
+  import sys
+  import types
+
+  source = (__import__("pathlib").Path(main.__file__).read_text(encoding="utf-8")).replace("\r\n", "\n")
+  start = source.index("if sys.platform == \"win32\" and not getattr(sys, \"frozen\", False):")
+  end = source.index("from PyQt6.QtWidgets import (", start)
+  block = source[start:end]
+  for error in (FileNotFoundError("msvcp140.dll"), OSError(193, "kein gueltiges Win32-Programm")):
+    fake_ctypes = types.SimpleNamespace(
+      WinDLL=lambda *args, _error=error, **kwargs: (_ for _ in ()).throw(_error))
+    monkeypatch.setitem(sys.modules, "ctypes", fake_ctypes)
+    monkeypatch.setattr(sys, "platform", "win32")
+    exec(compile(block, "main_bootstrap", "exec"), {"sys": sys})

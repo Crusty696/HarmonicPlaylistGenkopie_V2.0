@@ -234,17 +234,12 @@ def test_lautheit_regler_schreibt_kandidaten_gewicht(qtbot, monkeypatch, tmp_pat
   assert daten[CANONICAL_GENRES[0]]["kandidaten_loudness_weight"] == pytest.approx(0.20)
 
 
-def test_bpm_tooltip_beschreibt_transitionplan_gate_statt_nachbar_garantie(qtbot):
+def test_bpm_tooltip_verwendet_abgenommenen_text(qtbot):
+  from hpg_core.ui.info_tip import tooltip_html
+
   panel = main.LibraryPanel()
   qtbot.addWidget(panel)
-
-  tooltip = panel.bpm_tolerance_slider.toolTip()
-
-  assert "Übergangsplan" in tooltip
-  assert "Halb-/Doppeltempo" in tooltip
-  assert "garantiert nicht" in tooltip
-  assert "nicht geplant" in tooltip
-  assert "nicht gerendert" in tooltip
+  assert panel.bpm_tolerance_slider.toolTip() == tooltip_html("bpm_tolerance")
 
 
 def test_kandidaten_toleranzbasis_zeigt_initial_sofort_hoertest_overrides_sortiert(
@@ -265,7 +260,7 @@ def test_kandidaten_toleranzbasis_zeigt_initial_sofort_hoertest_overrides_sortie
   widget = main.AdvancedParametersWidget()
   qtbot.addWidget(widget)
 
-  assert widget.transition_weight_group.title() == "Editierbare Kandidaten-Toleranzbasis"
+  assert widget.transition_weight_group.title() == "Was zählt bei den Mixpunkten?"
   status = widget.transition_weight_status.text()
   assert "nächsten Lauf" in status
   assert "Psytrance, Techno" in status
@@ -295,20 +290,21 @@ def test_speichern_und_reset_zeigen_den_gleichen_override_hinweis(
   assert "Kandidaten-Toleranzbasis" in widget.transition_weight_status.text()
   assert "wirkt dort nicht" in widget.transition_weight_status.text()
 
-def test_advanced_tooltips_use_correct_german_accents(qtbot, monkeypatch, tmp_path):
+def test_advanced_tooltips_verwenden_abgenommene_texte(qtbot, monkeypatch, tmp_path):
+  from hpg_core.ui.info_tip import tooltip_html
+
   monkeypatch.setenv("HPG_TOLERANCES_FILE", str(tmp_path / "leer.json"))
   widget = main.AdvancedParametersWidget()
   qtbot.addWidget(widget)
 
-  assert "Intensität" in widget.energy_group.toolTip()
-  assert "wählt automatisch" in widget.energy_direction.toolTip()
-  assert "Höhepunkt" in widget.peak_position_slider.toolTip()
+  for key, control in (
+    ("energy_direction", widget.energy_direction),
+    ("peak_position", widget.peak_position_slider),
+    ("harmonic_strictness", widget.harmonic_strictness),
+    ("genre_mixing", widget.genre_mixing),
+  ):
+    assert control.toolTip() == tooltip_html(key)
   assert widget.ai_status_label.text() == "KI deaktiviert (deterministischer Kernlauf)"
   assert "verfügbare Textmodelle" in widget.ai_refresh_btn.toolTip()
-  assert "Kompatibilität" in widget.harmonic_strictness.toolTip()
-  assert "größere Tonart-Sprünge" in widget.harmonic_strictness.toolTip()
-  assert "Genre-Ähnlichkeit" in widget.genre_mixing.toolTip()
-  assert "Änderungen wirken ab dem" in widget.transition_weight_group.toolTip()
-  assert "Anschlägen" in widget.transition_weight_sliders["kandidaten_groove_weight"].toolTip()
-  assert "Kontinuität" in widget.transition_weight_sliders["kandidaten_bass_weight"].toolTip()
-  assert "Ähnlichkeit von Mitten und Höhen" in widget.transition_weight_sliders["kandidaten_timbre_weight"].toolTip()
+  assert widget.provider_group.isHidden()
+  assert widget.get_parameters()["ai_enabled"] is False

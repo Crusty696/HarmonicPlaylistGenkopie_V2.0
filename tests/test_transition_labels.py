@@ -63,3 +63,8 @@ def test_table_initial_and_reorder_keep_reason_and_unknown(qtbot, monkeypatch):
         assert reason in panel.table.item(1, 14).toolTip()
         assert 'unbekannt' in panel.table.item(1, 13).text()
         assert 'Vorschlag' in panel.table.item(1, 10).text()
+
+
+def test_lowest_texture_band_is_distinct_from_the_band_above():
+    assert get_texture_label(0.30) == 'Klangfarbe: unterschiedlich'
+    assert get_texture_label(0.10) == 'Klangfarbe: sehr unterschiedlich'

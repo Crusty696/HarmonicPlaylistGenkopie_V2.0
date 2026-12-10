@@ -159,12 +159,14 @@ def test_verified_candidate_saves_only_after_render(qtbot, monkeypatch, tmp_path
     table = window.mix_tips_panel._kandidaten_tabellen[0]
     target_row = next(row for row, c in enumerate(boundary.snapshots) if c.key == candidate.key)
     table.selectRow(target_row)
+    assert not entered.is_set()
+    window.mix_tips_panel._candidate_buttons[0].click()
     replacement = make_set(tracks["C"], tracks["X"]) if outcome == "stale" else original
     try:
         qtbot.waitUntil(entered.is_set)
         persist.assert_not_called()
         assert window.current_generation_result is original
-        assert table.selectedItems()[0].text() == str(boundary.selected.rang)
+        assert table.selectedItems()[0].text() == f"{boundary.selected.rang} ✓"
         if outcome == "cancel":
             window.cancel_analysis()
         if outcome == "stale":

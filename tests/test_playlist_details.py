@@ -69,16 +69,27 @@ def test_veroeffentlichung_erhaelt_ansicht_und_konkretes_vorkommen(qtbot, monkey
     assert replacement.table.item(0, 1).data(main.Qt.ItemDataRole.UserRole) == result.occurrences[1].occurrence_id
 
 
-def test_bibliothek_expertenparameter_bleiben_erreichbar_ohne_fensterwachstum(qtbot):
-    panel = main.LibraryPanel()
-    qtbot.addWidget(panel)
-    panel.resize(1000, 650)
-    panel.show()
-    assert panel.advanced_params.isHidden()
+def test_erweiterte_parameter_sind_mit_800x600_erreichbar(qtbot, monkeypatch):
+    monkeypatch.setattr(main.MainWindow, "check_dependencies_and_warn", lambda _: None)
+    window = main.MainWindow()
+    qtbot.addWidget(window)
+    window.resize(800, 600)
+    window.show()
+    qtbot.waitUntil(window.isVisible)
+
+    panel = window.library_panel
+    assert window.content_stack.currentWidget() is window.playlist_panel
+    panel.settings_toggle.click()
+    assert panel.advanced_toggle.isVisible()
     panel.advanced_toggle.click()
-    assert not panel.advanced_params.isHidden()
-    assert panel.height() == 650
-    assert panel.settings_scroll.widgetResizable()
+    assert window.content_stack.currentWidget() is window.advanced_page
+    assert panel.advanced_params.isVisible()
+    assert (window.width(), window.height()) == (800, 600)
+    back = next(button for button in window.advanced_page.findChildren(main.QPushButton)
+                if "Zurück zur Playlist" in button.text())
+    back.click()
+    assert window.content_stack.currentWidget() is window.playlist_panel
+    assert (window.width(), window.height()) == (800, 600)
 
 
 def test_details_zeigen_keine_unvalidierte_diagnose_payload(house_track):

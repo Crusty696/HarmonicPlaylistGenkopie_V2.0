@@ -58,11 +58,11 @@ class ErrorReporter:
                     delete=False,
                 ) as f:
                     temp_path = Path(f.name)
-                    json.dump(errors, f, indent=2, ensure_ascii=False)
+                    json.dump(errors, f, indent=2, ensure_ascii=False, default=str)
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(temp_path, self.error_log_file)
-            except OSError as e:
+            except (OSError, TypeError, ValueError) as e:
                 logger.error(f"Fehlerprotokoll nicht schreibbar: {e}")
                 if temp_path is not None:
                     try:

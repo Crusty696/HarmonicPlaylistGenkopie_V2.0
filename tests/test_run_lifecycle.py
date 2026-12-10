@@ -80,7 +80,8 @@ def test_progress_widgets_share_zero_to_hundred_contract(qtbot):
   assert status.progress_bar.value() == 80
   assert analysis.progress_bar.value() == 80
   assert status.progress_bar.format() == "80%"
-  assert analysis.progress_bar.format() == "80%"
+  assert analysis.progress_bar.format() == "80,00 %"
+  assert analysis.percent_label.text() == "80,00 %"
 
 
 def test_cancel_button_visibility_matches_lifecycle(qtbot):
@@ -715,16 +716,16 @@ def test_strategy_ui_disables_parameters_that_are_not_consumed(qtbot):
   assert widget.peak_position_slider.isEnabled() is False
   assert widget.genre_weight.isEnabled() is False
   assert "<b>Warm-Up</b> wertet diese Einstellung nicht aus" in widget.energy_strategy_hint.text()
-  assert "#FFD740" in widget.energy_group.styleSheet()
+  assert main.COLORS["accent_warning"] in widget.energy_strategy_hint.text()
 
   widget.apply_strategy_support("Peak-Time")
   assert widget.peak_position_slider.isEnabled() is True
   assert widget.genre_weight.isEnabled() is False
   assert "● AKTIV" in widget.energy_strategy_hint.text()
   assert "Position des Höhepunkts" in widget.energy_strategy_hint.text()
-  assert "#00E676" in widget.energy_group.styleSheet()
+  assert main.COLORS["accent_success"] in widget.energy_strategy_hint.text()
   assert "Peak-Time" in widget.harmony_strategy_hint.text()
-  assert "#00E676" in widget.harmony_group.styleSheet()
+  assert main.COLORS["accent_success"] in widget.harmony_strategy_hint.text()
 
 
 def test_context_flow_target_energy_auto_oder_fest_steuert_echte_parameter(qtbot):

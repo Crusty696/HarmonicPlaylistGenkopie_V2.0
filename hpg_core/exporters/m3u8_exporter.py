@@ -76,6 +76,7 @@ class M3U8Exporter(BaseExporter):
             # Absturz/voller Platte bzw. dass eine parallel lesende DJ-Software
             # eine halb geschriebene Playlist sieht (konsistent zum XML-Exporter).
             out_dir = os.path.dirname(os.path.abspath(output_path)) or "."
+            os.makedirs(out_dir, exist_ok=True)
             fd, tmp_path = tempfile.mkstemp(suffix=".m3u8", dir=out_dir)
             try:
                 with os.fdopen(fd, "w", encoding=self.encoding) as f:

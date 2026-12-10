@@ -26,13 +26,7 @@ def test_reuse_binds_source_producer_configuration_and_features(tmp_path, monkey
             values=[None, None], model_sha256=features.ENERGY_HASH,
             providers=[], calibrated=False),
     )
-    stem = dict(version=3, kind='stems', duration=58., fingerprint='a'*64,
-        status='ok', reason=None, data=dict(curves={n: [0.]*58 for n in ('vocals','bass','drums','other')},
-        hop_s=1., sample_rate=44100, samples=58*44100,
-        reader_backend='rekordbox-mpg123', reader_contract=CONTRACT,
-        model_sha256=features.MODEL_HASHES['hdemucs.onnx'], dll_sha256=features.DLL_HASH,
-        provider_request='CPU', provider_verified=False, scale='stereo_rms_normalized_pcm', calibrated=False))
-    snapshot = dict(filePath=str(source), stem_analysis=stem, embedding_analysis=vector)
+    snapshot = dict(filePath=str(source), embedding_analysis=vector)
     if damage == 'source':
         source.write_bytes(b'geanderte Quelle')
     if damage == 'producer':

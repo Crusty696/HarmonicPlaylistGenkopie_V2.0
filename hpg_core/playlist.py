@@ -84,6 +84,7 @@ from numbers import Real
 from itertools import permutations
 from copy import deepcopy
 from collections.abc import Mapping
+from contextvars import ContextVar
 from typing import List, Dict, Optional
 from dataclasses import dataclass
 from enum import Enum
@@ -411,28 +412,23 @@ def _kandidaten_fuer_paar(
     # Lazy: pair_candidates importiert playlist-Teile lazy — kein Zyklus auf Modulebene.
     from .pair_candidates import (
         _embedding_ablation_weight,
-        _stem_bass_ablation_weight,
         audio_validation_deferred,
         rank_pair_candidates,
     )
 
     def _deep_feature_key(track):
         """Provenienzwechsel muessen bereits gecachte Paar-Scores erneuern."""
-        result = []
-        for field_name in ("stem_analysis", "embedding_analysis"):
-            snapshot = getattr(track, field_name, None)
-            if type(snapshot) is not dict:
-                result.append(None)
-                continue
-            result.append((snapshot.get("version"), snapshot.get("status"),
-                           snapshot.get("fingerprint"), snapshot.get("reason")))
-        return tuple(result)
+        snapshot = getattr(track, "embedding_analysis", None)
+        if type(snapshot) is not dict:
+            return None
+        return (snapshot.get("version"), snapshot.get("status"),
+                snapshot.get("fingerprint"), snapshot.get("reason"))
 
     key = (
         id(track1), id(track2), _track_cache_key(track1), _track_cache_key(track2),
         audio_validation_deferred(),
         tolerance, direction.value if direction is not None else None,
-        _embedding_ablation_weight(), _stem_bass_ablation_weight(),
+        _embedding_ablation_weight(),
         _deep_feature_key(track1), _deep_feature_key(track2),
         _stable_fingerprint({
             k: v for k, v in kwargs.items()
@@ -486,8 +482,9 @@ def calculate_enhanced_compatibility(
     cache_key = _enhanced_cache_key(
         track1, track2, bpm_tolerance, energy_direction, kwargs
     )
-    if _ENHANCED_COMPAT_CACHE is not None:
-        cached = _ENHANCED_COMPAT_CACHE.get(cache_key)
+    cache = _ENHANCED_COMPAT_CACHE.get()
+    if cache is not None:
+        cached = cache.get(cache_key)
         if cached is not None:
             return cached
 
@@ -500,8 +497,8 @@ def calculate_enhanced_compatibility(
         if paare:
             kandidat = paare[0]
     metrics = transition_metrics_from_candidate(kandidat)
-    if _ENHANCED_COMPAT_CACHE is not None:
-        _ENHANCED_COMPAT_CACHE[cache_key] = metrics
+    if cache is not None:
+        cache[cache_key] = metrics
     return metrics
 
 
@@ -563,7 +560,7 @@ def _track_edge_weights(profile: Mapping, path: str) -> dict[str, float]:
             raise ValueError(f"{path}[{key!r}] muss ein endliches Gewicht >= 0 sein")
         weights[factor] = float(value)
     total = sum(weights.values())
-    if not math.isclose(total, 1.0, rel_tol=0.0, abs_tol=1e-12):
+    if not math.isclose(total, 1.0, rel_tol=0.0, abs_tol=1e-6):
         raise ValueError(f"{path} Track-Gewichte summieren auf {total}, erwartet ist 1.0")
     return weights
 
@@ -763,8 +760,8 @@ def _calculate_compatibility_inner(
 # Context Flow und die Genre-Flow-Gruppengrenzen nutzen bewusst die reine
 # Harmonik und damit _COMPAT_CACHE. Die uebrigen Strategien verwenden die
 # erweiterte Zielfunktion und _ENHANCED_COMPAT_CACHE.
-_ENHANCED_COMPAT_CACHE = None
-_COMPAT_CACHE = None
+_ENHANCED_COMPAT_CACHE = ContextVar("enhanced_compat_cache", default=None)
+_COMPAT_CACHE = ContextVar("compat_cache", default=None)
 # Kandidatenlisten je Paar. Anders als die beiden Caches oben DAUERHAFT aktiv:
 # rank_pair_candidates kostet ~9 ms je Paar (gemessen 2026-08-22, 231 Tracks),
 # und Sortierung, Metriken, Empfehlungen, Tabelle und Preview brauchen dieselbe
@@ -792,13 +789,13 @@ def reset_pair_candidate_cache() -> None:
 def calculate_compatibility(
     track1: Track, track2: Track, bpm_tolerance: float, **kwargs
 ) -> int:
-    """Wrapper around _calculate_compatibility_inner that uses a global dictionary cache
-    if one is currently set up by generate_playlist or benchmark.
+    """Cachet harmonische Bewertungen im Kontext des aktuellen Sortierlaufs.
 
     KI-Metadaten fliessen weder hier noch in die lokale PairCandidate-Wertung
     ein. Dieser Wrapper liefert reine harmonische Kompatibilitaet.
     """
-    if _COMPAT_CACHE is not None:
+    cache = _COMPAT_CACHE.get()
+    if cache is not None:
         cache_key = (
             _track_cache_key(track1),
             _track_cache_key(track2),
@@ -806,11 +803,11 @@ def calculate_compatibility(
             kwargs.get("harmonic_strictness", 7),
             kwargs.get("allow_experimental", True),
         )
-        cached = _COMPAT_CACHE.get(cache_key)
+        cached = cache.get(cache_key)
         if cached is not None:
             return cached
         score = _calculate_compatibility_inner(track1, track2, bpm_tolerance, **kwargs)
-        _COMPAT_CACHE[cache_key] = score
+        cache[cache_key] = score
         return score
 
     return _calculate_compatibility_inner(track1, track2, bpm_tolerance, **kwargs)
@@ -1477,21 +1474,6 @@ def transition_type_for_candidate(
     return predicted
 
 
-def _bass_swap_fraction(candidate) -> float | None:
-    """Mappe nur einen gültigen Stem-Kandidaten ins relative Blendenraster."""
-    flags = getattr(candidate, "flags", None)
-    deep = flags.get("deep_features") if type(flags) is dict else None
-    swap = deep.get("bass_swap") if type(deep) is dict else None
-    bars = getattr(candidate, "blend_bars", None)
-    if (type(swap) is not dict or swap.get("recommendation_only") is not True
-            or swap.get("observed_bass_stop") is not False
-            or type(bars) is not int or bars <= 1
-            or type(swap.get("relative_bar")) is not int
-            or not 1 <= swap["relative_bar"] < bars):
-        return None
-    return swap["relative_bar"] / bars
-
-
 def _build_transition_description(
     params: TransitionDescriptionParams,
     *, candidate=None,
@@ -1931,10 +1913,6 @@ def compute_transition_recommendations(
             transition_type=transition_type,
             eq_mode=transition_type,
             tempo_ratio=tempo_ratio,
-            bass_swap_fraction=(
-                _bass_swap_fraction(aktiv)
-                if transition_type in {"bass_swap", "pro_eq_swap"} else None
-            ),
         )
         recommendations.append(
             TransitionRecommendation(
@@ -2399,13 +2377,13 @@ def _complete_run_scoring_context(
                 remaining_keys = [
                     key for key in GEWICHT_SCHLUESSEL if key not in supplied_weights
                 ]
-                if supplied_sum > 1.0 + 1e-12:
+                if remaining_keys and supplied_sum > 1.0 + 1e-12:
                     raise ValueError(
                         f"{tolerance_key}[{genre!r}] angegebene Gewichte "
                         f"summieren auf {supplied_sum}, maximal erlaubt ist 1.0"
                     )
                 if not remaining_keys and not math.isclose(
-                    supplied_sum, 1.0, rel_tol=0.0, abs_tol=1e-12
+                    supplied_sum, 1.0, rel_tol=0.0, abs_tol=1e-6
                 ):
                     raise ValueError(
                         f"{tolerance_key}[{genre!r}] vollstaendige Gewichte "
@@ -2695,10 +2673,6 @@ def _recommendation_snapshot(
         transition_type=transition_type,
         eq_mode=transition_type,
         tempo_ratio=tempo_ratio,
-        bass_swap_fraction=(
-            _bass_swap_fraction(candidate)
-            if transition_type in {"bass_swap", "pro_eq_swap"} else None
-        ),
     )
     score = int(round(metrics.overall_score * 100))
     energy_delta = int(round(float(metrics.energy_delta or 0.0)))
@@ -3177,12 +3151,8 @@ def generate_playlist_result(
     # Get the sorting function from the strategy map
     sorter = STRATEGIES[mode]
 
-    # Initialize thread-local-like cache container
-    global _COMPAT_CACHE, _ENHANCED_COMPAT_CACHE
-    old_cache = _COMPAT_CACHE
-    old_enhanced_cache = _ENHANCED_COMPAT_CACHE
-    _COMPAT_CACHE = {}
-    _ENHANCED_COMPAT_CACHE = {}
+    cache_token = _COMPAT_CACHE.set({})
+    enhanced_cache_token = _ENHANCED_COMPAT_CACHE.set({})
 
     try:
         # Call the selected sorting strategy with advanced params
@@ -3199,9 +3169,8 @@ def generate_playlist_result(
                 valid_tracks, bpm_tolerance=bpm_tolerance, **sorter_params
             )
     finally:
-        # Restore old cache containers (usually None)
-        _COMPAT_CACHE = old_cache
-        _ENHANCED_COMPAT_CACHE = old_enhanced_cache
+        _ENHANCED_COMPAT_CACHE.reset(enhanced_cache_token)
+        _COMPAT_CACHE.reset(cache_token)
 
     pools: dict[int, list[int]] = {}
     for ordinal, track in zip(valid_ordinals, valid_tracks):

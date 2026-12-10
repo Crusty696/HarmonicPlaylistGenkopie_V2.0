@@ -77,7 +77,11 @@ def _audit_set(result):
 
 
 @pytest.mark.parametrize('mode', tuple(playlist.STRATEGIES))
-def test_real_application_worker_25_from_full_library(real_library, mode):
+def test_real_application_worker_25_from_full_library(real_library, mode, monkeypatch):
+    # Reproduzierbarer Vergleich alt/neu: gleicher Startpool statt SystemRandom.
+    import random
+    seed = int(os.environ.get('HPG_REAL_LIBRARY_SEED', '0'))
+    monkeypatch.setattr('hpg_core.playlist_selection.random.SystemRandom', lambda: random.Random(seed))
     started = time.monotonic()
     worker = PlaylistGenerationWorker(real_library, mode=mode, bpm_tolerance=2.,
         advanced_params={}, scoring_context=playlist.resolve_run_scoring_context(mode, {}),
@@ -88,7 +92,7 @@ def test_real_application_worker_25_from_full_library(real_library, mode):
     worker.selection_progress.connect(lambda size, track: events.append((time.monotonic()-started, size)))
     worker.run()
     elapsed = round(time.monotonic() - started, 3)
-    report = dict(mode=mode, library_tracks=len(real_library), seconds=elapsed,
+    report = dict(mode=mode, seed=seed, library_tracks=len(real_library), seconds=elapsed,
                   errors=errors, events=events, tracks=[t.filePath for t in results[0].tracks] if results else [],
                   planned=results[0].path_stats.planned if results else 0, successful=bool(results and transitions_fit(results[0])))
     if results and report['successful']:

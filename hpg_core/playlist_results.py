@@ -67,6 +67,14 @@ def _thaw_immutable(value):
     return value
 
 
+def _freeze_choice_key(key):
+    if isinstance(key, str):
+        return key
+    if isinstance(key, tuple):
+        return _FrozenSequence(_freeze_choice_key(item) for item in key)
+    return _freeze_immutable(key)
+
+
 def _freeze_choice_snapshot(value: Mapping) -> tuple:
     """Friert Kandidatenwahlen ein, ohne ihre Tupel-Schluessel zu verlieren."""
     if not isinstance(value, Mapping):
@@ -74,7 +82,7 @@ def _freeze_choice_snapshot(value: Mapping) -> tuple:
     return tuple(
         sorted(
             (
-                (_freeze_immutable(key), _freeze_immutable(item))
+                (_freeze_choice_key(key), _freeze_immutable(item))
                 for key, item in value.items()
             ),
             key=lambda pair: repr(pair[0]),
@@ -163,8 +171,8 @@ class TransitionPlan:
     eq_mode: str = "default"
     tempo_ratio: float = 1.0
     target_sr: int = 44100
-    # Optionaler, lokaler Stem-Kandidat als Anteil der Blende (0..1).
-    # Er steuert nur die Preview-Rampe und ist keine kalibrierte Aussage.
+    # Optionaler Zeitpunkt des Basswechsels als Anteil der Blende (0..1);
+    # None = Mitte. Bleibt fuer gespeicherte Hoersaetze lesbar.
     bass_swap_fraction: float | None = None
 
     @property

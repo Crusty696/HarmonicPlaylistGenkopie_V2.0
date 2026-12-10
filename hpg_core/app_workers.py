@@ -426,7 +426,7 @@ class AnalysisWorker(QThread):
     _filter_tracks = staticmethod(apply_resource_limits)
     _error_reporter = staticmethod(get_error_reporter)
 
-    progress = pyqtSignal(int)
+    progress = pyqtSignal(float)  # Prozent 0..100 mit Nachkommastellen
     status_update = pyqtSignal(str)
     phase_changed = pyqtSignal(int, str)  # step_index, state ("inactive", "working", "completed")
     # AUDIT-FIX T1 (2026-07-24): eigenes Ergebnis-Signal, das NICHT das
@@ -579,7 +579,7 @@ class AnalysisWorker(QThread):
                 # Throttle updates: Max every 100ms or on completion
                 if (current_time - last_update_time > 100) or (current >= total):
                     float_percent = (current / total) * 100.0
-                    self.progress.emit(int(float_percent))
+                    self.progress.emit(max(0.0, min(100.0, float_percent)))
                     self.status_update.emit(status_msg)
                     last_update_time = current_time
 

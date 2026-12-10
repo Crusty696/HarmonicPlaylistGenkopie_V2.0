@@ -1237,7 +1237,7 @@ class HearingCalibrationResultDialog(QDialog):
         updates = report["gate_updates"]
         for genre in sorted(set(diagnoses) | set(updates)):
             detail = diagnoses.get(genre, {})
-            status = "ÜBERNOMME" if detail.get("uebernommen") else "ABGELEHNT / KEINE ÄNDERUNG"
+            status = "ÜBERNOMMEN" if detail.get("uebernommen") else "ABGELEHNT / KEINE ÄNDERUNG"
             if genre in updates:
                 status = "FREIGEGEBEN – Vorschlag, noch nicht aktiv"
             lines.extend((

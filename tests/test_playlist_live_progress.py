@@ -223,3 +223,48 @@ def test_resort_loaded_playlist_skips_audio_worker_and_snapshots_selected_strate
     assert window.analyzed_raw_tracks is source
     assert window.regenerate_loaded_playlist() is False
     window._finish_run(main.RunState.CANCELLED, 'Fixture finished')
+
+
+def test_live_progress_bar_never_moves_backwards(qtbot, monkeypatch):
+    """Ein ersetzter Vorschau-Praefix meldet kleinere Zaehler; der Balken faellt nicht zurueck."""
+    import main
+    from PyQt6.QtCore import QObject, pyqtSignal
+    from tests.test_main_workers import _window
+
+    class Worker(QObject):
+        selection_progress = pyqtSignal(int, object)
+        generation_done = pyqtSignal(object)
+        generation_failed = pyqtSignal(str)
+        finished = pyqtSignal()
+
+        def __init__(self, selected, **kwargs):
+            super().__init__(kwargs['parent'])
+
+        def start(self):
+            pass
+
+        def isRunning(self):
+            return False
+
+    monkeypatch.setattr(main, 'PlaylistGenerationWorker', Worker)
+    window = _window(qtbot, monkeypatch)
+    source = tracks(3)
+    window.analyzed_raw_tracks = source
+    window._run_settings = dict(strategy=next(iter(playlist.STRATEGIES)), bpm_tolerance=2.,
+        advanced_params={}, playlist_length=3, verify_audio=False, candidate_choice_snapshot={})
+    shown = []
+    widget = window.library_panel.progress_widget
+    original = widget.set_progress
+    monkeypatch.setattr(widget, 'set_progress', lambda value: (shown.append(value), original(value)))
+
+    window.on_ai_worker_finished(ai_completed=False, finalize=True)
+    worker = window.playlist_worker
+    worker.selection_progress.emit(1, source[0])
+    worker.selection_progress.emit(2, source[1])
+    worker.selection_progress.emit(1, None)
+    worker.selection_progress.emit(2, source[2])
+    worker.selection_progress.emit(3, source[2])
+
+    assert shown[0] == 80
+    assert all(b >= a for a, b in zip(shown, shown[1:])), shown
+    assert shown[-1] == 99

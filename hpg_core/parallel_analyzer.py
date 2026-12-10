@@ -138,7 +138,7 @@ def get_optimal_worker_count(file_count: Optional[int] = None) -> int:
         file_count: Number of files to process (optional)
 
     Returns:
-        int: Optimal number of workers (minimum 2, scales with CPU)
+        int: Optimal number of workers (minimum 1, scales with CPU)
     """
     cpu_count = mp.cpu_count()
 
@@ -159,7 +159,7 @@ def get_optimal_worker_count(file_count: Optional[int] = None) -> int:
         if file_count < 5:
             return 1  # Force single worker to avoid spawn overhead on Windows
         elif file_count < 10:
-            return 2  # Small workload: minimal parallelism
+            return min(2, max_workers)  # Small workload: minimal parallelism
         elif file_count < 20:
             # Medium workload: half capacity — gegen cpu_count klemmen, sonst
             # liefert max(4, ...) auf 2-Kern-Maschinen 4 Worker (Oversubscription).

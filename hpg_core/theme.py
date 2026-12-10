@@ -50,7 +50,7 @@ COLORS = {
   "bg_selected":   "#22305a",   # Selektion (helleres Navy, Gold-Border via border_active)
   "bg_tooltip":    "#182342",   # Tooltips
   "bg_sidebar":    "#0a1128",   # Sidebar (dunkelster Navy-Ton)
-  "bg_toolbar":    "#0f1832",   # Toolbar oben
+  "bg_toolbar":    "#101933",   # Toolbar oben (eigener Wert, siehe THEME_PALETTES)
 
   # Text (warme Creme-Weiss-Hierarchie auf Navy)
   "text_primary":   "#e3e6ee",  # Haupttext
@@ -80,6 +80,53 @@ COLORS = {
   "border_focus":   "#d6ac44",  # Focus = Gold
   "border_danger":  "#d47472",
   "border_success": "#7bb091",
+
+  # Entwurf und bestehende Qt-Oberfläche verwenden eigene Kontrastfarben.
+  "text_on_accent": "#14120a",
+  "text_on_primary_control": "#000000",
+  "bg_playing": "#2a2410",
+  "bg_flash": "#6b5720",
+  "waveform": "#33426f",
+  "html_peak_background": "rgba(255, 215, 64, 0.08)",
+}
+
+THEME_PALETTES = {
+  "Navy Gold": COLORS.copy(),
+  "Schwarz Neongrün": dict(
+    COLORS,
+    # Jede Farbrolle hat einen eigenen Hexwert: MainWindow._refresh_theme ersetzt
+    # Werte nach Wert, zwei Rollen mit gleichem Wert wuerden beim Zurueckwechseln
+    # vertauscht (tests/test_theme_roundtrip.py).
+    bg_main="#000000", bg_panel="#0d0e0d", bg_card="#0e0f0e",
+    bg_card2="#161b16", bg_input="#080b08", bg_table_alt="#111611",
+    bg_hover="#1a231a", bg_selected="#233423", bg_tooltip="#161b16",
+    bg_sidebar="#080a08", bg_toolbar="#0f100f",
+    text_primary="#e8ece8", text_secondary="#8d968d", text_bright="#f5fff5",
+    text_dim="#657065", text_on_accent="#041400", text_on_primary_control="#031300",
+    accent_primary="#39ff14", accent_primary_dim="#2cce10",
+    accent_primary_bg="#0f2a0a", accent_primary_glow="#8bff73",
+    accent_secondary="#5ccbfa", accent_secondary_dim="#42a5cc",
+    accent_secondary_bg="#10232c", accent_success="#5fd0ff", accent_warning="#ffb03a",
+    border="#262b26", border_active="#39ff14", border_focus="#39ff14",
+    border_success="#5fd0ff", bg_playing="#0f2a0a", bg_flash="#1d5c10",
+    waveform="#2c332c", html_peak_background="rgba(57, 255, 20, 0.08)",
+  ),
+  "Schiefer Koralle": dict(
+    COLORS,
+    bg_main="#10161c", bg_panel="#172029", bg_card="#18212a",
+    bg_card2="#1e2934", bg_input="#121a23", bg_table_alt="#151e27",
+    bg_hover="#22303c", bg_selected="#2c3c49", bg_tooltip="#1e2934",
+    bg_sidebar="#0d141a", bg_toolbar="#19222b",
+    text_primary="#e5ebf0", text_secondary="#8c9dac", text_bright="#f7fafc",
+    text_dim="#657687", text_on_accent="#240603", text_on_primary_control="#230602",
+    accent_primary="#ff7a70", accent_primary_dim="#d95f55",
+    accent_primary_bg="#33201f", accent_primary_glow="#ffa79f",
+    accent_secondary="#82b2d5", accent_secondary_dim="#608eb4",
+    accent_secondary_bg="#1b2b39", accent_success="#7cc9a0", accent_warning="#f2c14e",
+    border="#2b3946", border_active="#ff7a70", border_focus="#ff7a70",
+    border_success="#7cc9a0", bg_playing="#33201f", bg_flash="#6b302c",
+    waveform="#34475a", html_peak_background="rgba(255, 122, 112, 0.08)",
+  ),
 }
 
 # ──────────────────────────────────────────────────────────────
@@ -281,7 +328,7 @@ def html_style_block() -> str:
       background: {c["bg_card"]};
     }}
     .peak-row {{
-      background: rgba(255, 215, 64, 0.08);
+      background: {c["html_peak_background"]};
     }}
     .alt-row {{
       background: {c["bg_table_alt"]};
@@ -368,7 +415,7 @@ def get_app_stylesheet() -> str:
     /* === Buttons — Primary (objectName: btn_primary) === */
     QPushButton#btn_primary {{
       background-color: {c["accent_primary"]};
-      color: #000000;
+      color: {c["text_on_primary_control"]};
       border: none;
       border-radius: 0px;
       font-size: 13px;
@@ -747,7 +794,7 @@ def apply_dark_theme(app) -> None:
   palette.setColor(QPalette.ColorRole.Button,          QColor(c["bg_card"]))
   palette.setColor(QPalette.ColorRole.ButtonText,      QColor(c["text_primary"]))
   palette.setColor(QPalette.ColorRole.Highlight,       QColor(c["accent_primary"]))
-  palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#000000"))
+  palette.setColor(QPalette.ColorRole.HighlightedText, QColor(c["text_on_primary_control"]))
   palette.setColor(QPalette.ColorRole.Link,            QColor(c["accent_primary"]))
   palette.setColor(QPalette.ColorRole.ToolTipBase,     QColor(c["bg_tooltip"]))
   palette.setColor(QPalette.ColorRole.ToolTipText,     QColor(c["text_primary"]))
@@ -807,4 +854,4 @@ def get_texture_label(value: float) -> str:
   elif value >= 0.25:
     return "Klangfarbe: unterschiedlich"
   else:
-    return "Klangfarbe: unterschiedlich"
+    return "Klangfarbe: sehr unterschiedlich"

@@ -134,7 +134,7 @@ def test_saved_set_retains_feature_measurements_across_model_profiles(monkeypatc
     from hpg_core.saved_set import load_result, save_result
     from tests.test_deep_features import embedding
 
-    fingerprints = {"embedding": "b" * 64, "stems": "c" * 64}
+    fingerprints = {"embedding": "b" * 64}
     monkeypatch.setattr(deep_features, "config_fingerprint", lambda: fingerprints)
     measurements = embedding()
     measurements["version"] = 5
@@ -146,14 +146,8 @@ def test_saved_set_retains_feature_measurements_across_model_profiles(monkeypatc
         danceability=dict(status="unavailable", reason="models_unavailable", values=[None, None],
                           model_sha256=deep_features.ENERGY_HASH, providers=[], calibrated=False),
     )
-    stems = dict(version=3, kind="stems", duration=58., fingerprint="a" * 64, status="ok", reason=None,
-                 data=dict(**reader, curves={kind: [.1] * 58 for kind in ("vocals", "bass", "drums", "other")},
-                           hop_s=1., sample_rate=44100, samples=58 * 44100,
-                           model_sha256=deep_features.MODEL_HASHES["hdemucs.onnx"],
-                           dll_sha256=deep_features.DLL_HASH, provider_request="CPU", provider_verified=False,
-                           scale="stereo_rms_normalized_pcm", calibrated=False))
     track = Track(filePath="track.wav", fileName="track.wav", duration=58., bpm=120.,
-                  analysis_mode="librosa_full_or_tail", embedding_analysis=measurements, stem_analysis=stems)
+                  analysis_mode="librosa_full_or_tail", embedding_analysis=measurements)
     result = generate_playlist_result([track], "Harmonic Flow")
     path = tmp_path / "playlist.hpgset"
     save_result(path, result)
@@ -162,6 +156,4 @@ def test_saved_set_retains_feature_measurements_across_model_profiles(monkeypatc
 
     cached = dict_to_track(track_to_dict(track))
     assert restored.tracks[0].embedding_analysis == measurements
-    assert restored.tracks[0].stem_analysis == stems
     assert cached.embedding_analysis["reason"] == "stale_feature_producer"
-    assert cached.stem_analysis["reason"] == "stale_feature_producer"

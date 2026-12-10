@@ -283,9 +283,8 @@ def get_set_timing_summary(timeline: SetTimeline) -> dict:
     # Formatiere Zeiten
     def _fmt(seconds: float) -> str:
         sign = "-" if seconds < 0 else ""
-        s = abs(seconds)
-        m = int(s // 60)
-        sec = int(s % 60)
+        # Der Minuten-Rücklauf kann eine ganze Sekunde um einen Float-Schritt unterschreiten.
+        m, sec = divmod(math.floor(math.nextafter(abs(seconds), math.inf)), 60)
         return f"{sign}{m}:{sec:02d}"
 
     # Peak-Track finden

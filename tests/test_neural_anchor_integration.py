@@ -414,15 +414,14 @@ def test_optional_deep_feature_failure_preserves_core_cache(pipeline, monkeypatc
     monkeypatch.setattr(analysis, '_persist_analysis_result', lambda *a: writes.append(a) or True)
 
     def attach_unavailable(track):
-        track.stem_analysis = {'status': 'unavailable'}
-        track.embedding_analysis = {'status': 'disabled'}
+        track.embedding_analysis = {'status': 'unavailable'}
 
     from hpg_core.ai_models import deep_features
     monkeypatch.setattr(deep_features, 'attach', attach_unavailable)
     track = analysis.analyze_track(str(path))
 
     assert track is not None
-    assert track.stem_analysis['status'] == 'unavailable'
+    assert track.embedding_analysis['status'] == 'unavailable'
     assert len(writes) == 1
     assert writes[0][1] is track
 

@@ -27,12 +27,12 @@ from .process_runtime import OwnedModelProcess, ModelProcessCleanupError
 from .beat_predictor import MODEL_HASHES as BEAT_HASHES, PREPROCESS_VERSION as BEAT_PREPROCESS
 from .native_beat_decoder import ALGORITHM_VERSION as BEAT_DECODER_VERSION
 from .rekordbox_runtime import REKORDBOX_ROOT
-from .deep_feature_runtime import MAX_STEM_TIMEOUT_SECONDS, client_for_context
 
 logger = logging.getLogger(__name__)
 MAX_WIRE = 64 * 1024 * 1024
 MAX_HEADER = 1024 * 1024
 MAX_CANDIDATES = 4096
+MAX_GENERATION_REQUESTS = 262144
 MAX_PATH_JOB_SECONDS = 420.
 MAX_DEEP_FEATURE_SECONDS = 240.
 _local = threading.local()
@@ -41,10 +41,8 @@ _terminal_failure = threading.Event()
 
 
 def _path_job_timeout_limit(job, parameters):
-    """Stem-Laufzeit getrennt begrenzen; andere Modellfristen erhalten."""
+    """Zusatzmerkmale getrennt von den übrigen Modellfristen begrenzen."""
     if job == 'deep_features':
-        if type(parameters) is dict and parameters.get('kind') == 'stems':
-            return MAX_STEM_TIMEOUT_SECONDS
         return MAX_DEEP_FEATURE_SECONDS
     return MAX_PATH_JOB_SECONDS
 
@@ -79,41 +77,6 @@ def core_fingerprint(config=None):
     """Kernanalyse ohne die unabhängig validierten Zusatzmerkmale identifizieren."""
     components = _fingerprint_components(config, include_deep_features=False)
     return hashlib.sha256(_json(components)).hexdigest()
-
-
-def legacy_fingerprint(deep_feature_fingerprints, config=None):
-    """Alten Gesamtschlüssel mit heutigen Kernabhängigkeiten rekonstruieren.
-
-    Nur die zwei separat gespeicherten Zusatzidentitäten stammen aus dem
-    alten Track. Modelle, Reader, Konfiguration und Laufzeiten des Kerns
-    werden unverändert aus dem aktuellen Zustand ermittelt.
-    """
-    if (type(deep_feature_fingerprints) is not dict
-            or set(deep_feature_fingerprints) != {'stems', 'embedding'}
-            or any(type(value) is not str or len(value) != 64
-                   or any(char not in '0123456789abcdef' for char in value)
-                   for value in deep_feature_fingerprints.values())):
-        raise ValueError('Ungueltige historische Zusatzidentitaeten')
-    components = _fingerprint_components(config, include_deep_features=False)
-    components['deep_features'] = dict(deep_feature_fingerprints)
-    return hashlib.sha256(_json(components)).hexdigest()
-
-
-def legacy_core_matches(track, rekordbox_signature, config=None):
-    """Prüft Kern-/Rekordbox-Herkunft eines bereits validierten Alt-Tracks.
-
-    Dateiquellidentität und Cache-Schema prüft weiterhin der Cache-Leser.
-    Diese Prüfung verändert weder Payload noch Signaturen.
-    """
-    try:
-        old = legacy_fingerprint({
-            'stems': track.stem_analysis['fingerprint'],
-            'embedding': track.embedding_analysis['fingerprint'],
-        }, config)
-        return (track.rekordbox_signature == f'{rekordbox_signature}|neural:{old}'
-                and track.neural_analysis.get('fingerprint') == old)
-    except (AttributeError, KeyError, TypeError, ValueError):
-        return False
 
 
 def _fingerprint_components(config=None, *, include_deep_features=True):
@@ -445,7 +408,7 @@ class CueClient:
         remaining = min(float(timeout_s), _path_job_timeout_limit('deep_features', parameters)) - (time.monotonic()-started)
         # Ein neuer Prozess ist nötig: ein fehlgeschlagener nativer Aufruf
         # darf nicht mit beschädigtem DLL-Zustand auf CPU wiederholt werden.
-        if (parameters.get('kind') in ('stems', 'embedding') and result.get('status') == 'unavailable'
+        if (parameters.get('kind') == 'embedding' and result.get('status') == 'unavailable'
                 and parameters.get('config', {}).get('prefer_directml') is True
                 and remaining > 1. and str(result.get('reason', '')).startswith(('RuntimeError', 'service_error:'))):
             result = self._path_job('deep_features', dict(parameters, cpu_fallback=True), timeout_s=remaining)
@@ -646,7 +609,7 @@ class CueServiceOwner:
                     with self._lock:
                         event = self._generations.get(auth['generation'])
                         seen = self._seen.get(auth['generation'])
-                        if event is None or auth['request'] in seen or len(seen) >= MAX_CANDIDATES:
+                        if event is None or auth['request'] in seen or len(seen) >= MAX_GENERATION_REQUESTS:
                             raise ValueError('Cue generation/request invalid')
                         seen.add(auth['request'])
                     cancel = _CombinedEvent(self._stop, event)
@@ -808,14 +771,14 @@ def track_session(function):
 @contextmanager
 def session():
     if _pool_client is not None:
-        yield client_for_context(_pool_client)
+        yield _pool_client
     else:
         with _track_context():
             state = _local.track
             if state['client'] is None:
                 state['owner'] = CueServiceOwner()
                 state['client'] = state['owner'].register_generation()
-            yield client_for_context(state['client'])
+            yield state['client']
 
 
 def _validate_results(results, count=None):

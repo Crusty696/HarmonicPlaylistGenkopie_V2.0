@@ -338,3 +338,13 @@ def test_bass_continuity_none_regel_gilt_trotz_sektionen():
 
     assert bass_continuity(a, b, "Psytrance") is None
     assert bass_continuity(b, a, "Psytrance") is None
+
+
+def test_naht_werte_gemessene_sektions_null_bleibt_erhalten():
+    """Eine berechnete lokale Null ist ein Messwert und darf das Trackmittel nicht ersetzen."""
+    from hpg_core.transition_features import _naht_werte
+
+    t = _track(sub_energy=0.30, bass_punch=3.0, mix_out_point=120.0, sections=[
+        _sektion("main", 30.0, 200.0, sub=0.40, punch=0.0),
+    ])
+    assert _naht_werte(t, "out") == (0.40, 0.0)

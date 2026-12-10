@@ -1,121 +1,55 @@
 """Gemeinsame Navigation, Aktionen und Laufstatus der Anwendung."""
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import QWidget, QPushButton, QVBoxLayout, QHBoxLayout, QLabel, QProgressBar
+from PyQt6.QtWidgets import QWidget, QPushButton, QVBoxLayout, QHBoxLayout, QLabel, QProgressBar, QSizePolicy
 from ..theme import COLORS, FONT_FAMILY, score_color
 from ..run_state import RunState, RUN_STATE_GUIDANCE
 
-class SidebarWidget(QWidget):
-    """Vertikale Navigation — Ableton-inspiriert, 72px breit."""
+from .theme_switcher import ThemeSwitcher
 
+
+class SidebarWidget(QWidget):
     nav_changed = pyqtSignal(int)
 
-    NAV_ITEMS = [
-        ("LIB", "Bibliothek"),
-        ("PL", "Playlist"),
-        ("MIX", "Übergänge"),
-        ("TL", "Zeitlinie"),
-        ("QA", "Qualität"),
-    ]
+    NAV_ITEMS = ("Playlist", "Übergänge", "Zeitlinie", "Qualität")
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedWidth(104)
+        self.setFixedWidth(148)
         self.current_index = 0
-        self.buttons = []
-        self.init_ui()
-
-    def init_ui(self):
-        self.setStyleSheet(f"""
-            SidebarWidget {{
-                background-color: {COLORS["bg_sidebar"]};
-                border-right: 1px solid {COLORS["border"]};
-            }}
-        """)
-
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 8, 0, 8)
-        layout.setSpacing(2)
-
-        sidebar_tips = {
-            "Bibliothek": "Bibliothek / Import:\nOrdner einlesen, Parameter einstellen, Audio-Features & KI-Analyse starten.",
-            "Playlist": "Generierte Playlist:\nTabelle mit Tonarten (Camelot), Tempo (BPM), Uebergangstypen und KI-Stimmungen.",
-            "Übergänge": "Misch-Empfehlungen & Vorschau:\nDetaillierte Uebergangs-Tipps (EQ, Filter) und 70s-Audio-Previews abspielen.",
-            "Zeitlinie": "Visuelle Playlist-Zeitleiste:\nVerlauf von Energie, BPM und Tonartkompatibilitaet ueber die gesamte Playlist.",
-            "Qualität": "Playlist-Qualitaetsanalyse:\nMetriken fuer harmonischen Fluss, Tempo-Stetigkeit, Energie-Verlauf und Genre-Mix."
-        }
-
-        for i, (icon, label) in enumerate(self.NAV_ITEMS):
-            btn = QPushButton()
-            btn.setFixedSize(104, 56)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setToolTip(sidebar_tips.get(label, label))
-            btn.clicked.connect(lambda checked, idx=i: self._on_nav_click(idx))
-            self.buttons.append(btn)
-            layout.addWidget(btn)
-
+        layout.setContentsMargins(6, 8, 6, 6)
+        layout.setSpacing(4)
+        layout.addWidget(QLabel("<b>HPG</b>"))
+        self.buttons = []
+        for index, label in enumerate(self.NAV_ITEMS):
+            button = QPushButton(label)
+            button.setCheckable(True)
+            button.clicked.connect(lambda checked, index=index: self.set_active(index))
+            layout.addWidget(button)
+            self.buttons.append(button)
         layout.addStretch()
-
-        # Initiale Ansicht
-        self._update_styles()
-
-    def _on_nav_click(self, index):
-        if index != self.current_index:
-            self.current_index = index
-            self._update_styles()
-            self.nav_changed.emit(index)
+        layout.addWidget(QLabel("Farben"))
+        self.theme_switcher = ThemeSwitcher()
+        layout.addWidget(self.theme_switcher)
+        self.refresh_theme()
 
     def set_active(self, index):
-        """Programmatisch aktiven Tab setzen + Signal emittieren."""
         if 0 <= index < len(self.buttons):
             self.current_index = index
-            self._update_styles()
+            self.refresh_theme()
             self.nav_changed.emit(index)
 
-    def _update_styles(self):
-        for i, btn in enumerate(self.buttons):
-            icon, label = self.NAV_ITEMS[i]
-            is_active = i == self.current_index
-
-            if is_active:
-                btn.setStyleSheet(f"""
-                    QPushButton {{
-                        background-color: {COLORS["accent_primary_bg"]};
-                        color: {COLORS["accent_primary"]};
-                        border: none;
-                        border-left: 3px solid {COLORS["accent_primary"]};
-                        border-radius: 0px;
-                        font-family: {FONT_FAMILY};
-                        font-size: 11px;
-                        font-weight: 600;
-                        padding: 6px 2px;
-                        text-align: center;
-                    }}
-                    QPushButton:hover {{
-                        background-color: {COLORS["bg_hover"]};
-                    }}
-                """)
-            else:
-                btn.setStyleSheet(f"""
-                    QPushButton {{
-                        background-color: transparent;
-                        color: {COLORS["text_dim"]};
-                        border: none;
-                        border-left: 3px solid transparent;
-                        border-radius: 0px;
-                        font-family: {FONT_FAMILY};
-                        font-size: 11px;
-                        font-weight: normal;
-                        padding: 6px 2px;
-                        text-align: center;
-                    }}
-                    QPushButton:hover {{
-                        background-color: {COLORS["bg_hover"]};
-                        color: {COLORS["text_primary"]};
-                        border-left: 3px solid {COLORS["border"]};
-                    }}
-                """)
-            # Text manuell setzen (QSS hat kein text-transform)
-            btn.setText(f"{icon}\n{label}")
+    def refresh_theme(self):
+        self.setStyleSheet(f"SidebarWidget {{ background: {COLORS['bg_sidebar']}; "
+                           f"border-right: 1px solid {COLORS['border']}; }}")
+        for index, button in enumerate(self.buttons):
+            selected = index == self.current_index
+            button.setChecked(selected)
+            button.setStyleSheet(
+                f"QPushButton {{ text-align: left; padding: 4px 8px; "
+                f"background: {COLORS['bg_main' if selected else 'bg_sidebar']}; "
+                f"color: {COLORS['accent_primary' if selected else 'text_primary']}; }}"
+            )
 
 
 class ToolbarWidget(QWidget):
@@ -268,6 +202,8 @@ class StatusBarWidget(QWidget):
                 font-size: 11px;
             }}
         """)
+        self.status_label.setMinimumWidth(0)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.status_label, 1)
 
         # Hinweis-Label: bleibt stehen, auch wenn set_status() den Statustext
@@ -282,12 +218,14 @@ class StatusBarWidget(QWidget):
                 font-weight: bold;
             }}
         """)
+        self.hint_label.setWordWrap(True)
+        self.hint_label.setMaximumWidth(240)
         self.hint_label.hide()
         layout.addWidget(self.hint_label)
 
         # Progress-Bar (konstant sichtbar)
         self.progress_bar = QProgressBar()
-        self.progress_bar.setFixedWidth(240)
+        self.progress_bar.setFixedWidth(100)
         self.progress_bar.setFixedHeight(22)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -308,6 +246,7 @@ class StatusBarWidget(QWidget):
             }}
         """)
         layout.addWidget(self.progress_bar)
+        self.progress_bar.hide()
 
         # Cancel-Button (anfangs versteckt)
         self.cancel_btn = QPushButton("ABBRUCH")
@@ -321,6 +260,7 @@ class StatusBarWidget(QWidget):
 
     def set_status(self, text):
         self.status_label.setText(text)
+        self.status_label.setToolTip(text)
 
     def set_hint(self, text, tooltip=""):
         """Dauerhafter Hinweis neben dem Statustext."""

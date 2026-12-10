@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import sys
 import tempfile
 import threading
 from hashlib import sha256
@@ -102,8 +103,7 @@ def _gueltiges_gewicht(wert) -> bool:
     return (
         not isinstance(wert, bool)
         and isinstance(wert, (int, float))
-        and math.isfinite(float(wert))
-        and float(wert) >= 0.0
+        and 0.0 <= wert <= sys.float_info.max
     )
 
 
@@ -401,9 +401,13 @@ def _lies_override_bytes(pfad: Path) -> bytes | None:
     roh = _lies_roh_bytes(pfad)
     if roh is None:
         return None
+    return None if _loeschmarke_passt(pfad, roh) else roh
+
+
+def _loeschmarke_passt(pfad: Path, roh: bytes) -> bool:
     marke = _lies_roh_bytes(_loeschmarke_pfad(pfad))
     if marke is None:
-        return roh
+        return False
     try:
         daten = json.loads(
             marke.decode("utf-8"),
@@ -411,15 +415,13 @@ def _lies_override_bytes(pfad: Path) -> bytes | None:
         )
     except (UnicodeDecodeError, ValueError):
         logger.warning("Ungueltige Delete-Marke fuer %s wird ignoriert", pfad)
-        return roh
-    if (
+        return False
+    return (
         isinstance(daten, dict)
         and set(daten) == {"sha256"}
         and isinstance(daten["sha256"], str)
         and daten["sha256"] == _digest(roh)
-    ):
-        return None
-    return roh
+    )
 
 
 def _dekodiere_override(roh: bytes) -> dict:
@@ -544,10 +546,12 @@ def _schreibe_override_atomar(
             json.dump(daten, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
             handle.flush()
+            if loeschmarke_entfernen and _loeschmarke_passt(pfad, temp_pfad.read_bytes()):
+                # Gleiche Nutzerdaten erneut aktivieren, auch bei gesperrter Marke.
+                handle.write("\n")
+                handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_pfad, pfad)
-        if loeschmarke_entfernen:
-            _loeschmarke_pfad(pfad).unlink(missing_ok=True)
     except Exception:
         if fd >= 0:
             os.close(fd)
@@ -556,6 +560,11 @@ def _schreibe_override_atomar(
         except OSError:
             pass
         raise
+    if loeschmarke_entfernen:
+        try:
+            _loeschmarke_pfad(pfad).unlink(missing_ok=True)
+        except OSError as error:
+            logger.warning("Delete-Marke fuer %s konnte nicht entfernt werden: %s", pfad, error)
 
 
 def _schreibe_loeschmarke_atomar(pfad: Path, digest: str) -> None:

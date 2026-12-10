@@ -36,6 +36,18 @@ def measured(p, phase=0.1):
                  for w in p.requests)
 
 
+def test_source_root_is_not_a_bound_track_even_with_trailing_separator():
+    a = api()
+    with pytest.raises(ValueError):
+        a.SourceBinding("C:/music", "C:/music/", 1, "inventory", 100, 12, "a" * 64)
+
+
+def test_window_accepts_integer_sample_count_with_float_rounding():
+    a = api()
+    request = a.WindowRequest(context(sample_rate=44100), 0.0, 0.07)
+    assert round(request.duration_seconds * request.binding.sample_rate) == 3087
+
+
 def test_plan_budget_and_no_source_access():
     p = plan()
     assert [(r.offset_seconds, r.duration_seconds) for r in p.requests] == [(12, 8), (20, 8), (28, 8)]

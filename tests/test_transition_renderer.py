@@ -1881,11 +1881,15 @@ class TestTor1GridRegression:
 
         render_transition_clip(spec, "unused.wav")
 
-        # Ladefenster bleibt das maximale ORIGINAL-Taktfenster, auch am Anfang.
+        # Vorlauf in Quellzeit. Die Dauer nach dem Einstieg deckt die
+        # Phasenkorrektur und die Blende in der gestretchten Ausgabe ab.
         source_lead = min(mix_in, max(240.0 / bpm_a, 240.0 / bpm_b))
         source_start = mix_in - source_lead
+        phase_interval = output_grid if reliable and bar_reliable else 60.0 / bpm_a
+        reserve = (phase_interval / 2 if mix_in == 0.0 else 0.0) + 15.0 / bpm_a
+        source_duration = source_lead + (3.0 + reserve) * max(1.0, rate) + 2.0 / 1000
         assert loads[0][0] == 0.0
-        assert loads[1] == pytest.approx((source_start, source_lead + 3.0))
+        assert loads[1] == pytest.approx((source_start, source_duration))
         assert stretch.call_args.args[1] == 1000
         assert stretch.call_args.args[2] == pytest.approx(rate)
         assert seen["lead_frames"] == round(source_lead / rate * 1000)
@@ -2019,3 +2023,15 @@ class TestHalfDoubleRate:
         spec = _strict_spec(bpm_a=128.0, bpm_b=124.0, tempo_ratio=124.0 / 128.0)
 
         assert self._gemessene_rate(monkeypatch, spec) == pytest.approx(128.0 / 124.0)
+
+
+@pytest.mark.parametrize("bpm_a, bpm_b, relation", [
+    (50.0, 24.0, "half"), (50.0, 26.0, "half"),
+    (50.0, 96.0, "double"), (50.0, 104.0, "double"),
+    (50.0, 23.9, None), (50.0, 104.2, None),
+])
+def test_half_double_boundary_matches_pair_gate_at_exactly_four_percent(bpm_a, bpm_b, relation):
+    """Exakt 4 % Pitchbedarf ist Half/Double wie im Paar-Gate, nicht strikt verworfen."""
+    from hpg_core.transition_renderer import _half_double_relation
+
+    assert _half_double_relation(bpm_a, bpm_b) == relation

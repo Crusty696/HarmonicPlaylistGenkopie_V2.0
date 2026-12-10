@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 import tempfile
 import threading
@@ -121,8 +120,7 @@ def _gueltige_gewichte(eintrag: dict) -> dict | None:
     if any(
         isinstance(v, bool)
         or not isinstance(v, (int, float))
-        or not math.isfinite(float(v))
-        or not 0.0 <= float(v) <= 1.0
+        or not 0.0 <= v <= 1.0
         for v in rohwerte.values()
     ):
         return None

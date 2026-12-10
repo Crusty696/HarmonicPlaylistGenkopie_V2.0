@@ -44,6 +44,27 @@ def test_structure_windows_include_real_tail_and_mark_gap(monkeypatch):
   assert outro_covered is True
 
 
+def test_short_successful_tail_marks_remaining_coverage_gap(monkeypatch):
+  from hpg_core import analysis
+
+  def structure(audio, sr, *args, **kwargs):
+    duration = len(audio) / sr
+    return TrackStructure(
+      sections=[TrackSection("main", 0.0, duration, 0, 1, 50.0)],
+      total_bars=1, phrase_unit=8,
+    )
+
+  monkeypatch.setattr(analysis, "analyze_structure", structure)
+  monkeypatch.setattr(analysis, "_load_analysis_audio", lambda *a, **k: (np.zeros(100), 10))
+  result, coverage, outro_covered = analyze_structure_windows(
+    "short-read.wav", np.zeros(200), 10, 120.0, "Techno", 60.0
+  )
+  assert coverage[-1]["end"] == 30.0
+  assert not outro_covered
+  last = result.sections[-1]
+  assert (last.label, last.start_time, last.end_time) == ("unanalysed", 30.0, 60.0)
+
+
 def test_structure_windows_degrades_when_tail_decode_fails(monkeypatch):
   from hpg_core import analysis
 

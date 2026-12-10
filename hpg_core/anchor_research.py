@@ -85,9 +85,10 @@ class SourceBinding:
         _number(self.size, integer=True)
         _number(self.mtime_ns, integer=True)
         _hash(self.sha256)
-        path, root = ntpath.normcase(self.path), ntpath.normcase(self.root)
+        path = ntpath.normcase(ntpath.normpath(self.path))
+        root = ntpath.normcase(ntpath.normpath(self.root))
         try:
-            contained = ntpath.commonpath((path, root)) == ntpath.normpath(root) and path != root
+            contained = ntpath.commonpath((path, root)) == root and path != root
         except ValueError:
             contained = False
         _require(contained)
@@ -170,7 +171,9 @@ class WindowRequest:
         _number(self.duration_seconds, positive=True)
         _require(self.offset_seconds + self.duration_seconds <= self.binding.duration)
         samples = self.duration_seconds * self.binding.sample_rate
-        _require(samples >= 1 and float(samples).is_integer())
+        _require(math.isfinite(samples))
+        rounded_samples = round(samples)
+        _require(rounded_samples >= 1 and abs(samples - rounded_samples) <= math.ulp(samples))
 
 
 @dataclass(frozen=True, slots=True)

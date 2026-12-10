@@ -10,15 +10,17 @@ def test_long_blend_uses_long_feature_window_without_model_inference(monkeypatch
     a.mix_out_candidates = [_out(3 * _grid())]
     b.mix_in_candidates = [_in(3 * _grid())]
     # Fensterlaenge als messbarer Stellvertreter: der Produktpfad wertet nur
-    # vorhandene Kurven aus und darf hier keine Modellinferenz benoetigen.
-    monkeypatch.setattr(deep_features, '_local_stems',
-                        lambda track, start, end: {'bass': end - start})
-    monkeypatch.setattr(deep_features, '_local_embedding', lambda *args: None)
+    # vorhandene Messwerte aus und darf hier keine Modellinferenz benoetigen.
+    spans = []
+
+    def local_embedding(track, start, end):
+        spans.append(end - start)
+        return [1.] + [0.] * 63
+
+    monkeypatch.setattr(deep_features, '_local_embedding', local_embedding)
     candidates = build_pair_candidates(a, b)
     assert {p.blend_bars for p in candidates} == {16, 32}
     for candidate in candidates:
-        features = candidate.flags['deep_features']
-        assert features['stems_a']['bass'] == pytest.approx(candidate.overlap_sec)
-        assert features['stems_b']['bass'] == pytest.approx(candidate.overlap_sec)
-        assert features['affects_score'] is False
+        assert any(span == pytest.approx(candidate.overlap_sec) for span in spans)
+        assert candidate.flags['deep_features']['affects_score'] is False
     assert candidates[0].score == candidates[1].score

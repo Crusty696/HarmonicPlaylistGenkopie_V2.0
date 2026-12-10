@@ -1234,7 +1234,8 @@ def _bpm_advice(bpm_a: float, bpm_b: float) -> str:
 
   diff = bpm_b - bpm_a
   abs_diff, relation = _effective_bpm_diff(bpm_a, bpm_b)
-  pct = abs(diff / bpm_a) * 100  # Pitch-Prozent-Aenderung
+  pitch = (bpm_a / bpm_b - 1.0) * 100
+  pct = abs(pitch)
 
   # Audit-Fix 2026-07-21: Half/Double-Beziehung UNABHAENGIG von der 2.0-Grenze
   # behandeln. Vorher fiel z.B. 140->73 (double, eff. Diff ~3 BPM) in die
@@ -1255,13 +1256,13 @@ def _bpm_advice(bpm_a: float, bpm_b: float) -> str:
   if abs_diff < 0.3:
     return f"{bpm_a:.1f} → {bpm_b:.1f} — Match, kein Pitching noetig"
   elif abs_diff <= 2.0:
-    direction = "runter" if diff < 0 else "rauf"
-    return f"{bpm_a:.1f} → {bpm_b:.1f} (Diff {diff:+.1f}) — Pitch-Fader {pct:.1f}% {direction}"
+    direction = "runter" if pitch < 0 else "rauf"
+    return f"{bpm_a:.1f} → {bpm_b:.1f} (Diff {diff:+.1f}) — Deck B: Pitch-Fader {pct:.1f}% {direction}"
   elif abs_diff <= 5.0:
-    direction = "runter" if diff < 0 else "rauf"
+    direction = "runter" if pitch < 0 else "rauf"
     return (
       f"{bpm_a:.1f} → {bpm_b:.1f} (Diff {diff:+.1f})"
-      f" — {pct:.1f}% {direction} pitchen, frueh beginnen"
+      f" — Deck B: {pct:.1f}% {direction} pitchen, frueh beginnen"
     )
   elif abs_diff <= 10.0:
     return f"{bpm_a:.1f} → {bpm_b:.1f} (Diff {diff:+.1f}) — Tempo im Intro angleichen"

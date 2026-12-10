@@ -229,3 +229,143 @@ def test_model8_window_endpoint_is_valid_but_excess_is_not():
     rows[-1, 0] = 60.01
     with pytest.raises(NativeContractError):
         validate_model_rows(rows, 60*44100)
+
+
+def test_audioread_stream_backward_seek_resets_eof_and_pending_output(tmp_path, monkeypatch):
+    import numpy as np
+    import soundfile as sf
+
+    source_file = tmp_path / 'fallback.m4a'
+    source_file.write_bytes(b'fake-m4a')
+    pcm = np.arange(2048, dtype='<i2').reshape(1024, 2)
+    blocks = [pcm[:512].tobytes(), pcm[512:].tobytes()]
+
+    class FakeAudioreadSource:
+        samplerate = 44100
+        channels = 2
+
+        def __iter__(self):
+            return iter(blocks)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(sf, 'SoundFile', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('no sf')))
+    monkeypatch.setattr(reader_module.NativeAudioReader, '_audioread_source',
+                        lambda self, _path: FakeAudioreadSource())
+
+    reader = reader_module.NativeAudioReader(None, source_file, use_rekordbox=False)
+    try:
+        first_left, first_right = reader.read(0, 256)
+        tail_left, tail_right = reader.read(512, 512)
+        assert reader._audioread_state['eof'] is True
+        reread_left, reread_right = reader.read(0, 256)
+        np.testing.assert_allclose(reread_left, first_left)
+        np.testing.assert_allclose(reread_right, first_right)
+        assert tail_left.shape == (512,) and tail_right.shape == (512,)
+    finally:
+        reader.close()
+
+
+def test_audioread_stream_backward_seek_discards_buffered_frames(tmp_path, monkeypatch):
+    """Rueckspruenge direkt nach dem Lesen duerfen keine Frames des alten Laufs liefern."""
+    import numpy as np
+    import soundfile as sf
+
+    source_file = tmp_path / 'fallback.m4a'
+    source_file.write_bytes(b'fake-m4a')
+    pcm = np.arange(2048, dtype='<i2').reshape(1024, 2)
+    blocks = [pcm[:512].tobytes(), pcm[512:].tobytes()]
+
+    class FakeAudioreadSource:
+        samplerate = 44100
+        channels = 2
+
+        def __iter__(self):
+            return iter(blocks)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(sf, 'SoundFile', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('no sf')))
+    monkeypatch.setattr(reader_module.NativeAudioReader, '_audioread_source',
+                        lambda self, _path: FakeAudioreadSource())
+
+    reader = reader_module.NativeAudioReader(None, source_file, use_rekordbox=False)
+    try:
+        first_left, first_right = reader.read(0, 256)
+        # 256 Frames des ersten Blocks liegen jetzt noch im Ausgabepuffer.
+        assert len(reader._audioread_state['pending_output']) > 0
+        reread_left, reread_right = reader.read(0, 256)
+        np.testing.assert_allclose(reread_left, first_left)
+        np.testing.assert_allclose(reread_right, first_right)
+    finally:
+        reader.close()
+
+
+def test_native_beat_pipeline_worker_uses_reader_contract_convention_for_mono_downmix(tmp_path, monkeypatch):
+    import json
+    from hpg_core.ai_models import native_beat_pipeline_worker as worker
+    from hpg_core.ai_models import native_beat_boundaries as boundaries
+    from hpg_core.ai_models.reader_contract import NATIVE_BEAT_INPUT_CONVENTIONS
+
+    source = tmp_path / 'surround.ogg'
+    source.write_bytes(b'fake-surround')
+
+    class FakeReader:
+        frames = 44100 * 48
+        channels = 1
+        backend = 'hpg-libsndfile-mono-downmix-44100'
+        path = source
+        owner = None
+
+        def __init__(self, image, path, use_rekordbox=False):
+            pass
+
+        def metadata(self):
+            return dict(
+                backend=self.backend,
+                source_sample_rate=44100,
+                output_sample_rate=44100,
+                source_frames=self.frames,
+                output_frames=self.frames,
+                source_channels=6,
+                output_channels=1,
+            )
+
+    class FakeProcessor:
+        stored_mode = False
+        window_start = 0
+
+        def __init__(self, image, reader):
+            pass
+
+        def refine(self, grid, bpm_hundredths, chunked):
+            return grid, bpm_hundredths
+
+    class FakeImage:
+        def function(self, *args, **kwargs):
+            return lambda *_a: 0
+
+    data = snapshot()
+    monkeypatch.setattr(worker, '_used', False)
+    monkeypatch.setattr(worker, 'NativeImage', FakeImage)
+    monkeypatch.setattr(worker, 'bind_reader_imports', lambda _image: None)
+    monkeypatch.setattr(worker, '_bind_tensorflow', lambda _image: object())
+    monkeypatch.setattr(worker, 'NativeAudioReader', FakeReader)
+    monkeypatch.setattr(worker, 'NativeGridProcessor', FakeProcessor)
+    monkeypatch.setattr(worker, '_hashes', lambda _dir, model_id: native.MODEL_HASHES[model_id])
+    monkeypatch.setattr(boundaries, 'run', lambda *a, **k: (
+        data['grid'], int(round(data['bpm'] * 100)),
+        [[row['pos'] / 44100, row['numBar']] for row in data['grid']],
+        data['model_coverage'],
+    ))
+
+    req = json.dumps(dict(
+        path=str(source),
+        source_identity=worker._source_identity(source),
+        configuration=4,
+    )).encode('utf-8')
+    payload = json.loads(worker._handle(req).decode('utf-8'))
+    assert payload['input_convention'] == NATIVE_BEAT_INPUT_CONVENTIONS['hpg-libsndfile-mono-downmix-44100']
+    assert payload['input_convention'] == 'hpg-libsndfile-mono-downmix-planar-float32'

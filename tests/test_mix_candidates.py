@@ -298,6 +298,25 @@ def test_candidate_confidence_formel():
                                 key_confidence_lokal=None, covered=False) == pytest.approx((0.4 + 0.2 + 0.0) / 3)
 
 
+def test_build_track_candidates_uses_mood_at_each_timestamp(monkeypatch):
+    from hpg_core import mix_candidates as mc
+
+    candidates = [mc.MixCandidate(t=time) for time in (5.0, 15.0, 25.0)]
+    observed = []
+    monkeypatch.setattr(mc, "collect_candidate_times", lambda **kwargs: (candidates, []))
+    monkeypatch.setattr(mc, "measure_candidate_window",
+                        lambda *args, **kwargs: observed.append(kwargs["pssi_mood"]))
+    phrases = [{"start_s": 0.0, "end_s": 10.0, "mood": 1},
+               {"start_s": 10.0, "end_s": 20.0, "mood": 2}]
+    mc.build_track_candidates(
+        "synthetic.wav", bpm=120.0, duration=30.0, first_downbeat=0.0,
+        downbeat_confidence=1.0, phrase_confidence=1.0, phrase_anchor=0.0,
+        phrase_unit=8, sections=[], phrases=phrases, cues=[], analyzer_in=None,
+        analyzer_out=None, outro_covered=True,
+    )
+    assert observed == [1, 2, None]
+
+
 def test_build_track_candidates_end_to_end_synthetisch(tmp_path):
     path = _kick_track(tmp_path, sekunden=120.0)
     sections = [{"label": "intro", "start_time": 0.0, "end_time": 15.0, "avg_energy": 20.0},

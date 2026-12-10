@@ -819,6 +819,7 @@ class NativeAudioReader:
         state['source'] = self._audioread_source(self.path)
         state['iterator'] = iter(state['source'])
         state['pending'] = np.empty((0, state['source_channels']), np.float32)
+        state['pending_output'] = np.empty((0, state['channels']), np.float32)
         state['source_eof'] = False
         state['empty_blocks'] = 0
         state['source_read'] = 0
@@ -827,6 +828,7 @@ class NativeAudioReader:
                                        dtype='float32', quality='HQ'))
         state['position'] = 0
         state['generated'] = 0
+        state['eof'] = False
         self._skip_audioread_frames(state['frame_offset'])
 
     def _pull_audioread_stream(self):

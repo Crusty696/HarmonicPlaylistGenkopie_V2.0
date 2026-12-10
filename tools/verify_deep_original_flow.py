@@ -37,10 +37,9 @@ def main():
     os.environ['HPG_CACHE_FILE'] = str(root / 'analysis.db')
     if args.reuse_features:
         os.environ['HPG_FEATURE_REUSE_REPORT'] = str(args.reuse_features.resolve(strict=True))
-    for flag in ('HPG_STEMS', 'HPG_EMBEDDINGS', 'HPG_NATIVE_PHRASE'):
+    for flag in ('HPG_EMBEDDINGS', 'HPG_NATIVE_PHRASE'):
         os.environ[flag] = '1'
     if args.skip_features:
-        os.environ['HPG_STEMS'] = '0'
         os.environ['HPG_EMBEDDINGS'] = '0'
     from hpg_core.parallel_analyzer import ParallelAnalyzer
     from hpg_core import caching
@@ -93,11 +92,11 @@ def main():
                 (root / f'track-{index}.json').write_text(json.dumps(snapshot, indent=2,
                     ensure_ascii=False, allow_nan=False), encoding='utf-8')
                 row.update(bpm=track.bpm, grid=track.beatgrid_status,
-                           stems=track.stem_analysis, embedding_status=track.embedding_analysis.get('status'),
+                           embedding_status=track.embedding_analysis.get('status'),
                            native_status=track.native_phrase_analysis.get('status'))
                 # Zusatzmerkmale mit Status unavailable duerfen die gueltige
                 # Basisanalyse nicht verwerfen. Direkter Readback prueft den
-                # Cache, ohne ueber analyze_files sofort erneut Stem-Inferenz
+                # Cache, ohne ueber analyze_files sofort erneut Modellinferenz
                 # anzustossen.
                 if not reused_track:
                     key = caching.generate_cache_key(str(path), track.rekordbox_signature)
@@ -107,7 +106,6 @@ def main():
                         row['cache_reused'] = cached is not None
                         if cached is not None:
                             row['cache_feature_statuses'] = dict(
-                                stems=cached.stem_analysis.get('status'),
                                 embedding=cached.embedding_analysis.get('status'))
                 tracks.append(track)
             save()

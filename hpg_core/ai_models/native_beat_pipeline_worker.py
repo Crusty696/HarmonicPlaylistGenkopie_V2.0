@@ -22,6 +22,7 @@ from .native_beat_selection import (
     stable_full_window_start, canonical_model7_rows,
 )
 from .native_grid_processor import NativeGridProcessor
+from .reader_contract import NATIVE_BEAT_INPUT_CONVENTIONS
 
 TF_SHA256 = 'b158ff8fdd75723871c5966ec8c1f7c8cda888c9d836365e3b1976966c718424'
 _used = False
@@ -437,7 +438,8 @@ def _handle(payload):
         executable_sha256=SHA256, tensorflow_sha256=TF_SHA256, model_id=model_id,
         model_hashes=hashes, verified=False, beats=rows, grid=grid,
         bpm=final_bpm if segmented is not None else final_bpm/100., selection=selection, reader=reader_metadata,
-        input_convention=f"{reader.backend}-planar-float32", frames=frames,
+        input_convention=NATIVE_BEAT_INPUT_CONVENTIONS.get(
+            reader.backend, f"{reader.backend}-planar-float32"), frames=frames,
         chunked=selection['chunked'], boundary_contract=boundary_contract,
         model_coverage=coverage, verification=verification)
     if mode == 2 and selection['configuration'] == 4:

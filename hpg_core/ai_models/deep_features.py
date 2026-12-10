@@ -1,4 +1,4 @@
-"""Gemeinsamer Track-/Cachevertrag für Stems und Audio-Embeddings.
+"""Track-/Cachevertrag der Audio-Embeddings.
 
 Noch unkalibrierte Merkmale bleiben diagnostisch. Fehlende Messungen sind
 keine Nullwerte und ändern weder Synchron-Gates noch Playlist-Gewichte.
@@ -15,7 +15,6 @@ import threading
 
 from .feature_audio import source_identity
 from .rekordbox_runtime import REKORDBOX_ROOT
-from .stem_model_hashes import MODEL_HASHES
 from .reader_contract import READER_BACKENDS, source_duration_tolerance as _source_duration_tolerance
 
 EMBEDDING_HASH = '27d9ad6e13c077f0c0a20cd786b0c746312aebfc1063f56011defdc10e574c4e'
@@ -25,7 +24,6 @@ UMAP_HASHES = {
     'umap_model': 'ba50cc71849ffef6c1eb6d7fb4e46b56094c4e7e3f092b74c831741acc583323',
     'umap_norm_after': '4fe1a26467ce24eb144ad6acb4307abfd6f64143f40d781b03a8496236e25aa2',
 }
-DLL_HASH = 'a94ddfd5e45507f0be5cadb9e46b929433cbe2a26191ee0afb762053148bdd4b'
 EMBEDDING_WINDOW_SECONDS = 29.
 
 _DIGEST_LOCK = threading.Lock()
@@ -39,11 +37,7 @@ _COMMON_PRODUCER_FILES = (
     'hpg_core/ai_models/feature_reuse.py',
 )
 PRODUCER_FILES_BY_KIND = {
-    'stems': _COMMON_PRODUCER_FILES + (
-        'hpg_core/ai_models/stem_model_hashes.py',
-        'hpg_core/stem_analyzer.py',
-    ),
-    'embedding': _COMMON_PRODUCER_FILES + (
+    'embedding':_COMMON_PRODUCER_FILES + (
         'hpg_core/ai_models/embedding_predictor.py',
         'hpg_core/ai_models/onnx_engine.py',
     ),
@@ -62,26 +56,21 @@ def _feature_timeout_seconds(kind, duration):
             raise ValueError('Invalid embedding duration')
         windows_count = math.ceil(duration / EMBEDDING_WINDOW_SECONDS)
         return min(180., max(30., 15. + windows_count))
-    if kind == 'stems':
-        return 240.
     raise ValueError('Unknown deep-feature kind')
 
 
 def config():
     root = REKORDBOX_ROOT
     embed_root = root/'models'/'embed_model'
-    return dict(stem_dll=str(root/'Demucs3.dll'),
-        stem_dir=os.environ.get('HPG_STEM_MODEL_DIR', str(Path.home()/'.hpg/models/demucs3_model')),
-        embedding_model=os.environ.get('HPG_EMBEDDING_MODEL', str(embed_root/'cnn_embedding.onnx')),
+    return dict(embedding_model=os.environ.get('HPG_EMBEDDING_MODEL', str(embed_root/'cnn_embedding.onnx')),
         energy_model=str(embed_root/'model_energy.onnx'),
         umap_norm_before=str(embed_root/'norm_before_umap.onnx'),
         umap_model=str(embed_root/'umap_embedder.onnx'),
         umap_norm_after=str(embed_root/'norm_after_umap.onnx'),
-        # Die Zusatzanalysen sind standardmaessig opt-in (HPG_STEMS=1 /
-        # HPG_EMBEDDINGS=1); ihre unkalibrierten Werte bleiben diagnostisch und
-        # veraendern das Scoring erst bei einer ausdruecklich gesetzten
-        # Ablationsgewichtung.
-        prefer_directml=True, stems_enabled=os.environ.get('HPG_STEMS', '0') == '1',
+        # Die Zusatzanalyse ist standardmaessig opt-in (HPG_EMBEDDINGS=1); ihre
+        # unkalibrierten Werte bleiben diagnostisch und veraendern das Scoring
+        # erst bei einer ausdruecklich gesetzten Ablationsgewichtung.
+        prefer_directml=True,
         embedding_enabled=os.environ.get('HPG_EMBEDDINGS', '0') == '1')
 
 
@@ -113,11 +102,7 @@ def _digest(path):
 
 def identities(settings, kind=None):
     if kind is None:
-        return {name: identities(settings, name) for name in ('stems', 'embedding')}
-    if kind == 'stems':
-        return dict(dll=_digest(settings['stem_dll']) if settings['stems_enabled'] else None,
-            stems=({name: _digest(Path(settings['stem_dir'])/name) for name in MODEL_HASHES}
-                   if settings['stems_enabled'] else {}))
+        return {'embedding': identities(settings, 'embedding')}
     if kind == 'embedding':
         names = ('embedding_model', 'energy_model', 'umap_norm_before', 'umap_model', 'umap_norm_after')
         return {name: (_digest(settings[name]) if settings['embedding_enabled'] else None)
@@ -128,7 +113,7 @@ def identities(settings, kind=None):
 def config_fingerprint(settings=None, kind=None):
     settings = config() if settings is None else settings
     if kind is None:
-        return {name: config_fingerprint(settings, name) for name in ('stems', 'embedding')}
+        return {'embedding': config_fingerprint(settings, 'embedding')}
     if kind not in PRODUCER_FILES_BY_KIND:
         raise ValueError('Unknown deep-feature kind')
     from .native_audio_reader import CONTRACT as audio_reader_contract
@@ -139,11 +124,9 @@ def config_fingerprint(settings=None, kind=None):
     producer_hashes['hpg_core/ai_models/deep_feature_worker.py#' + kind] = producer_digest(kind)
     if any(value is None for value in producer_hashes.values()):
         raise ValueError('Deep-feature producer identity unavailable')
-    # Native reader and format fallback can use these for either feature type.
+    # Native reader and format fallback use these alongside the model runtime.
     distributions = ('numpy', 'soundfile', 'soxr', 'audioread', 'imageio-ffmpeg',
-                     'pefile', 'mutagen')
-    if kind == 'embedding':
-        distributions += ('onnxruntime', 'onnxruntime-directml')
+                     'pefile', 'mutagen', 'onnxruntime', 'onnxruntime-directml')
     runtime_versions = {}
     for distribution in distributions:
         try:
@@ -160,12 +143,9 @@ def config_fingerprint(settings=None, kind=None):
         python_version = '.'.join(map(str, sys.version_info[:3]))
     except Exception:
         python_version = None
-    kind_settings = ({key: settings[key] for key in
-                      ('stems_enabled', 'stem_dll', 'stem_dir', 'prefer_directml')}
-                     if kind == 'stems' else
-                     {key: settings[key] for key in
-                      ('embedding_enabled', 'embedding_model', 'energy_model', 'umap_norm_before',
-                       'umap_model', 'umap_norm_after', 'prefer_directml')})
+    kind_settings = {key: settings[key] for key in
+                     ('embedding_enabled', 'embedding_model', 'energy_model', 'umap_norm_before',
+                      'umap_model', 'umap_norm_after', 'prefer_directml')}
     return hashlib.sha256(json.dumps(dict(version=5, kind=kind, config=kind_settings,
         hashes=identities(settings, kind), audio_reader_contract=audio_reader_contract,
         audio_extensions=sorted(SUPPORTED_AUDIO_EXTENSIONS),
@@ -183,149 +163,117 @@ def attach(track):
     try:
         _attach(track)
     except Exception as error:
-        # Fehler einer späteren Zusatzmessung verwerfen keine bereits
-        # abgeschlossene Stem- oder Embeddingmessung.
+        # Ein spaeter Fehler verwirft keine bereits abgeschlossene Messung.
         try:
-            expected_fingerprints = config_fingerprint()
+            expected_fingerprint = config_fingerprint()['embedding']
         except Exception:
-            expected_fingerprints = {}
-        for kind, field in (('stems', 'stem_analysis'), ('embedding', 'embedding_analysis')):
-            expected_fingerprint = expected_fingerprints.get(kind)
-            fallback_fingerprint = expected_fingerprint or '0'*64
-            current = getattr(track, field, {})
-            try:
-                validate(current, kind=kind, duration=track.duration,
-                         duration_tolerance=source_duration_tolerance(track.filePath))
-                expected_version = 5 if kind == 'embedding' else 3
-                if (current.get('status') != 'ok' or current.get('version') != expected_version
-                        or (expected_fingerprint is not None
-                            and current.get('fingerprint') != expected_fingerprint)):
-                    raise ValueError('no completed feature result')
-            except Exception:
-                current = _empty(kind, track.duration, fallback_fingerprint, 'unavailable',
-                                 type(error).__name__)
-                setattr(track, field, current)
+            expected_fingerprint = None
+        current = getattr(track, 'embedding_analysis', {})
+        try:
+            validate(current, kind='embedding', duration=track.duration,
+                     duration_tolerance=source_duration_tolerance(track.filePath))
+            if (current.get('status') != 'ok' or current.get('version') != 5
+                    or (expected_fingerprint is not None
+                        and current.get('fingerprint') != expected_fingerprint)):
+                raise ValueError('no completed feature result')
+        except Exception:
+            track.embedding_analysis = _empty(
+                'embedding', track.duration, expected_fingerprint or '0'*64,
+                'unavailable', type(error).__name__)
 
 
 def _attach(track):
     """Fast-/Vollpfad teilen diesen Aufruf nach Fertigstellung der Basisanalyse."""
     settings = config()
-    fingerprints = config_fingerprint(settings)
-    if not settings['stems_enabled'] and not settings['embedding_enabled']:
-        for kind, field in (('stems', 'stem_analysis'),
-                            ('embedding', 'embedding_analysis')):
-            setattr(track, field, _empty(
-                kind, track.duration, fingerprints[kind], 'disabled',
-                'disabled_by_configuration'))
+    fingerprint = config_fingerprint(settings)['embedding']
+    disabled = _empty('embedding', track.duration, fingerprint, 'disabled',
+                      'disabled_by_configuration')
+    if not settings['embedding_enabled']:
+        track.embedding_analysis = disabled
         return
     from .cue_service import session
     from .feature_reuse import load
-    reused = load(track, fingerprints)
+    reused = load(track, fingerprint)
     if reused is not None:
-        for kind, field in (('stems', 'stem_analysis'), ('embedding', 'embedding_analysis')):
-            value = reused[field] if settings[kind + '_enabled'] else _empty(
-                kind, track.duration, fingerprints[kind], 'disabled',
-                'disabled_by_configuration')
-            setattr(track, field, value)
+        track.embedding_analysis = reused['embedding_analysis']
         return
-    found = identities(settings)
+    found = identities(settings, 'embedding')
     path = Path(track.filePath).resolve(strict=True)
     identity = source_identity(path)
     with session() as client:
-        # Kurze Embedding-Inferenz vor der erheblich längeren Stem-Trennung.
-        for kind, field in (('embedding', 'embedding_analysis'), ('stems', 'stem_analysis')):
-            fingerprint = fingerprints[kind]
-            current = getattr(track, field, {})
-            expected_version = 5 if kind == 'embedding' else 3
-            if (type(current) is dict and current.get('status') == 'ok'
-                    and current.get('version') == expected_version
-                    and current.get('fingerprint') == fingerprint):
-                try:
-                    validate(current, kind=kind, duration=track.duration,
-                             duration_tolerance=source_duration_tolerance(path))
-                    continue
-                except (ValueError, TypeError, KeyError):
-                    pass
-            if not settings[kind+'_enabled']:
-                result = _empty(kind, track.duration, fingerprint, 'disabled', 'disabled_by_configuration')
-            elif ((kind == 'stems' and (found[kind]['dll'] != DLL_HASH or found[kind]['stems'] != MODEL_HASHES))
-                  or (kind == 'embedding' and (
-                      found[kind].get('embedding_model') != EMBEDDING_HASH
-                      or found[kind].get('energy_model') != ENERGY_HASH
-                      or any(found[kind].get(name) != digest
-                             for name, digest in UMAP_HASHES.items())))):
-                result = _empty(kind, track.duration, fingerprint, 'unsupported', 'missing_or_changed_model')
+        current = getattr(track, 'embedding_analysis', {})
+        if (type(current) is dict and current.get('status') == 'ok'
+                and current.get('version') == 5
+                and current.get('fingerprint') == fingerprint):
+            try:
+                validate(current, kind='embedding', duration=track.duration,
+                         duration_tolerance=source_duration_tolerance(path))
+                return
+            except (ValueError, TypeError, KeyError):
+                pass
+        if (found.get('embedding_model') != EMBEDDING_HASH
+                or found.get('energy_model') != ENERGY_HASH
+                or any(found.get(name) != digest for name, digest in UMAP_HASHES.items())):
+            result = _empty('embedding', track.duration, fingerprint, 'unsupported',
+                            'missing_or_changed_model')
+        else:
+            parameters = dict(path=str(path), identity=identity, kind='embedding',
+                              config=settings, fingerprint=fingerprint)
+            try:
+                result = client.deep_features(
+                    parameters,
+                    timeout_s=_feature_timeout_seconds('embedding', track.duration),
+                )
+            except Exception as error:
+                result = _empty('embedding', track.duration, fingerprint, 'unavailable',
+                                type(error).__name__)
+            if type(result) is not dict:
+                result = _empty('embedding', track.duration, fingerprint, 'unavailable',
+                                'invalid_feature_result_type')
+            elif result.get('status') != 'ok':
+                result = _empty('embedding', track.duration, fingerprint, 'unavailable',
+                                str(result.get('reason', 'service_failure')))
             else:
-                parameters = dict(path=str(path), identity=identity, kind=kind,
-                                  config=settings, fingerprint=fingerprint)
                 try:
-                    result = client.deep_features(
-                        parameters,
-                        timeout_s=_feature_timeout_seconds(kind, track.duration),
-                    )
-                except Exception as error:
-                    result = _empty(kind, track.duration, fingerprint, 'unavailable',
-                                    type(error).__name__)
-                if type(result) is not dict:
-                    result = _empty(kind, track.duration, fingerprint, 'unavailable',
-                                    'invalid_feature_result_type')
-                elif result.get('status') != 'ok':
-                    result = _empty(kind, track.duration, fingerprint, 'unavailable',
-                                    str(result.get('reason', 'service_failure')))
-                else:
-                    try:
-                        validate(result, kind=kind, duration=track.duration,
-                                 duration_tolerance=source_duration_tolerance(path))
-                        if result['fingerprint'] != fingerprint or source_identity(path) != identity:
-                            raise ValueError('Feature identity changed')
-                    except (ValueError, TypeError, KeyError):
-                        result = _empty(kind, track.duration, fingerprint, 'unavailable', 'invalid_feature_result')
-            setattr(track, field, result)
+                    validate(result, kind='embedding', duration=track.duration,
+                             duration_tolerance=source_duration_tolerance(path))
+                    if result['fingerprint'] != fingerprint or source_identity(path) != identity:
+                        raise ValueError('Feature identity changed')
+                except (ValueError, TypeError, KeyError):
+                    result = _empty('embedding', track.duration, fingerprint, 'unavailable',
+                                    'invalid_feature_result')
+        track.embedding_analysis = result
 
 
 def needs_refresh(track):
     """Erneuert nur optionale Merkmale, die laut aktueller Konfiguration fehlen."""
+    snapshot = getattr(track, 'embedding_analysis', {})
     try:
         settings = config()
-        fingerprints = config_fingerprint(settings)
+        fingerprint = config_fingerprint(settings)['embedding']
     except Exception:
-        return any(
-            type(snapshot := getattr(track, field, {})) is dict
-            and snapshot.get('status') == 'ok'
-            for field in ('stem_analysis', 'embedding_analysis')
-        )
-    for kind, field in (('stems', 'stem_analysis'), ('embedding', 'embedding_analysis')):
-        if not settings[kind + '_enabled']:
-            snapshot = getattr(track, field, {})
-            if (type(snapshot) is not dict
-                    or snapshot.get('status') != 'disabled'
-                    or snapshot.get('reason') != 'disabled_by_configuration'
-                    or snapshot.get('fingerprint') != fingerprints.get(kind)):
-                return True
-            continue
-        snapshot = getattr(track, field, {})
-        fingerprint = fingerprints.get(kind)
-        if type(snapshot) is not dict or snapshot.get('fingerprint') != fingerprint:
-            return True
-        status = snapshot.get('status')
-        if status == 'unavailable':
-            return True
-        if status == 'unsupported':
-            continue
-        expected_version = 5 if kind == 'embedding' else 3
-        if status != 'ok' or snapshot.get('version') != expected_version:
-            return True
-        try:
-            validate(snapshot, kind=kind, duration=track.duration,
-                     duration_tolerance=source_duration_tolerance(track.filePath))
-        except (ValueError, TypeError, KeyError):
-            return True
+        return type(snapshot) is dict and snapshot.get('status') == 'ok'
+    if type(snapshot) is not dict or snapshot.get('fingerprint') != fingerprint:
+        return True
+    status = snapshot.get('status')
+    if not settings['embedding_enabled']:
+        return status != 'disabled' or snapshot.get('reason') != 'disabled_by_configuration'
+    if status == 'unavailable':
+        return True
+    if status == 'unsupported':
+        return False
+    if status != 'ok' or snapshot.get('version') != 5:
+        return True
+    try:
+        validate(snapshot, kind='embedding', duration=track.duration,
+                 duration_tolerance=source_duration_tolerance(track.filePath))
+    except (ValueError, TypeError, KeyError):
+        return True
     return False
 
 
 def transient_failure(track):
-    return any(getattr(track, field, {}).get('status') == 'unavailable'
-               for field in ('stem_analysis', 'embedding_analysis'))
+    return getattr(track, 'embedding_analysis', {}).get('status') == 'unavailable'
 
 
 def _finite(value):
@@ -340,39 +288,6 @@ def _finite(value):
 def _unit(vector):
     return (type(vector) is list and len(vector) == 64 and all(_finite(x) for x in vector)
             and abs(sum(x*x for x in vector)-1.) <= 1e-4)
-
-
-def _local_stems(track, start, end):
-    snapshot = getattr(track, 'stem_analysis', {})
-    if (type(snapshot) is not dict or snapshot.get('status') != 'ok'
-            or not _finite(start) or not _finite(end)
-            or not _finite(getattr(track, 'duration', None))
-            or not 0 <= start < end <= track.duration):
-        return None
-    measured_duration = snapshot.get('duration')
-    duration_tolerance = source_duration_tolerance(track.filePath)
-    if (not _finite(measured_duration)
-            or abs(measured_duration-track.duration) > duration_tolerance):
-        return None
-    data = snapshot.get('data')
-    curves = data.get('curves') if type(data) is dict else None
-    if type(curves) is not dict or set(curves) != {'vocals', 'bass', 'drums', 'other'}:
-        return None
-    result = {}
-    for name, curve in curves.items():
-        if type(curve) is not list or len(curve) != math.ceil(measured_duration):
-            return None
-        energy, covered = 0., 0.
-        for index in range(int(math.floor(start)), int(math.ceil(end))):
-            if index >= len(curve) or not _finite(curve[index]) or curve[index] < 0:
-                return None
-            weight = min(end, index+1.)-max(start, float(index))
-            energy += weight*curve[index]**2
-            covered += weight
-        if covered <= 0:
-            return None
-        result[name] = math.sqrt(energy/covered)
-    return result
 
 
 def _local_embedding(track, start, end):
@@ -433,46 +348,13 @@ def pair_diagnostics(track_a, track_b, start_a, start_b, blend_bars, *,
     end_b = start_b + overlap_sec*source_b_rate
     if end_a <= start_a or end_b <= start_b:
         return {}
-    stems_a, stems_b = _local_stems(track_a, start_a, end_a), _local_stems(track_b, start_b, end_b)
     embedding_a = _local_embedding(track_a, start_a, end_a)
     embedding_b = _local_embedding(track_b, start_b, end_b)
-    similarity = None
-    if embedding_a is not None and embedding_b is not None:
-        similarity = max(-1., min(1., sum(a*b for a, b in zip(embedding_a, embedding_b))))
-    if stems_a is None and stems_b is None and similarity is None:
+    if embedding_a is None or embedding_b is None:
         return {}
-    bass_swap = None
-    if stems_a is not None and stems_b is not None and type(blend_bars) is int and blend_bars > 1:
-        candidates = []
-        if blend_bars <= 256:
-            candidate_bars = range(1, blend_bars)
-        else:
-            candidate_bars = sorted({
-                max(1, min(blend_bars-1, round(blend_bars*f)))
-                for f in (.25, .5, .75)
-            })
-        bar_duration = overlap_sec / blend_bars
-        for bar in candidate_bars:
-            fraction = bar / blend_bars
-            time_a = start_a + overlap_sec*fraction
-            time_b = start_b + overlap_sec*fraction*source_b_rate
-            local_a = _local_stems(track_a, time_a, min(end_a, time_a+bar_duration))
-            local_b = _local_stems(track_b, time_b,
-                                   min(end_b, time_b+bar_duration*source_b_rate))
-            if local_a is not None and local_b is not None:
-                bass_a, bass_b = local_a['bass'], local_b['bass']
-                if max(bass_a, bass_b) <= 1e-8:
-                    continue
-                imbalance = abs(bass_a-bass_b) / max(bass_a, bass_b, 1e-8)
-                shared_activity = min(bass_a, bass_b)
-                candidates.append((imbalance, -shared_activity, bar, time_a, time_b))
-        if candidates:
-            _, _, bar, time_a, time_b = min(candidates)
-            bass_swap = dict(relative_bar=bar, time_a_s=time_a, time_b_s=time_b,
-                             recommendation_only=True, observed_bass_stop=False)
-    return dict(stems_a=stems_a, stems_b=stems_b, embedding_cosine=similarity,
-                stem_resolution_s=1., embedding_resolution_s=29., calibrated=False,
-                bass_swap=bass_swap, affects_score=False)
+    similarity = max(-1., min(1., sum(a*b for a, b in zip(embedding_a, embedding_b))))
+    return dict(embedding_cosine=similarity, embedding_resolution_s=29.,
+                calibrated=False, affects_score=False)
 
 
 def validate(value, *, kind, duration, duration_tolerance=1/16000.):
@@ -501,27 +383,7 @@ def validate(value, *, kind, duration, duration_tolerance=1/16000.):
             or value['version'] in (3, 4, 5) and data.get('reader_contract') not in READABLE_CONTRACTS
             or value['version'] < 3 and 'reader_contract' in data):
         raise ValueError('Invalid deep-feature reader provenance')
-    if kind == 'stems':
-        fields = {'curves', 'hop_s', 'sample_rate', 'samples', 'model_sha256', 'dll_sha256',
-                  'provider_request', 'provider_verified', 'scale', 'calibrated'}
-        if value['version'] >= 2:
-            fields.add('reader_backend')
-        if value['version'] == 3:
-            fields.add('reader_contract')
-        if (set(data) != fields or data['model_sha256'] != MODEL_HASHES['hdemucs.onnx']
-                or data['dll_sha256'] != DLL_HASH or data['hop_s'] != 1.
-                or type(data['sample_rate']) is not int or data['sample_rate'] != 44100
-                or type(data['samples']) is not int
-                or abs(data['samples']/44100.-measured_duration) > 1/44100.
-                or data['scale'] != 'stereo_rms_normalized_pcm' or data['calibrated'] is not False
-                or data['provider_verified'] is not False or data['provider_request'] not in ('DirectML', 'CPU')
-                or type(data['curves']) is not dict or set(data['curves']) != {'vocals', 'bass', 'drums', 'other'}):
-            raise ValueError('Invalid stem contract')
-        for curve in data['curves'].values():
-            if (type(curve) is not list or len(curve) != math.ceil(data['samples']/44100.)
-                    or any(not _finite(x) or x < 0 for x in curve)):
-                raise ValueError('Invalid stem curve')
-    elif kind == 'embedding':
+    if kind == 'embedding':
         fields = {'vector', 'windows', 'model_sha256', 'providers', 'calibrated', 'aggregation'}
         if value['version'] >= 2:
             fields.add('reader_backend')

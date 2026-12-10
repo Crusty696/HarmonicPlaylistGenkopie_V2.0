@@ -12,6 +12,7 @@ class ResultPublicationMixin:
         toolbar.export_clicked.connect(self.export_playlist)
         playlist_panel.export_clicked.connect(self.export_playlist)
         playlist_panel.preview_clicked.connect(self.preview_transitions)
+        playlist_panel.transition_preview_requested.connect(self._open_transition_preview)
         playlist_panel.restart_clicked.connect(self.restart_app)
         playlist_panel.playlist_reordered.connect(self._on_playlist_reordered)
         playlist_panel.reorder_failed.connect(self._on_playlist_reorder_failed)
@@ -27,6 +28,7 @@ class ResultPublicationMixin:
             (toolbar.export_clicked, self.export_playlist),
             (playlist_panel.export_clicked, self.export_playlist),
             (playlist_panel.preview_clicked, self.preview_transitions),
+            (playlist_panel.transition_preview_requested, self._open_transition_preview),
             (playlist_panel.restart_clicked, self.restart_app),
             (playlist_panel.playlist_reordered, self._on_playlist_reordered),
             (playlist_panel.reorder_failed, self._on_playlist_reorder_failed),
@@ -154,6 +156,7 @@ class ResultPublicationMixin:
             if replaced is None:
                 raise RuntimeError("Toolbar konnte nicht atomar ersetzt werden")
             toolbar_swapped = True
+            new_toolbar.hide()
             self.content_stack.setCurrentIndex(current_index)
         except Exception:
             if toolbar_swapped or self._right_layout.indexOf(new_toolbar) >= 0:
@@ -181,6 +184,8 @@ class ResultPublicationMixin:
                 widget.deleteLater()
             raise
 
+        new_playlist.layout().insertWidget(0, self.library_panel)
+        new_mix.select_transition(old_panels[1].selected_transition())
         self.playlist_panel = new_playlist
         self.mix_tips_panel = new_mix
         self.timeline_panel = new_timeline

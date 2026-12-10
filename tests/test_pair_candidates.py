@@ -141,6 +141,29 @@ def test_unverified_pssi_filter_does_not_mutate_stored_candidate():
     assert ranked[0].phrase_label == ''
 
 
+def test_unverified_pssi_mood_does_not_reach_ranking():
+    track = _track()
+    candidate = MixCandidate(t=60.0, schema=["sektion"],
+                             mood={"pssi_mood": 3, "brightness": 0.5})
+
+    assert _trusted_candidates(track, [candidate])[0].mood == {"brightness": 0.5}
+    assert candidate.mood == {"pssi_mood": 3, "brightness": 0.5}
+
+
+def test_verified_pssi_uses_local_phrase_for_legacy_candidates():
+    track = _track(beatgrid_source="rekordbox",
+                   phrases=[{"start_s": 0.0, "end_s": 10.0, "mood": 1},
+                            {"start_s": 10.0, "end_s": 20.0, "mood": 2}],
+                   phrase_grid=[0.0, 10.0, 20.0])
+    candidate = MixCandidate(t=15.0, schema=["sektion"], mood={"pssi_mood": 1})
+    uncovered = MixCandidate(t=25.0, schema=["sektion"], mood={"pssi_mood": 1})
+
+    ranked = _trusted_candidates(track, [candidate, uncovered])
+
+    assert [point.mood.get("pssi_mood") for point in ranked] == [2, None]
+    assert candidate.mood == {"pssi_mood": 1}
+
+
 def _out(t, **kw):
     c = MixCandidate(t=t, schema=["sektion"], section_label="main")
     for k, v in kw.items():
@@ -921,6 +944,28 @@ def test_explizite_vollstaendige_gewichte_erlauben_wirksame_nichtgewichtstoleran
 
 
 from hpg_core.pair_candidates import rank_pair_candidates, select_pair_candidate
+
+
+def test_rank_filters_local_quality_before_capping(monkeypatch):
+    from hpg_core import pair_candidates as pc
+
+    grid = _grid()
+    rejected = _voll(round(5 * grid, 3), kick_aktiv=False)
+    accepted = _voll(round(6 * grid, 3), kick_aktiv=False)
+    a = _track_mit_kandidaten("a.mp3", outs=[rejected, accepted])
+    b = _track_mit_kandidaten("b.mp3", ins=[_voll(round(3 * grid, 3), kick_aktiv=False)])
+    score_pair_original = pc.score_pair
+
+    def score_pair_with_low_groove(track_a, track_b, out_a, *args, **kwargs):
+        score, values, flags = score_pair_original(track_a, track_b, out_a, *args, **kwargs)
+        if out_a.t == rejected.t:
+            return 1.0, {**values, "groove": 0.0}, flags
+        return score, values, flags
+
+    monkeypatch.setattr(pc, "score_pair", score_pair_with_low_groove)
+    ranked = rank_pair_candidates(a, b, wahl={}, max_combinations=1)
+
+    assert {pair.t_out for pair in ranked} == {accepted.t}
 
 
 def test_bass_swap_geplant_hebt_kick_abzug_auf():

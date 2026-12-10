@@ -205,24 +205,28 @@ PARALLEL_HANG_DEADLINE_MAX = 1470  # Sekunden (24 Minuten 30 Sekunden)
 
 def analysis_timeout_seconds(worker_count: int = 1) -> float:
     """Begrenztes Trackbudget inklusive serieller Zusatzmodell-Warteschlange."""
+    import math
     import os
-    from .ai_models.deep_feature_runtime import MAX_STEM_TIMEOUT_SECONDS
 
     if type(worker_count) is not int or worker_count < 1:
         raise ValueError("worker_count muss eine positive Ganzzahl sein")
+    try:
+        base = float(os.environ.get("HPG_ANALYSIS_TIMEOUT") or PARALLEL_ANALYSIS_TIMEOUT)
+    except ValueError as error:
+        raise ValueError("HPG_ANALYSIS_TIMEOUT muss eine endliche positive Zahl sein") from error
+    if not math.isfinite(base) or base <= 0.0:
+        raise ValueError("HPG_ANALYSIS_TIMEOUT muss eine endliche positive Zahl sein")
     # Native Beat-/Phrasenjobs skalieren separat bis 420 s; hier ist Reservierung.
     # Bis zu worker_count
     # aktive Tracks teilen denselben Broker; Wartezeit zählt zum Gesamtbudget.
     from .ai_models.native_track_beats import enabled as native_beat_enabled
     from .ai_models.native_phrase_adapter import enabled as native_phrase_enabled
-    extra = (MAX_STEM_TIMEOUT_SECONDS if os.environ.get("HPG_STEMS", "0") == "1" else 0.)
-    # Embeddings bleiben auf 180 s begrenzt und werden vor Stems ausgeführt.
-    extra += 180. if os.environ.get("HPG_EMBEDDINGS", "0") == "1" else 0.
+    # Embeddings bleiben auf 180 s begrenzt.
+    extra = 180. if os.environ.get("HPG_EMBEDDINGS", "0") == "1" else 0.
     extra += 420. if native_beat_enabled() else 0.
     extra += 420. if native_phrase_enabled() else 0.
     # Mehr Prozesse als Kerne verlaengern die Zeit je Track; per Umgebung, damit
     # Hauptprozess und Worker dieselbe Frist sehen.
-    base = float(os.environ.get("HPG_ANALYSIS_TIMEOUT") or PARALLEL_ANALYSIS_TIMEOUT)
     if not extra:
         return base
     return min(base + worker_count * extra,

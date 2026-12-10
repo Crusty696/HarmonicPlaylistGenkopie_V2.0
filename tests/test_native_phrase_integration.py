@@ -349,3 +349,41 @@ def test_pair_grid_uses_native_boundaries_and_rejects_forged_provenance():
     assert not _auf_gitter(track, 30.1, 'in')
     snapshot['executable_sha256'] = '0'*64
     assert not _auf_gitter(track, 30., 'in')
+
+
+def test_invalid_ok_snapshot_fallback_resets_reader_backend_and_passes_validation(monkeypatch):
+    from contextlib import nullcontext
+    from hpg_core.ai_models import cue_service, native_phrase_adapter as npa
+
+    class DummyClient:
+        native_phrases = object()
+
+    monkeypatch.setattr(npa, 'enabled', lambda: True)
+    monkeypatch.setattr(npa, 'identity', lambda: dict(actual_sha256=npa.SHA256))
+    monkeypatch.setattr(cue_service, 'session', lambda: nullcontext(DummyClient()))
+    monkeypatch.setattr(npa, 'generate_phrases', lambda *a, **k: dict(
+        status='ok',
+        reason=None,
+        phrases=[dict(start_s=0., end_s=10., kind=1, mood=2, label='Intro')],
+        terminal_beat=16,
+        reader_backend='hpg-libsndfile',
+        raw_result=dict(input_grid=dict(
+            bpm_hundredths=12000, offset_ms=0, bar_position=1, key_index=0,
+        )),
+    ))
+
+    result = npa._analyze_track_phrases(
+        'track.wav',
+        bpm=120.0,
+        duration=120.0,
+        first_downbeat=0.0,
+        grid_usable=True,
+        usage_blocked=False,
+        imported_phrases=[],
+        reference_grid=[],
+        grid_source='audio',
+    )
+    assert result['status'] == 'unavailable'
+    assert result['reason'] == 'invalid_native_snapshot'
+    assert result['reader_backend'] is None
+    npa.validate_snapshot(result, duration=120.0, grid_verified=True, usage_blocked=False)

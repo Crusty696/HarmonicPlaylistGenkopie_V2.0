@@ -1,4 +1,4 @@
-"""Einmalprozess für Stem- oder Embedding-Merkmale, ohne Audio-Ausgabedateien."""
+"""Einmalprozess für Embedding-Merkmale, ohne Audio-Ausgabedateien."""
 import json
 import ast
 from pathlib import Path
@@ -41,9 +41,7 @@ def generate(request):
         source_context = sf.SoundFile(str(path), mode='r')
     with source_context as source:
         duration = len(source)/source.samplerate
-        if request['kind'] == 'stems':
-            result = _generate_stems(source, request)
-        elif request['kind'] == 'embedding':
+        if request['kind'] == 'embedding':
             result = _generate_embedding(source, request, duration)
         else:
             raise ValueError('Unknown feature kind')
@@ -53,16 +51,8 @@ def generate(request):
         result['reader_contract'] = audio_reader_contract
     if source_identity(path) != request['identity']:
         raise ValueError('Feature source changed')
-    version = 5 if request['kind'] == 'embedding' else 3
-    return dict(version=version, status='ok', reason=None, kind=request['kind'],
+    return dict(version=5, status='ok', reason=None, kind=request['kind'],
                 duration=duration, fingerprint=request['fingerprint'], data=result)
-
-
-def _generate_stems(source, request):
-    from ..stem_analyzer import analyze
-    return analyze(source, dll_path=request['config']['stem_dll'],
-        model_dir=request['config']['stem_dir'],
-        prefer_directml=request['config']['prefer_directml'] and not request.get('cpu_fallback', False))
 
 
 def _generate_embedding(source, request, duration):
@@ -185,11 +175,11 @@ def _generate_embedding(source, request, duration):
 
 def producer_digest(kind):
     """Hash shared dispatcher plus only selected model-generation branch."""
-    if kind not in ('stems', 'embedding'):
+    if kind != 'embedding':
         raise ValueError('Unknown feature kind')
     source = Path(__file__).read_text(encoding='utf-8')
     tree = ast.parse(source)
-    selected = {'generate', '_generate_stems' if kind == 'stems' else '_generate_embedding'}
+    selected = {'generate', '_generate_embedding'}
     parts = []
     for node in tree.body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):

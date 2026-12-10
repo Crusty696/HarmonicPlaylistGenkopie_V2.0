@@ -15,7 +15,6 @@ def test_rekordbox_artifacts_follow_shared_install_root(monkeypatch, tmp_path):
 
     paths = features.config()
 
-    assert Path(paths['stem_dll']) == tmp_path / 'Rekordbox' / 'Demucs3.dll'
     assert Path(paths['embedding_model']) == (
         tmp_path / 'Rekordbox' / 'models' / 'embed_model' / 'cnn_embedding.onnx'
     )
@@ -24,14 +23,13 @@ def test_rekordbox_artifacts_follow_shared_install_root(monkeypatch, tmp_path):
 def test_deep_features_default_to_opt_in_when_env_unset(monkeypatch):
     from hpg_core import config
 
-    monkeypatch.delenv('HPG_STEMS', raising=False)
     monkeypatch.delenv('HPG_EMBEDDINGS', raising=False)
     monkeypatch.setenv('HPG_NATIVE_BEAT', '0')
     monkeypatch.setenv('HPG_NATIVE_PHRASE', '0')
 
     settings = features.config()
 
-    assert settings['stems_enabled'] is False
+    assert not any('stem' in key for key in settings)
     assert settings['embedding_enabled'] is False
     assert config.analysis_timeout_seconds(1) == 180.
 
@@ -115,7 +113,7 @@ def test_embedding_roundtrip_and_vector_binding(monkeypatch):
     )
     monkeypatch.setattr(
         features, 'config_fingerprint',
-        lambda: {'stems': 'b'*64, 'embedding': 'a'*64},
+        lambda: {'embedding': 'a'*64},
     )
     track = Track(filePath='track.wav', fileName='track.wav', duration=58., bpm=120.,
                   analysis_mode="librosa_full_or_tail", embedding_analysis=current)
@@ -130,6 +128,20 @@ def test_embedding_roundtrip_and_vector_binding(monkeypatch):
         dict_to_track(value)
 
 
+def test_cached_track_with_former_stem_field_still_loads():
+    """Cache- und Set-Zeilen aus der Zeit mit Stems bleiben gueltig."""
+    from hpg_core.caching import track_to_dict, dict_to_track
+    value = track_to_dict(Track(filePath='track.wav', fileName='track.wav', duration=58.,
+                                bpm=120., analysis_mode="librosa_full_or_tail"))
+    value['stem_analysis'] = dict(version=1, kind='stems', duration=58., fingerprint='a'*64,
+                                  status='disabled', reason='disabled_by_configuration', data={})
+
+    restored = dict_to_track(value)
+
+    assert restored.bpm == 120.
+    assert not hasattr(restored, 'stem_analysis')
+
+
 def test_feature_failure_keeps_existing_dsp_track(monkeypatch):
     track = Track(filePath='track.wav', fileName='track.wav', duration=58., bpm=128., energy=73.)
     def broken(_track):
@@ -141,17 +153,15 @@ def test_feature_failure_keeps_existing_dsp_track(monkeypatch):
 
 
 def test_cached_disabled_features_refresh_when_later_enabled(monkeypatch):
-    settings = dict(stems_enabled=True, embedding_enabled=True)
-    fingerprints = {'stems': 'a'*64, 'embedding': 'b'*64}
+    settings = dict(embedding_enabled=True)
+    fingerprints = {'embedding': 'b'*64}
     monkeypatch.setattr(features, 'config', lambda: settings)
     monkeypatch.setattr(features, 'config_fingerprint', lambda _settings: fingerprints)
     monkeypatch.setattr(features, 'validate', lambda *_args, **_kwargs: None)
     track = Track(filePath='track.wav', fileName='track.wav', duration=58., bpm=120.,
-        stem_analysis=dict(status='disabled', fingerprint='c'*64),
         embedding_analysis=dict(status='disabled', fingerprint='d'*64))
 
     assert features.needs_refresh(track)
-    track.stem_analysis = dict(status='unsupported', fingerprint='a'*64)
     track.embedding_analysis = dict(status='unsupported', fingerprint='b'*64)
     assert not features.needs_refresh(track)
 
@@ -160,13 +170,12 @@ def test_disabled_features_clear_stale_cache_without_opening_model_service(
         monkeypatch, tmp_path):
     import builtins
 
-    settings = dict(stems_enabled=False, embedding_enabled=False)
-    fingerprints = {'stems': 'a'*64, 'embedding': 'b'*64}
+    settings = dict(embedding_enabled=False)
+    fingerprints = {'embedding': 'b'*64}
     monkeypatch.setattr(features, 'config', lambda: settings)
     monkeypatch.setattr(features, 'config_fingerprint', lambda _settings: fingerprints)
     track = Track(filePath=str(tmp_path/'missing.wav'), fileName='missing.wav',
         duration=58., bpm=120.,
-        stem_analysis=dict(status='ok', fingerprint='old-stems'),
         embedding_analysis=dict(status='ok', fingerprint='old-embedding'))
     assert features.needs_refresh(track)
 
@@ -179,14 +188,12 @@ def test_disabled_features_clear_stale_cache_without_opening_model_service(
 
     features.attach(track)
 
-    assert track.stem_analysis['status'] == 'disabled'
     assert track.embedding_analysis['status'] == 'disabled'
     assert not features.needs_refresh(track)
 
 
 def test_cache_hit_rechecks_ok_features_when_fingerprint_unavailable(monkeypatch):
-    monkeypatch.setattr(features, 'config', lambda: dict(
-        stems_enabled=True, embedding_enabled=True))
+    monkeypatch.setattr(features, 'config', lambda: dict(embedding_enabled=True))
     monkeypatch.setattr(features, 'config_fingerprint',
         lambda _settings: (_ for _ in ()).throw(OSError('model files unavailable')))
     monkeypatch.setattr(features, 'validate', lambda *_args, **_kwargs: None)
@@ -196,18 +203,13 @@ def test_cache_hit_rechecks_ok_features_when_fingerprint_unavailable(monkeypatch
     assert features.needs_refresh(track)
 
 
-@pytest.mark.parametrize('disabled_kind', ['stems', 'embedding'])
-def test_explicit_feature_reuse_respects_disabled_kind(monkeypatch, disabled_kind):
+@pytest.mark.parametrize('enabled', [True, False])
+def test_explicit_feature_reuse_respects_disabled_setting(monkeypatch, enabled):
     from hpg_core.ai_models import cue_service, feature_reuse
 
-    fields = {'stems': 'stem_analysis', 'embedding': 'embedding_analysis'}
-    fingerprints = {'stems': 'a'*64, 'embedding': 'b'*64}
-    settings = {kind + '_enabled': kind != disabled_kind for kind in fields}
-    reused = {field: (dict(status='unavailable', reason='stale_feature_producer')
-                      if kind == disabled_kind else dict(status='ok', fingerprint=fingerprints[kind]))
-              for kind, field in fields.items()}
-    monkeypatch.setattr(features, 'config', lambda: settings)
-    monkeypatch.setattr(features, 'config_fingerprint', lambda _: fingerprints)
+    reused = {'embedding_analysis': dict(status='ok', fingerprint='b'*64)}
+    monkeypatch.setattr(features, 'config', lambda: dict(embedding_enabled=enabled))
+    monkeypatch.setattr(features, 'config_fingerprint', lambda _: {'embedding': 'b'*64})
     monkeypatch.setattr(feature_reuse, 'load', lambda *_: reused)
     monkeypatch.setattr(cue_service, 'session',
                         lambda: pytest.fail('Wiederverwendung startet keine Inferenz'))
@@ -215,11 +217,11 @@ def test_explicit_feature_reuse_respects_disabled_kind(monkeypatch, disabled_kin
 
     features.attach(track)
 
-    disabled = getattr(track, fields[disabled_kind])
-    assert disabled == features._empty(disabled_kind, track.duration,
-        fingerprints[disabled_kind], 'disabled', 'disabled_by_configuration')
-    enabled_kind = next(kind for kind in fields if kind != disabled_kind)
-    assert getattr(track, fields[enabled_kind]) is reused[fields[enabled_kind]]
+    if enabled:
+        assert track.embedding_analysis is reused['embedding_analysis']
+    else:
+        assert track.embedding_analysis == features._empty(
+            'embedding', track.duration, 'b'*64, 'disabled', 'disabled_by_configuration')
 
 
 def test_expired_optional_budget_never_connects(monkeypatch):
@@ -233,16 +235,15 @@ def test_expired_optional_budget_never_connects(monkeypatch):
     assert result['reason'] == 'service_error:TimeoutError'
 
 
-@pytest.mark.parametrize('workers,stems,embedding,beats,phrases,expected', [
-    (1, '0', '0', '0', '0', 180.),
-    (1, '1', '1', '1', '1', 1440.),
-    (4, '1', '1', '1', '1', 1440.),
-    (4, '0', '1', '1', '1', 1440.),
+@pytest.mark.parametrize('workers,embedding,beats,phrases,expected', [
+    (1, '0', '0', '0', 180.),
+    (1, '1', '1', '1', 1200.),
+    (4, '1', '1', '1', 1440.),
+    (4, '0', '1', '1', 1440.),
 ])
 def test_track_budget_accounts_for_serial_models(
-        monkeypatch, workers, stems, embedding, beats, phrases, expected):
+        monkeypatch, workers, embedding, beats, phrases, expected):
     from hpg_core import config
-    monkeypatch.setenv('HPG_STEMS', stems)
     monkeypatch.setenv('HPG_EMBEDDINGS', embedding)
     monkeypatch.setenv('HPG_NATIVE_BEAT', beats)
     monkeypatch.setenv('HPG_NATIVE_PHRASE', phrases)
@@ -283,18 +284,12 @@ def test_attach_assigns_each_model_its_execution_budget(monkeypatch, tmp_path):
     from hpg_core.ai_models import cue_service as cs
     path = tmp_path / 'identity.wav'
     path.write_bytes(b'Nur Identitaet, keine Audiodaten')
-    settings = dict(stems_enabled=True, embedding_enabled=True)
-    monkeypatch.setattr(features, 'config', lambda: settings)
-    monkeypatch.setattr(features, 'config_fingerprint', lambda config: {
-        'stems': 'a'*64, 'embedding': 'a'*64,
-    })
-    monkeypatch.setattr(features, 'identities', lambda config: {
-        'stems': {'dll': features.DLL_HASH, 'stems': features.MODEL_HASHES},
-        'embedding': {
-            'embedding_model': features.EMBEDDING_HASH,
-            'energy_model': features.ENERGY_HASH,
-            **features.UMAP_HASHES,
-        },
+    monkeypatch.setattr(features, 'config', lambda: dict(embedding_enabled=True))
+    monkeypatch.setattr(features, 'config_fingerprint', lambda config: {'embedding': 'a'*64})
+    monkeypatch.setattr(features, 'identities', lambda config, kind: {
+        'embedding_model': features.EMBEDDING_HASH,
+        'energy_model': features.ENERGY_HASH,
+        **features.UMAP_HASHES,
     })
     calls = []
     class Client:
@@ -307,6 +302,6 @@ def test_attach_assigns_each_model_its_execution_budget(monkeypatch, tmp_path):
     monkeypatch.setattr(cs, 'session', session)
     track = Track(filePath=str(path), fileName=path.name, duration=58., bpm=120.)
     features.attach(track)
-    assert calls == [('embedding', 30.), ('stems', 240.)]
+    assert calls == [('embedding', 30.)]
     assert features.transient_failure(track)
     assert track.bpm == 120.

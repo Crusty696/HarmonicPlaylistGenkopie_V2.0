@@ -15,6 +15,7 @@ import os
 import logging
 import math
 import tempfile
+from functools import lru_cache
 
 import numpy as np
 import soundfile as sf
@@ -58,8 +59,40 @@ class BeatSyncError(RuntimeError):
     """Der Preview-Renderer kann die verlangte Kick-Synchronitaet nicht belegen."""
 
 
+class ReferenceDeckABeatSyncError(BeatSyncError):
+    """Das Blendfenster von Deck A besteht die Referenz-Kickprüfung nicht."""
+
+
+def deck_a_window_key(spec):
+    """Alles, wovon die Referenzprüfung von Deck A abhängt, sonst None.
+
+    None, wenn der Renderer den relativen Messpfad nimmt: dort darf ein
+    früherer Fehlschlag desselben A-Fensters nichts ausschliessen. Die
+    Bedingungen spiegeln `reference_phases` in render_transition_clip.
+    """
+    if not getattr(spec, "strict_beat_sync", False) or spec.bpm_a <= 0:
+        return None
+    if not (spec.downbeat_reliable_a and spec.downbeat_reliable_b):
+        return None
+    on_bar = spec.bar_phase_reliable_a and spec.bar_phase_reliable_b
+    if not (on_bar or spec.beatgrid_status_a == spec.beatgrid_status_b == "verified"):
+        return None
+    # Exakt dieselbe A-Phase wie im Renderer: bei Half-Time verdoppelt sich das
+    # Raster, und an den Bin-Grenzen entscheidet sonst ein Gleitkomma-Rest.
+    grid = (60.0 / spec.bpm_a) * METER
+    if _half_double_relation(spec.bpm_a, spec.bpm_b) == "half":
+        grid *= 2.0
+    return (spec.track_a_path, spec.mix_out_sec, spec.pre_roll_sec, spec.crossfade_sec,
+            spec.bpm_a, (spec.first_downbeat_a - spec.mix_out_sec) % grid,
+            spec.phase_method_a, spec.target_sr)
+
+
 class TransitionLoudnessError(RuntimeError):
     """Die gerenderte Lautheit liegt außerhalb der zulässigen Grenzen."""
+
+
+class TransitionSourceError(RuntimeError):
+    """Eine Quelldatei konnte für den Übergang nicht gelesen werden."""
 
 
 # ---------------------------------------------------------------------------
@@ -77,7 +110,7 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
 
     Lade-Strategie:
       Track A: start = mix_out_sec - pre_roll_sec,  dauer = pre_roll_sec + crossfade_sec
-      Track B: start = mix_in_sec,                   dauer = crossfade_sec + post_roll_sec
+      Track B: Mix-In mit Vorlauf und einem an die Stretch-Rate angepassten Fenster.
 
     Gibt den output_path zurueck.
     """
@@ -104,16 +137,9 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
     bar_lead_sec = common_bar_sec if half_double else bar_sec_b
     b_start = max(0.0, spec.mix_in_sec - bar_lead_sec)
     b_lead_sec = spec.mix_in_sec - b_start  # tatsaechlich geladener Vorlauf
-    b_dur   = b_lead_sec + cf_sec + post_roll
-
-    # Audio laden (beide Segmente)
-    seg_a = _load_segment(spec.track_a_path, a_start, a_dur, sr)
-    seg_b = _load_segment(spec.track_b_path, b_start, b_dur, sr)
-
-    # Dynamic BPM Time-Stretching (echter DJ Pitchfader!)
-    # Wenn Track B ein anderes Tempo als Track A besitzt, passen wir sein Tempo an Track A an.
-    applied_stretch_rate = 1.0  # fuer die Downbeat-Phasen-Umrechnung unten
-    if spec.bpm_a > 0 and spec.bpm_b > 0 and abs(spec.bpm_a - spec.bpm_b) > 0.05:
+    adjust_tempo = spec.bpm_a > 0 and spec.bpm_b > 0 and abs(spec.bpm_a - spec.bpm_b) > 0.05
+    rate = 1.0
+    if adjust_tempo:
         target_bpm_b = spec.bpm_b
         # Half/Double-Erkennung relativ zum Zieltempo, zentral fuer Ladefenster
         # und Phasenraster.
@@ -156,6 +182,24 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
             if spec.strict_beat_sync:
                 raise BeatSyncError("Erforderliches Zieltempo liegt ausserhalb des Stretch-Bereichs")
 
+    output_grid_sec = bar_sec_a * (2.0 if half_double == "half" else 1.0)
+    align_on_bar = (spec.downbeat_reliable_a and spec.downbeat_reliable_b
+                    and spec.bar_phase_reliable_a and spec.bar_phase_reliable_b)
+    alignment_period = output_grid_sec if align_on_bar else bar_sec_a / METER
+    alignment_reserve = alignment_period / 2.0 if b_lead_sec == 0.0 else 0.0
+    if spec.strict_beat_sync:
+        alignment_reserve += bar_sec_a / (METER * 4)
+    # Beim Beschleunigen liefert eine Quellsekunde weniger als eine Ausgabesekunde.
+    # Bei einem fehlgeschlagenen optionalen Stretch reicht das Fenster auch ohne ihn.
+    b_dur = b_lead_sec + (cf_sec + post_roll + alignment_reserve) * max(1.0, rate)
+    if rate != 1.0 or alignment_reserve:
+        from .ai_models.native_audio_reader import MAX_SECONDS
+        b_dur = min(MAX_SECONDS - b_start, b_dur + 2.0 / sr)
+    seg_a = _load_segment(spec.track_a_path, a_start, a_dur, sr)
+    seg_b = _load_segment(spec.track_b_path, b_start, b_dur, sr)
+
+    applied_stretch_rate = 1.0
+    if adjust_tempo:
         try:
             if abs(rate - 1.0) < 1e-9:
                 # Half/Double: das virtuelle Zieltempo trifft Track A bereits.
@@ -194,7 +238,6 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
     # beim Time-Stretch mit 1/rate; das Alignment konsumiert ihn per Cut.
     b_lead_frames = int(round(b_lead_sec / applied_stretch_rate * sr))
     # Ausgabe- und Quellraster getrennt halten: Stretch skaliert Zeiten mit 1/rate.
-    output_grid_sec = bar_sec_a * (2.0 if half_double == "half" else 1.0)
     source_grid_b_sec = output_grid_sec * applied_stretch_rate
     reference_phases = None
     if spec.bpm_a > 0 and len(seg_a) > pre_frames:
@@ -210,9 +253,7 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
                 # Eigenschaetzung liefert die Beat-Phase praezise, die
                 # Takt-Phase aber nur in 10 von 19 gemessenen Faellen richtig
                 # — auf ihr zu takten waere eine unbelegte Behauptung.
-                bar_aligned = (
-                    spec.bar_phase_reliable_a and spec.bar_phase_reliable_b
-                )
+                bar_aligned = align_on_bar
                 known_a = (spec.first_downbeat_a - spec.mix_out_sec) % output_grid_sec
                 # N-02: Phase relativ zum SEGMENT-Anfang (b_start, inkl.
                 # Vorlauf) — konsistent mit dem Schaetz-Pfad, der die Phase
@@ -258,6 +299,7 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
             cf_frames, reference_phases=reference_phases,
             reference_methods=(spec.phase_method_a, spec.phase_method_b),
         )
+    seg_b = seg_b[:cf_frames + post_frames]
 
     # Lautheits-Normalisierung: absolute Pegel ausschliesslich aus dem
     # tatsaechlichen Preview-Segment bestimmen.
@@ -493,9 +535,23 @@ def _synchronize_and_verify_kicks(
     return corrected
 
 
+def _measure_reference_window(mono, sr, period, expected, method):
+    if method == 'native_attack_v1':
+        from .ai_models.native_audio_phase import measure
+        return measure(mono, sr, period, expected, minimum_beats=4)
+    from .downbeat import _beat_phase_from_fold
+    return _beat_phase_from_fold(mono, sr, period, expected_phase=expected, minimum_beats=4)
+
+
+@lru_cache(maxsize=32)
+def _measure_reference_a(samples, dtype, sr, period, expected, method):
+    mono = np.frombuffer(samples, dtype=dtype)
+    return _measure_reference_window(mono, sr, period, expected, method)
+
+
 def _synchronize_reference_kicks(a, b, sr, bpm, frames, phases, methods=('bass_fold', 'bass_fold')):
     """Bekannte Beatphasen an den lokalen Audio-Attacks beider Decks prüfen."""
-    from .downbeat import _beat_phase_from_fold, BEATGRID_MIN_FOLD_LOCK
+    from .downbeat import BEATGRID_MIN_FOLD_LOCK
     period = 60./bpm
     if len(methods) != 2 or any(m not in ('bass_fold', 'native_attack_v1') for m in methods):
         raise BeatSyncError('Unbekannte Referenz-Phasenmessung')
@@ -507,24 +563,28 @@ def _synchronize_reference_kicks(a, b, sr, bpm, frames, phases, methods=('bass_f
         starts.append(frames-window)
     def difference(x, y):
         return (x-y+period/2) % period-period/2
-    def measured(segment, reference, method):
+    def measured(segment, reference, method, *, deck_a=False):
+        deck = 'A' if deck_a else 'B'
+        error = ReferenceDeckABeatSyncError if deck_a else BeatSyncError
         values = []
         for start in starts:
             expected = (reference-start/sr) % period
             mono = np.asarray(segment[start:start+window]).mean(axis=1)
-            if method == 'native_attack_v1':
-                from .ai_models.native_audio_phase import measure
-                phase, lock = measure(mono, sr, period, expected, minimum_beats=4)
+            # Der Suchprozess rendert mehrere Paare. Gleiche Mono-Bytes
+            # belegen dieselbe Messung auch bei wechselndem Deck B.
+            if deck_a and mono.nbytes <= 1024 * 1024:
+                phase, lock = _measure_reference_a(
+                    mono.tobytes(), mono.dtype, sr, period, expected, method)
             else:
-                phase, lock = _beat_phase_from_fold(mono, sr, period,
-                    expected_phase=expected, minimum_beats=4)
+                phase, lock = _measure_reference_window(mono, sr, period, expected, method)
             if phase is None or lock < BEATGRID_MIN_FOLD_LOCK:
-                raise BeatSyncError(f'Referenz-Kickphase ab {start/sr:.3f} s nicht messbar')
+                raise error(f'Referenz-Kickphase ab {start/sr:.3f} s nicht messbar (Deck {deck})')
             if abs(difference(phase, expected)) > KICK_SYNC_MAX_ERROR_SECONDS:
-                raise BeatSyncError(f'Referenz-Kickphase ab {start/sr:.3f} s über 6 ms')
+                raise error(f'Referenz-Kickphase ab {start/sr:.3f} s über 6 ms (Deck {deck})')
             values.append(phase)
         return values
-    phases_a, phases_b = measured(a, phases[0], methods[0]), measured(b, phases[1], methods[1])
+    phases_a = measured(a, phases[0], methods[0], deck_a=True)
+    phases_b = measured(b, phases[1], methods[1])
     shift = round(float(np.median([difference(y, x) for x, y in zip(phases_a, phases_b)]))*sr)
     corrected = _ensure_len(_shift_segment(b, shift), len(b))
     after = measured(corrected, phases[1]-shift/sr, methods[1])
@@ -661,10 +721,12 @@ def _half_double_relation(bpm_a: float, bpm_b: float) -> str | None:
     """Liefert die erkannte Half/Double-Beziehung relativ zu Track A."""
     if bpm_a <= 0 or bpm_b <= 0:
         return None
-    tolerance = bpm_a * 0.04
-    if abs(bpm_b * 2.0 - bpm_a) < tolerance:
+    # Gleiche Grenze wie das Paar-Gate (Pitchbedarf <= 4 %): genau 4 % gehoert dazu,
+    # sonst nimmt das Gate ein Paar an, das der strikte Renderer vor dem Laden verwirft.
+    tolerance = bpm_a * 0.04 + 1e-9
+    if abs(bpm_b * 2.0 - bpm_a) <= tolerance:
         return "half"
-    if abs(bpm_b / 2.0 - bpm_a) < tolerance:
+    if abs(bpm_b / 2.0 - bpm_a) <= tolerance:
         return "double"
     return None
 
@@ -680,7 +742,7 @@ def _load_segment(path: str, start_sec: float, duration_sec: float,
     Mono wird auf Stereo verdoppelt.
     """
     path = str(path)
-    from .ai_models.native_audio_reader import MAX_SECONDS, NativeAudioStream
+    from .ai_models.native_audio_reader import MAX_SECONDS, NativeAudioStream, NativeContractError
     if os.path.splitext(path)[1].lower() in SUPPORTED_AUDIO_EXTENSIONS:
         if (type(start_sec) not in (int, float) or type(duration_sec) not in (int, float)
                 or not math.isfinite(start_sec) or not math.isfinite(duration_sec)
@@ -706,9 +768,12 @@ def _load_segment(path: str, start_sec: float, duration_sec: float,
                 # Formate ohne SoundFile-Metadaten laufen weiter über den
                 # zuständigen nativen Reader; dessen Fehler bleibt sichtbar.
                 pass
-        with NativeAudioStream(path, duration=duration_sec, offset=start_sec) as stream:
-            audio = stream.read(stream.frames, dtype='float32', always_2d=True)
-            sr_loaded = stream.samplerate
+        try:
+            with NativeAudioStream(path, duration=duration_sec, offset=start_sec) as stream:
+                audio = stream.read(stream.frames, dtype='float32', always_2d=True)
+                sr_loaded = stream.samplerate
+        except (NativeContractError, OSError, sf.LibsndfileError) as error:
+            raise TransitionSourceError(f"Konnte Datei nicht laden: {path!r} — {error}") from error
     else:
         # Erhaltener HPG-Pfad für nicht in der Anwendung unterstützte Endungen.
         try:
@@ -737,7 +802,7 @@ def _load_segment(path: str, start_sec: float, duration_sec: float,
                     y = np.stack([y, y], axis=0)
                 audio = y.T.astype(np.float32)
             except Exception as e:
-                raise RuntimeError(f"Konnte Datei nicht laden: {path!r} — {e}") from e
+                raise TransitionSourceError(f"Konnte Datei nicht laden: {path!r} — {e}") from e
 
     # Kanal-Normalisierung: immer (frames, 2)
     if audio.ndim == 1:
@@ -1345,38 +1410,33 @@ if __name__ == "__main__":
     track_a_stereo = np.stack([track_a_data, track_a_data], axis=1)
     track_b_stereo = np.stack([track_b_data, track_b_data], axis=1)
 
-    tmp = tempfile.gettempdir()
-    path_a = os.path.join(tmp, "hpg_test_track_a.wav")
-    path_b = os.path.join(tmp, "hpg_test_track_b.wav")
-    out_path = os.path.join(tmp, "hpg_smoke_test_preview.wav")
+    with tempfile.TemporaryDirectory(prefix="hpg-renderer-smoke-") as tmp:
+        path_a = os.path.join(tmp, "hpg_test_track_a.wav")
+        path_b = os.path.join(tmp, "hpg_test_track_b.wav")
+        out_path = os.path.join(tmp, "hpg_smoke_test_preview.wav")
 
-    sf.write(path_a, track_a_stereo, test_sr, subtype='PCM_16')
-    sf.write(path_b, track_b_stereo, test_sr, subtype='PCM_16')
+        sf.write(path_a, track_a_stereo, test_sr, subtype='PCM_16')
+        sf.write(path_b, track_b_stereo, test_sr, subtype='PCM_16')
 
-    spec = TransitionClipSpec(
-        track_a_path    = path_a,
-        track_b_path    = path_b,
-        mix_out_sec     = 40.0,
-        mix_in_sec      = 5.0,
-        crossfade_sec   = 16.0,
-        transition_type = "bass_swap",
-        pre_roll_sec    = 10.0,
-        post_roll_sec   = 10.0,
-    )
+        spec = TransitionClipSpec(
+            track_a_path    = path_a,
+            track_b_path    = path_b,
+            mix_out_sec     = 40.0,
+            mix_in_sec      = 5.0,
+            crossfade_sec   = 16.0,
+            transition_type = "bass_swap",
+            pre_roll_sec    = 10.0,
+            post_roll_sec   = 10.0,
+        )
 
-    result = render_transition_clip(spec, out_path)
-    file_info = sf.info(result)
-    print(f"  Output: {result}")
-    print(f"  Dauer:  {file_info.duration:.1f}s")
-    print(f"  Kanaele: {file_info.channels}")
-    print(f"  Sample-Rate: {file_info.samplerate} Hz")
+        result = render_transition_clip(spec, out_path)
+        file_info = sf.info(result)
+        print(f"  Output: {result}")
+        print(f"  Dauer:  {file_info.duration:.1f}s")
+        print(f"  Kanaele: {file_info.channels}")
+        print(f"  Sample-Rate: {file_info.samplerate} Hz")
 
-    expected_dur = spec.pre_roll_sec + spec.crossfade_sec + spec.post_roll_sec
-    assert abs(file_info.duration - expected_dur) < 0.5, \
-        f"Erwartete Dauer {expected_dur}s, bekommen {file_info.duration:.1f}s"
-    print(f"  Smoke-Test BESTANDEN (Erwartete Dauer: ~{expected_dur:.0f}s)")
-
-    # Aufraeumen
-    for p in [path_a, path_b, out_path]:
-        if os.path.exists(p):
-            os.remove(p)
+        expected_dur = spec.pre_roll_sec + spec.crossfade_sec + spec.post_roll_sec
+        assert abs(file_info.duration - expected_dur) < 0.5, \
+            f"Erwartete Dauer {expected_dur}s, bekommen {file_info.duration:.1f}s"
+        print(f"  Smoke-Test BESTANDEN (Erwartete Dauer: ~{expected_dur:.0f}s)")
