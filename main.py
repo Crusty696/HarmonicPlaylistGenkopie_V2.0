@@ -94,6 +94,7 @@ import re
 import socket
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import weakref
@@ -191,7 +192,22 @@ from hpg_core.ui.key_overview import KeyOverview
 from hpg_core.ui.phase_bar import PhaseBar
 from hpg_core.ui.stepper import BoolChoice, Choice, NumberChoice, Stepper
 from hpg_core.ui.theme_switcher import apply_theme, load_theme_name
+from hpg_core.ui.track_filter_row import TrackFilterRow, parse_bpm_values
+from hpg_core.caching import cached_folder_tracks
+from hpg_core.track_filter import filter_tracks
 from hpg_core.ui.transition_list import TransitionList
+from hpg_core.transition_index import recommendations_by_index
+from hpg_core.ui.transition_display import (
+    _TEILWERT_KUERZEL as _TEILWERT_KUERZEL,
+    empfehlung_fuer_paar,
+    format_mix_point_display,
+    format_seconds_centiseconds,
+    kandidat_teilwerte_kurz,
+    mixpunkte_fuer_tabelle,
+    resolve_transition_mix_points,
+    transition_plans_fuer_timeline,
+    ungeplant_begruendung,
+)
 from hpg_core.parallel_analyzer import ParallelAnalyzer
 from hpg_core.models import get_camelot_components, seconds_to_bars
 from hpg_core.playlist import (
@@ -264,114 +280,6 @@ GUI_SETTINGS_KEY = "ui_state/v1"
 TRACK_FILE_PATH_ROLE = Qt.ItemDataRole.UserRole.value + 1
 
 
-def resolve_transition_mix_points(transition) -> tuple[float, float, float]:
-    """Loest die effektiven Mix-Punkte einer Transition auf.
-
-    Paar-spezifische DJ-Brain-Werte (adjusted_*, Sentinel -1.0) haben Vorrang
-    vor den per-Track-Werten. Audit 2026-07-17: vorher war dieses Muster
-    dreifach kopiert (Render-Worker, Preview-Widget, Anzeige).
-
-    Returns:
-        (mix_out_a, mix_in_b, crossfade_seconds)
-    """
-    plan = getattr(transition, "plan", None)
-    if plan is not None:
-        return plan.mix_out_a, plan.mix_in_b, plan.overlap
-    dj = transition.dj_rec
-    track_mix_out = float(getattr(transition.from_track, "mix_out_point", -1.0))
-    track_mix_in = float(getattr(transition.to_track, "mix_in_point", -1.0))
-    mix_out = (
-        dj.adjusted_mix_out_a
-        if dj and dj.adjusted_mix_out_a >= 0.0
-        else max(0.0, track_mix_out)
-    )
-    mix_in = (
-        dj.adjusted_mix_in_b
-        if dj and dj.adjusted_mix_in_b >= 0.0
-        else max(0.0, track_mix_in)
-    )
-    crossfade = (
-        dj.overlap_seconds
-        if dj and dj.overlap_seconds > 0
-        else float(transition.overlap or 16.0)
-    )
-    return mix_out, mix_in, crossfade
-
-
-def format_seconds_centiseconds(seconds: float) -> str:
-    """Formatiert Sekunden erst an der Anzeigegrenze als MM:SS.ss."""
-    value = float(seconds)
-    if not math.isfinite(value):
-        raise ValueError("Zeitwert muss endlich sein")
-    sign = "-" if value < 0.0 else ""
-    total_centiseconds = int(round(abs(value) * 100.0))
-    minutes, remainder = divmod(total_centiseconds, 6000)
-    whole_seconds, centiseconds = divmod(remainder, 100)
-    return f"{sign}{minutes:02d}:{whole_seconds:02d}.{centiseconds:02d}"
-
-
-def format_mix_point_display(seconds: float, bars: int) -> str:
-    """Formatiert Mixpunkte; der Schema-Sentinel wird als nicht gesetzt gezeigt."""
-    if seconds < 0:
-        return "--:-- (- bars)"
-    return f"{format_seconds_centiseconds(seconds)} ({bars} bars)"
-
-
-# Kuerzel der zehn Teilwerte eines PairCandidate (Reihenfolge wie
-# hpg_core.pair_candidates.FAKTOREN) fuer die Kandidatentabelle.
-_TEILWERT_KUERZEL = (
-    ("harmonic", "H"), ("bpm", "T"), ("energy", "E"), ("genre", "G"), ("groove", "Gr"),
-    ("bass", "B"), ("timbre", "K"), ("mood", "S"), ("loudness", "L"), ("structure", "St"),
-)
-
-
-def kandidat_teilwerte_kurz(teilwerte: dict) -> str:
-    """Teilwerte als Kurzform "H .75 T 1.0 ... L - St .07" (None -> "-")."""
-    teile = []
-    for name, kuerzel in _TEILWERT_KUERZEL:
-        wert = teilwerte.get(name) if teilwerte else None
-        if wert is None:
-            text = "-"
-        elif float(wert) >= 1.0:
-            text = "1.0"
-        else:
-            text = f"{float(wert):.2f}"[1:]   # ".75"
-        teile.append(f"{kuerzel} {text}")
-    return " ".join(teile)
-
-
-def mixpunkte_fuer_tabelle(index: int, track, recs) -> tuple:
-    """Mix-In/Mix-Out fuer die Tabellenzeile `index`: aus der Empfehlung des
-    Paars (TransitionPlan) wenn vorhanden, sonst Track-Wert (Analyse).
-    Rueckgabe (mix_in, quelle_in, mix_out, quelle_out)."""
-    mix_in = float(getattr(track, "mix_in_point", -1.0))
-    mix_out = float(getattr(track, "mix_out_point", -1.0))
-    quelle_in = quelle_out = "Analyse"
-    recs_nach_index = {
-        int(getattr(rec, "index", position)): rec
-        for position, rec in enumerate(recs or [])
-    }
-    if index > 0 and index - 1 in recs_nach_index:
-        rec = recs_nach_index[index - 1]
-        plan = getattr(rec, "plan", None)
-        rang = int(getattr(rec, "kandidat_aktiv", 0) or 0)
-        if plan is not None:
-            quelle = f"Übergangsplan · Kandidatenrang {rang}" if rang > 0 else "Übergangsplan"
-            mix_in, quelle_in = float(plan.mix_in_b), quelle
-        else:
-            quelle_in = "Ungeplant (Analysewert)"
-    if index in recs_nach_index:
-        rec = recs_nach_index[index]
-        plan = getattr(rec, "plan", None)
-        rang = int(getattr(rec, "kandidat_aktiv", 0) or 0)
-        if plan is not None:
-            quelle = f"Übergangsplan · Kandidatenrang {rang}" if rang > 0 else "Übergangsplan"
-            mix_out, quelle_out = float(plan.mix_out_a), quelle
-        else:
-            quelle_out = "Ungeplant (Analysewert)"
-    return mix_in, quelle_in, mix_out, quelle_out
-
-
 def _mixpunkt_items(index: int, track, recs) -> tuple:
     """Zwei QTableWidgetItems (Mix-In, Mix-Out) mit Quelle als Tooltip."""
     mix_in, q_in, mix_out, q_out = mixpunkte_fuer_tabelle(index, track, recs)
@@ -396,560 +304,20 @@ def _mixpunkt_items(index: int, track, recs) -> tuple:
     return in_item, out_item
 
 
-def ungeplant_begruendung(recommendations, index):
-    """Liest die Diagnose des vorhandenen Ergebnisses ohne neue Paarbewertung."""
-    for position, rec in enumerate(recommendations or []):
-        if int(getattr(rec, "index", position)) == index and getattr(rec, "plan", None) is None:
-            notes = str(getattr(rec, "notes", "") or "").strip()
-            if notes and not notes.startswith("UNGEPLANT"):
-                return notes
-    return "Keine Übergangsfreigabe\nEin genauer Ablehnungsgrund liegt für dieses Ergebnis nicht vor."
-
-
-def transition_plans_fuer_timeline(playlist, recommendations) -> list:
-    """Positionsliste fuer die Timeline; fehlende Paare bleiben None-Luecken."""
-    plans = [None] * max(0, len(playlist) - 1)
-    for rec in recommendations or []:
-        index = int(getattr(rec, "index", -1))
-        if 0 <= index < len(plans) and getattr(rec, "plan", None) is not None:
-            plans[index] = rec.plan
-    return plans
-
-
-def empfehlung_fuer_paar(recommendations, index: int):
-    """Liefert nur eine Empfehlung mit ausfuehrbarem TransitionPlan."""
-    for position, rec in enumerate(recommendations or []):
-        if (
-            int(getattr(rec, "index", position)) == index
-            and getattr(rec, "plan", None) is not None
-        ):
-            return rec
-    return None
-
-
 # AUDIT-FIX N2 (2026-07-26): Laufende Peak-Worker werden auf Modulebene
 # referenziert — bewusst NICHT als Kind des Widgets. Sonst zerstoert der
 # Widget-Destruktor (START OVER / Playlist-Reorder entsorgt die Preview-
 # Widgets per deleteLater) einen noch laufenden QThread:
 # "QThread: Destroyed while thread is still running".
-_PEAK_WORKERS: set = set()
-
-
-def _cleanup_peak_worker(worker):
-    """Entfernt und entsorgt einen Peak-Worker genau einmal."""
-    if worker not in _PEAK_WORKERS:
-        return
-    _PEAK_WORKERS.discard(worker)
-    try:
-        worker.deleteLater()
-    except RuntimeError:
-        pass
-
-
-def stop_peaks(wait_ms: int = 0) -> bool:
-    """Stoppt alle laufenden Waveform-Peak-Worker sauber.
-
-    Wird aus MixTipsPanel._cleanup_existing_previews() aufgerufen (deckt
-    START OVER, Reorder und MainWindow.closeEvent ab). Worker, die nicht
-    rechtzeitig enden, bleiben referenziert — ein laufender QThread darf
-    nie per GC/deleteLater zerstoert werden.
-    """
-    deadline = time.monotonic() + max(0, int(wait_ms)) / 1000.0
-    for worker in list(_PEAK_WORKERS):
-        try:
-            worker.requestInterruption()
-        except RuntimeError:
-            # C++-Objekt bereits durch deleteLater() zerstoert
-            _PEAK_WORKERS.discard(worker)
-    for worker in list(_PEAK_WORKERS):
-        try:
-            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
-            if worker.wait(remaining_ms):
-                _cleanup_peak_worker(worker)
-        except RuntimeError:
-            _PEAK_WORKERS.discard(worker)
-    return not _PEAK_WORKERS
-
-
-class _PeakWorker(QThread):
-    """Dekodiert eine Preview-WAV und berechnet die Peak-Huellkurve.
-
-    AUDIT-FIX T2 (2026-07-26): laeuft im Thread, weil das Einlesen der
-    Preview-WAV (bis ~124 s, ~22 MB) den GUI-Thread sichtbar blockierte.
-    Die Klasse liegt auf Modulebene wie alle anderen Worker der App —
-    frueher wurde sie in WaveformWidget.load() definiert und damit bei
-    JEDEM Aufruf als neues Klassenobjekt (eigenes pyqtSignal, eigenes
-    QMetaObject) erzeugt.
-    """
-
-    done = pyqtSignal(object, float)  # (peaks|None, total_sec)
-
-    def __init__(self, path, parent=None):
-        super().__init__(parent)
-        self._path = path
-
-    def run(self):
-        try:
-            # AUDIT-FIX N2: kooperativ abbrechbar — stop_peaks() bzw.
-            # ein neuer load() setzt requestInterruption().
-            if self.isInterruptionRequested():
-                return
-            import soundfile as sf
-            import numpy as np
-            data, sr = sf.read(self._path, dtype="float32", always_2d=True)
-            # Nach dem (nicht unterbrechbaren) Dekodieren erneut pruefen
-            if self.isInterruptionRequested():
-                return
-            mono = data.mean(axis=1)
-            total = len(mono) / sr if sr else 0.0
-            n_bars = 700
-            chunk = max(1, len(mono) // n_bars)
-            peaks = [float(np.abs(mono[i:i + chunk]).max())
-                     for i in range(0, len(mono), chunk)]
-            peak_max = max(peaks) if peaks else 1.0
-            norm = [p / peak_max for p in peaks] if peak_max > 0 else peaks
-            if self.isInterruptionRequested():
-                return
-            self.done.emit(norm, total)
-        except Exception as exc:
-            # AUDIT-FIX F9: nicht mehr stumm schlucken
-            logging.getLogger(__name__).warning(
-                "Waveform-Peaks konnten nicht geladen werden: %s", exc
-            )
-            if not self.isInterruptionRequested():
-                self.done.emit(None, 0.0)
-
-
-class WaveformWidget(QWidget):
-    """Zeichnet den gerenderten Transition-Clip als Wellenform.
-
-    Deck-Element des Ink-Navy-Gold-Designs: die Crossfade-Region ist gold
-    hervorgehoben, ein Playhead folgt der Wiedergabe. So sieht der DJ, WO
-    gemischt wird.
-    """
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._peaks = None       # Liste 0..1
-        self._pos = 0.0          # Playhead 0..1
-        self._cf_start = None    # Crossfade-Start 0..1
-        self._cf_end = None
-        # AUDIT-FIX N3: Generation-Counter — nur das Ergebnis der jeweils
-        # letzten load()-Anfrage wird uebernommen (stale Worker ignoriert).
-        self._peak_generation = 0
-        # Text solange keine Peaks vorliegen (Ladehinweis oder Fehlermeldung)
-        self._placeholder = "Wellenform wird geladen …"
-        self.setMinimumHeight(58)
-
-    def set_placeholder(self, text: str):
-        """Text setzen, der statt der Wellenform gezeigt wird (z. B. Fehler)."""
-        self._peaks = None
-        self._cf_start = self._cf_end = None
-        self._placeholder = text
-        self.update()
-
-    def load(self, wav_path: str, crossfade_sec: float, preroll_sec: float = 30.0):
-        """Laedt Clip, berechnet Peak-Huellkurve + Crossfade-Bereich.
-
-        AUDIT-FIX T2 (2026-07-26): Das Einlesen der Preview-WAV (bis ~124 s,
-        ~22 MB) lief im GUI-Thread und blockierte die UI bei jedem Preview
-        sichtbar. Jetzt laeuft das Dekodieren + die Peak-Berechnung in einem
-        kurzen QThread; das Widget zeigt solange "Wellenform wird geladen …".
-        """
-        self._peaks = None
-        self._cf_start = self._cf_end = None
-        self._placeholder = "Wellenform wird geladen …"
-        self.update()
-
-        # AUDIT-FIX N1 (2026-07-26): Alten Worker nur noch unterbrechen —
-        # KEIN isRunning()-Guard mehr. Der lief auf einer per deleteLater()
-        # bereits zerstoerten C++-Instanz und crashte beim zweiten load()
-        # mit RuntimeError. Stale-Ergebnisse blockt jetzt der
-        # Generation-Counter (N3), nicht der isRunning-Check.
-        self._peak_generation += 1
-        generation = self._peak_generation
-        old = getattr(self, "_peak_worker", None)
-        if old is not None:
-            try:
-                old.requestInterruption()
-            except RuntimeError:
-                pass  # C++-Objekt bereits durch deleteLater() zerstoert
-            self._peak_worker = None
-
-        def _apply(peaks, total, _cf=crossfade_sec, _pre=preroll_sec,
-                   _gen=generation):
-            # AUDIT-FIX N3: nur Ergebnisse der aktuellen Generation
-            # uebernehmen — ein alter Worker darf frisch berechnete
-            # Peaks nicht mehr ueberschreiben.
-            if _gen != self._peak_generation:
-                return
-            try:
-                self._peaks = peaks
-                if peaks and total > 0:
-                    self._cf_start = min(1.0, _pre / total)
-                    self._cf_end = min(1.0, (_pre + _cf) / total)
-                self.update()
-            except RuntimeError:
-                pass  # Widget wurde inzwischen von Qt zerstoert
-
-        # AUDIT-FIX N2: Worker OHNE Widget-Parent erzeugen und auf
-        # Modulebene referenzieren — sonst zerstoert der Widget-Destruktor
-        # (START OVER / Reorder) einen laufenden QThread.
-        worker = _PeakWorker(wav_path)
-        self._peak_worker = worker
-        _PEAK_WORKERS.add(worker)
-        worker.done.connect(_apply)
-        worker.finished.connect(lambda w=worker: _cleanup_peak_worker(w))
-        worker.start()
-
-    def set_position(self, pos_ms: int, dur_ms: int):
-        self._pos = (pos_ms / dur_ms) if dur_ms else 0.0
-        self.update()
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w, h = self.width(), self.height()
-        p.fillRect(self.rect(), QColor(COLORS["bg_input"]))
-        p.setPen(QPen(QColor(COLORS["border"]), 1))
-        p.drawRect(0, 0, w - 1, h - 1)
-        if not self._peaks:
-            p.setPen(QColor(COLORS["text_dim"]))
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
-                       self._placeholder)
-            p.end()
-            return
-        mid = h / 2.0
-        # Crossfade-Region hinterlegen
-        if self._cf_start is not None:
-            x0 = self._cf_start * w
-            x1 = self._cf_end * w
-            cf = QColor(COLORS["accent_primary"])
-            cf.setAlpha(28)
-            p.fillRect(QRectF(x0, 0, x1 - x0, h), cf)
-        n = len(self._peaks)
-        steel = QColor(COLORS["accent_secondary"])
-        gold = QColor(COLORS["accent_primary"])
-        for i, v in enumerate(self._peaks):
-            x = i / n * w
-            bh = v * (h - 8)
-            frac = i / n
-            in_cf = (self._cf_start is not None
-                     and self._cf_start <= frac <= self._cf_end)
-            p.setPen(QPen(gold if in_cf else steel, 1))
-            p.drawLine(QPointF(x, mid - bh / 2), QPointF(x, mid + bh / 2))
-        # Playhead
-        px = self._pos * w
-        p.setPen(QPen(QColor(COLORS["text_bright"]), 1.5))
-        p.drawLine(QPointF(px, 0), QPointF(px, h))
-        p.end()
-
-
-class PreviewPositionSlider(QSlider):
-    def wheelEvent(self, event):
-        event.ignore()
-
-
-class TransitionPreviewWidget(QWidget):
-    """
-    Player-Widget fuer einen einzelnen Transitions-Preview-Clip.
-    Zeigt: Play/Stop-Button, Fortschritts-Slider, Zeitanzeige,
-    Wellenform mit Crossfade-Region sowie genaue Mix-Punkte.
-    Ist deaktiviert bis set_wav_path() aufgerufen wird.
-    """
-
-    rating_requested = pyqtSignal(object, object)
-
-    def __init__(self, index: int, transition, parent=None):
-        super().__init__(parent)
-        # Layouts hängen den Player später unter die Übergangskarte um.
-        # Die Quellprüfung gehört weiterhin dem ursprünglichen MixTipsPanel.
-        self._preview_owner = weakref.ref(parent) if parent is not None else lambda: None
-        self._index = index
-        self._tr = transition
-        self._wav_path: str | None = None
-        self._audio_buffer = None
-        self._error_msg: str | None = None
-        self._source_signature = None
-        # M5-Fix: mit Qt-Parent erzeugen, damit Player/Output an der Widget-
-        # Hierarchie haengen und bei deleteLater() mitzerstoert werden (sonst
-        # haelt das offene Datei-Handle laenger als das Widget -> Windows-Lock).
-        self._player = QMediaPlayer(self)
-        self._audio_out = QAudioOutput(self)
-        self._player.setAudioOutput(self._audio_out)
-        self._audio_out.setVolume(0.85)
-
-        self._setup_ui()
-        self._connect_signals()
-
-    def _setup_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
-        layout.setSpacing(6)
-
-        # 1. Titel-Label
-        self._base_title = f"▶ Hör-Vorschau Übergang {self._index + 1}"
-        self._title_label = QLabel(self._base_title)
-        self._title_label.setStyleSheet(f"font-size: 11px; font-weight: bold; color: {COLORS['text_secondary']};")
-        layout.addWidget(self._title_label)
-
-        # 2. Segmentierter Balken
-        from_track = self._tr.from_track
-        to_track = self._tr.to_track
-
-        mix_out, mix_in, crossfade = resolve_transition_mix_points(self._tr)
-
-        t_type = getattr(self._tr, "transition_type", "blend")
-        t_label = TRANSITION_TYPE_LABELS.get(t_type, t_type)
-
-        def truncate_filename(name, max_len=18):
-            if len(name) <= max_len:
-                return name
-            return name[:max_len-3] + "..."
-
-        from_name = truncate_filename(from_track.fileName)
-        to_name = truncate_filename(to_track.fileName)
-
-        self.segments_layout = QHBoxLayout()
-        self.segments_layout.setSpacing(2)
-        self.segments_layout.setContentsMargins(0, 2, 0, 2)
-        
-        # Ink-Navy-Gold: A = Stahlblau, MIX = Gold, B = gedaempftes Gruen
-        seg_style = (
-            "QLabel {{ background-color: {bg}; color: {fg}; font-size: 10px; "
-            "font-weight: bold; border: 1px solid {bd}; border-radius: 3px; "
-            "padding: 4px 6px; }}"
-        )
-        self.lbl_a = QLabel(f"A: {from_name}\n(Ausgang: {mix_out:.1f}s)")
-        self.lbl_a.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_a.setStyleSheet(seg_style.format(
-            bg=COLORS["accent_secondary_bg"], fg=COLORS["accent_secondary"],
-            bd=COLORS["accent_secondary"]))
-        self.lbl_a.setToolTip(f"Titel A: {from_track.fileName}\nSpielt von 0s bis 30s in dieser Vorschau.\nÜbergang startet bei Sekunde {mix_out:.1f} des Originaltitels A.")
-
-        self.lbl_mix = QLabel(f"⇄ MIX ({crossfade:.1f}s)\n{t_label}")
-        self.lbl_mix.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_mix.setStyleSheet(seg_style.format(
-            bg=COLORS["accent_primary_bg"], fg=COLORS["accent_primary"],
-            bd=COLORS["accent_primary"]))
-        self.lbl_mix.setToolTip(f"Mischbereich (Crossfade) für {crossfade:.1f} Sekunden.\nSpielt von 30.0s bis {30.0+crossfade:.1f}s in dieser Vorschau.")
-
-        self.lbl_b = QLabel(f"B: {to_name}\n(Eingang: {mix_in:.1f}s)")
-        self.lbl_b.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_b.setStyleSheet(seg_style.format(
-            bg=COLORS["bg_panel"], fg=COLORS["accent_success"], bd=COLORS["accent_success"]))
-        self.lbl_b.setToolTip(f"Titel B: {to_track.fileName}\nSpielt ab Sekunde {30.0+crossfade:.1f} der Vorschau bis zum Ende.\nÜbergang startet bei Sekunde {mix_in:.1f} des Originaltitels B.")
-
-        # Proportionale Weiten: 30s vor dem Mix, crossfade Sekunden mixen, 30s nach dem Mix
-        for label in (self.lbl_a, self.lbl_mix, self.lbl_b):
-            label.setWordWrap(True)
-            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.segments_layout.addWidget(self.lbl_a, 300)
-        self.segments_layout.addWidget(self.lbl_mix, int(crossfade * 10))
-        self.segments_layout.addWidget(self.lbl_b, 300)
-
-        layout.addLayout(self.segments_layout)
-
-        # Deck-Wellenform des gerenderten Clips (Crossfade gold hervorgehoben)
-        self._crossfade_sec = crossfade
-        self._waveform = WaveformWidget()
-        layout.addWidget(self._waveform)
-
-        # 3. Kontrollzeile: Play-Button + Slider + Zeit
-        ctrl_layout = QHBoxLayout()
-        ctrl_layout.setSpacing(6)
-
-        self._play_btn = QPushButton("▶")
-        self._play_btn.setFixedSize(28, 28)
-        self._play_btn.setEnabled(False)  # Erst aktivieren wenn clip_ready
-        self._play_btn.setToolTip("Vorschau abspielen / pausieren")
-
-        self._slider = PreviewPositionSlider(Qt.Orientation.Horizontal)
-        self._slider.setRange(0, 1000)
-        self._slider.setValue(0)
-        self._slider.setEnabled(False)
-
-        self._time_label = QLabel("—")
-        self._time_label.setMinimumWidth(90)
-        self._time_label.setStyleSheet(f"font-size: 11px; color: {COLORS['text_secondary']};")
-
-        ctrl_layout.addWidget(self._play_btn)
-        ctrl_layout.addWidget(self._slider, 1)
-        ctrl_layout.addWidget(self._time_label)
-
-        layout.addLayout(ctrl_layout)
-
-        # 4. Info-Struktur-Zeile
-        self._info_timeline_label = QLabel(
-            f"Vorschau: 0:00–0:30 nur Titel A | 0:30–{30.0+crossfade:.1f}s Mischung ({t_label}) | ab {30.0+crossfade:.1f}s nur Titel B"
-        )
-        self._info_timeline_label.setWordWrap(True)
-        self._info_timeline_label.setStyleSheet(f"font-size: 10px; color: {COLORS['text_secondary']}; font-style: italic;")
-        layout.addWidget(self._info_timeline_label)
-        self._rate_button = QPushButton("Übergang bewerten")
-        self._rate_button.setEnabled(False)
-        self._rate_button.clicked.connect(self._request_rating)
-        layout.addWidget(self._rate_button)
-
-    def _connect_signals(self):
-        self._play_btn.clicked.connect(self._toggle_play)
-        self._player.positionChanged.connect(self._on_position_changed)
-        self._player.durationChanged.connect(self._on_duration_changed)
-        self._player.playbackStateChanged.connect(self._on_state_changed)
-        self._player.errorOccurred.connect(self._on_error)
-        self._slider.valueChanged.connect(self._seek_from_slider)
-
-    def set_wav_path(self, path: str):
-        """Aufgerufen wenn TransitionRenderWorker clip_ready emittiert."""
-        self.clear_error()
-        self._wav_path = path
-        self._rate_button.setEnabled(True)
-        self._player.setSource(QUrl.fromLocalFile(path))
-        self._play_btn.setEnabled(True)
-        self._slider.setEnabled(True)
-        self._time_label.setText("0:00 / –:––")
-        # Deck-Wellenform aus dem gerenderten Clip laden
-        self._waveform.load(path, getattr(self, "_crossfade_sec", 0.0))
-
-    def set_wav_bytes(self, audio, peaks, duration, spec):
-        """RAM-Quelle und bereits im Renderprozess berechnete Wellenform."""
-        from PyQt6.QtCore import QBuffer, QIODevice
-        self.stop_and_reset()
-        self.clear_error()
-        self._audio_buffer = QBuffer(self)
-        self._audio_buffer.setData(audio)
-        self._audio_buffer.open(QIODevice.OpenModeFlag.ReadOnly)
-        self._rate_button.setEnabled(True)
-        self._player.setSourceDevice(self._audio_buffer, QUrl('memory:preview.wav'))
-        self._play_btn.setEnabled(True)
-        self._slider.setEnabled(True)
-        self._time_label.setText('0:00 / –:––')
-        self._waveform._peak_generation += 1
-        self._waveform._peaks = peaks
-        pre = min(float(spec.mix_out_sec), float(spec.pre_roll_sec))
-        self._waveform._cf_start = min(1., pre/duration) if duration > 0 else 0.
-        self._waveform._cf_end = min(1., (pre+spec.crossfade_sec)/duration) if duration > 0 else 0.
-        self._waveform.update()
-
-    def set_error(self, msg: str):
-        """Fehlermeldung anzeigen, Play-Button bleibt deaktiviert.
-
-        Wird von MixTipsPanel._on_clip_error() aufgerufen. Das Widget bleibt
-        stehen, damit der Nutzer sieht, WELCHER Uebergang fehlgeschlagen ist;
-        ein Retry ueber den Karten-Button setzt es per clear_error() zurueck.
-        """
-        self._error_msg = msg
-        self._wav_path = None
-        self._source_signature = None
-        self._rate_button.setEnabled(False)
-        self._play_btn.setEnabled(False)
-        self._slider.setEnabled(False)
-        with QSignalBlocker(self._slider):
-            self._slider.setValue(0)
-        self._time_label.setText("Fehler")
-        # Basistitel verwenden — sonst haengt jeder Fehlversuch ein ⚠ mehr an.
-        self._title_label.setText(f"{self._base_title} ⚠ Render fehlgeschlagen")
-        self._title_label.setToolTip(msg)
-        self._waveform.set_placeholder(f"Render fehlgeschlagen: {msg}")
-
-    def clear_error(self):
-        """Fehleranzeige zuruecknehmen (neuer Render-Versuch laeuft)."""
-        if getattr(self, "_error_msg", None) is None:
-            return
-        self._error_msg = None
-        self._title_label.setText(self._base_title)
-        self._title_label.setToolTip("")
-        self._time_label.setText("—")
-        self._waveform.set_placeholder("Wellenform wird geladen …")
-
-    def _request_rating(self):
-        parent = self._preview_owner()
-        signature_reader = getattr(parent, "_preview_source_signature", None)
-        current_signature = (signature_reader(self._index)
-                            if callable(signature_reader) else None)
-        if (self._source_signature is None
-                or current_signature != self._source_signature):
-            self.stop_and_reset()
-            self.set_error(
-                "Trackquelle hat sich seit dem Rendern geändert; bitte erneut rendern."
-            )
-            return
-        audio = bytes(self._audio_buffer.data()) if self._audio_buffer is not None else None
-        self.rating_requested.emit(self._tr, (self._wav_path, audio))
-
-    def _toggle_play(self):
-        if self._player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
-            parent = self._preview_owner()
-            signature_reader = getattr(parent, "_preview_source_signature", None)
-            current_signature = (signature_reader(self._index)
-                                 if callable(signature_reader) else None)
-            if (self._source_signature is None
-                    or current_signature != self._source_signature):
-                self.stop_and_reset()
-                self.set_error(
-                    "Trackquelle hat sich seit dem Rendern geändert; bitte erneut rendern."
-                )
-                return
-        if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-            self._player.pause()
-            self._play_btn.setText("▶")
-        else:
-            self._player.play()
-            self._play_btn.setText("⏸")
-
-    def _on_position_changed(self, pos_ms: int):
-        dur_ms = self._player.duration()
-        if dur_ms > 0:
-            # Positionsmeldung anzeigen, ohne erneut einen Seek auszulösen.
-            self._slider.blockSignals(True)
-            self._slider.setValue(int(pos_ms * 1000 / dur_ms))
-            self._slider.blockSignals(False)
-        self._waveform.set_position(pos_ms, dur_ms)
-        pos_s = pos_ms // 1000
-        self._time_label.setText(f"{pos_s // 60}:{pos_s % 60:02d} / {self._fmt_dur()}")
-
-    def _on_duration_changed(self, dur_ms: int):
-        self._time_label.setText(f"0:00 / {self._fmt_dur()}")
-
-    def _fmt_dur(self) -> str:
-        d = self._player.duration() // 1000
-        return f"{d // 60}:{d % 60:02d}"
-
-    def _on_state_changed(self, state):
-        if state == QMediaPlayer.PlaybackState.PausedState:
-            self._play_btn.setText("▶")
-        if state == QMediaPlayer.PlaybackState.StoppedState:
-            self._play_btn.setText("▶")
-            self._slider.blockSignals(True)
-            self._slider.setValue(0)
-            self._slider.blockSignals(False)
-
-    def _on_error(self, error, error_string: str):
-        self._play_btn.setEnabled(False)
-        self._time_label.setText("Fehler")
-
-    def _seek_from_slider(self, value: int):
-        dur_ms = self._player.duration()
-        if dur_ms > 0:
-            self._player.setPosition(int(value * dur_ms / 1000))
-
-    def pause(self):
-        if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-            self._player.pause()
-
-    def stop_and_reset(self):
-        """Playback stoppen, Datei-Handle freigeben und Slider zuruecksetzen."""
-        self._player.stop()
-        # H2-Fix: Source loesen, damit das offene WAV-Handle freigegeben wird —
-        # sonst schlaegt os.remove() unter Windows mit PermissionError fehl und
-        # die Temp-Datei bleibt liegen (der Aufrufer loescht direkt danach).
-        self._player.setSource(QUrl())
-        buffer = getattr(self, '_audio_buffer', None)
-        if buffer is not None:
-            buffer.close()
-            buffer.deleteLater()
-            self._audio_buffer = None
-        self._play_btn.setText("▶")
+from hpg_core.ui.preview_widgets import (
+    _PEAK_WORKERS,
+    _PeakWorker,
+    _cleanup_peak_worker,
+    stop_peaks,
+    WaveformWidget,
+    PreviewPositionSlider,
+    TransitionPreviewWidget,
+)
 
 
 class AdvancedParametersWidget(QWidget):
@@ -2047,6 +1415,13 @@ class LibraryPanel(QWidget):
         super().__init__(parent)
         self.setAcceptDrops(True)
         self.current_folder = None
+        # Hoechstens ein Cache-Scan laeuft: (Thread, Ergebnis, Ordner). Gewuenscht
+        # ist nur der zuletzt gewaehlte Ordner: (Ordner, gleiche Sammlung).
+        self._genre_read = None
+        self._genre_want = None
+        self._genre_timer = QTimer(self)
+        self._genre_timer.setInterval(50)
+        self._genre_timer.timeout.connect(self._poll_genre_read)
         self.init_ui()
 
     def init_ui(self):
@@ -2060,6 +1435,8 @@ class LibraryPanel(QWidget):
         folder_row.addWidget(self.info_label, 1)
         self.select_folder_button = QPushButton("Musikordner auswählen")
         folder_row.addWidget(self.select_folder_button)
+        self.track_filter = TrackFilterRow()
+        folder_row.addWidget(self.track_filter.toggle)
         self.settings_toggle = QPushButton("Einstellungen ▾")
         self.settings_toggle.setCheckable(True)
         folder_row.addWidget(self.settings_toggle)
@@ -2128,6 +1505,9 @@ class LibraryPanel(QWidget):
         length_row.addWidget(self.start_button)
         layout.addLayout(length_row)
 
+        layout.addWidget(self.track_filter)
+        self.track_filter.hide()
+
         self.progress_widget = AnalysisProgressWidget()
         layout.addWidget(self.progress_widget)
         self.advanced_params = AdvancedParametersWidget(self)
@@ -2172,11 +1552,58 @@ class LibraryPanel(QWidget):
             if not os.access(path, os.R_OK):
                 self.info_label.setText(f"Keine Leseberechtigung: {path}")
                 return
+            previous = self.current_folder
             self.current_folder = path
             self.info_label.setText(path)
             self.info_label.setToolTip(path)
             self.start_button.setEnabled(True)
+            self._read_genres(path, previous)
             self.folder_selected.emit(path)
+
+    def _read_genres(self, path, previous):
+        """Liest die Genres nebenher; ein langsamer Cache haelt die GUI nicht auf."""
+        same = previous is not None and os.path.normcase(previous) == os.path.normcase(path)
+        if not same:
+            self.track_filter.set_loading()
+        elif self._genre_want is not None:
+            same = self._genre_want[1]
+        self._genre_want = (path, same)
+        if self._genre_read is None or not self._genre_read[0].is_alive():
+            self._start_genre_read(path)
+        self._genre_timer.start()
+
+    def _start_genre_read(self, path):
+        result = []
+        thread = threading.Thread(
+            target=lambda: result.append(cached_folder_tracks(path)), daemon=True,
+        )
+        self._genre_read = (thread, result, path)
+        thread.start()
+
+    def _poll_genre_read(self):
+        if self._genre_read is None or self._genre_want is None or self._genre_read[0].is_alive():
+            return
+        _, result, read_path = self._genre_read
+        self._genre_read = None
+        path, same = self._genre_want
+        if os.path.normcase(read_path) != os.path.normcase(path):
+            # Veraltete Antwort verwerfen und den letzten Wunsch lesen.
+            self._start_genre_read(path)
+            return
+        self._stop_genre_read()
+        tracks = result[0] if result else None
+        if tracks is not None or not same:
+            self.track_filter.set_tracks(tracks or [], same_library=same)
+
+    def _stop_genre_read(self):
+        """Offenen Wunsch verwerfen; ein laufender Scan bleibt vermerkt."""
+        self._genre_timer.stop()
+        self._genre_want = None
+
+    def show_analyzed_genres(self, tracks):
+        """Das Analyseergebnis ist vollstaendiger als jede Antwort aus dem Cache."""
+        self._stop_genre_read()
+        self.track_filter.set_tracks(tracks, same_library=True)
 
     def get_advanced_parameters(self):
         return self.advanced_params.get_parameters()
@@ -2189,6 +1616,7 @@ class LibraryPanel(QWidget):
             "verify_audio": self.verify_audio_box.isChecked(),
             "bpm_tolerance": float(self.bpm_tolerance_slider.value()),
             "advanced_params": self.get_advanced_parameters(),
+            **self.track_filter.settings(),
         }
 
 class EnergyBarDelegate(QStyledItemDelegate):
@@ -2403,12 +1831,7 @@ class PlaylistPanel(QWidget):
         )
         self.table.model().rowsMoved.connect(self._on_rows_moved)
 
-        # EnergyBarDelegate fuer visuelle Energie-Anzeige (Spalte 7)
-        self._energy_delegate = EnergyBarDelegate(self.table)
-        self.table.setItemDelegateForColumn(PlaylistColumn.ENERGY, self._energy_delegate)
-        self._transition_score_delegate = TransitionScoreDelegate(self.table)
-        self._transition_score_delegate.preview_requested.connect(self.transition_preview_requested)
-        self.table.setItemDelegateForColumn(PlaylistColumn.TRANSITION, self._transition_score_delegate)
+        self._install_table_delegates()
 
         self._table_stack = QStackedWidget()
         self._table_stack.addWidget(self.table)
@@ -2858,6 +2281,13 @@ class PlaylistPanel(QWidget):
             self._drag_info.setText(self._drag_info_default)
             self._drag_info.setStyleSheet(self._drag_info_style_default)
 
+    def _install_table_delegates(self):
+        self._energy_delegate = EnergyBarDelegate(self.table)
+        self.table.setItemDelegateForColumn(PlaylistColumn.ENERGY, self._energy_delegate)
+        self._transition_score_delegate = TransitionScoreDelegate(self.table)
+        self._transition_score_delegate.preview_requested.connect(self.transition_preview_requested)
+        self.table.setItemDelegateForColumn(PlaylistColumn.TRANSITION, self._transition_score_delegate)
+
     def _clone_reorder_table(self):
         """Erzeugt vor dem DnD einen vollstaendigen, noch unsichtbaren Snapshot."""
         source = self.table
@@ -2885,8 +2315,8 @@ class PlaylistPanel(QWidget):
         snapshot.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.Interactive
         )
-        snapshot.setItemDelegateForColumn(PlaylistColumn.ENERGY, EnergyBarDelegate(snapshot))
-        snapshot.setItemDelegateForColumn(PlaylistColumn.TRANSITION, TransitionScoreDelegate(snapshot))
+        snapshot.verticalHeader().setVisible(not source.verticalHeader().isHidden())
+        snapshot.verticalHeader().setDefaultSectionSize(source.verticalHeader().defaultSectionSize())
         snapshot.model().rowsAboutToBeMoved.connect(
             self._capture_reorder_table_snapshot
         )
@@ -2907,11 +2337,12 @@ class PlaylistPanel(QWidget):
             )
         self._reorder_table_snapshot = None
         moved_table = self.table
+        self.table = snapshot
+        self._install_table_delegates()
         table_index = self._table_stack.indexOf(moved_table)
         self._table_stack.insertWidget(table_index, snapshot)
         self._table_stack.setCurrentWidget(snapshot)
         self._table_stack.removeWidget(moved_table)
-        self.table = snapshot
         self._update_track_details()
         for action in (
             moved_table.hide,
@@ -3157,21 +2588,12 @@ class MixTipsPanel(QWidget):
         self._detail_cards = {}
         self._preview_placeholders = {}
 
-        empfehlungen_nach_index = {
-            int(getattr(rec, "index", position)): rec
-            for position, rec in enumerate(self.transition_recommendations or [])
-        }
+        empfehlungen_nach_index = recommendations_by_index(self.transition_recommendations)
         if self._playlist_for_tips:
             eintraege = [
                 (index, empfehlungen_nach_index.get(index))
                 for index in range(max(0, len(self._playlist_for_tips) - 1))
             ]
-            bekannte_indices = {index for index, _rec in eintraege}
-            eintraege.extend(
-                (index, rec)
-                for index, rec in sorted(empfehlungen_nach_index.items())
-                if index not in bekannte_indices
-            )
         else:
             eintraege = sorted(empfehlungen_nach_index.items())
 
@@ -3232,7 +2654,7 @@ class MixTipsPanel(QWidget):
             from_genre = resolve_track_genre(rec.from_track)
             to_genre = resolve_track_genre(rec.to_track)
             title_text = (
-                f"{rec.index + 1}. {rec.from_track.title or rec.from_track.fileName} → "
+                f"{card_index + 1}. {rec.from_track.title or rec.from_track.fileName} → "
                 f"{rec.to_track.title or rec.to_track.fileName}"
             )
             title = QLabel(title_text)
@@ -3617,13 +3039,12 @@ class MixTipsPanel(QWidget):
         self._cleanup_existing_previews()
         self._preview_widgets = {}
         self._preview_buttons = {}
-        self._preview_transitions = {}
-        for position, transition in enumerate(transitions):
-            try:
-                index = int(getattr(transition, "index", position))
-            except (TypeError, ValueError):
-                index = position
-            self._preview_transitions[index] = transition
+        self._preview_transitions = recommendations_by_index(transitions)
+        if self._playlist_for_tips:
+            self._preview_transitions = {
+                i: rec for i, rec in self._preview_transitions.items()
+                if i + 1 < len(self._playlist_for_tips)
+            }
         for index, transition in self._preview_transitions.items():
             ausfuehrbar = getattr(transition, "plan", None) is not None
             button = QPushButton(
@@ -4651,6 +4072,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self.playlist = []
         self.current_generation_result = None
         self.analyzed_raw_tracks = []
+        self._repair_library = None
         self.quality_metrics = {}
         self.current_playlist_mode = "Harmonic Flow"
         self.current_scoring_context = {}  # HPG-001: aktiver Scoring-Vertrag
@@ -5043,6 +4465,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 result = load_result(path)
                 self._publiziere_generation_result(result)
                 self.analyzed_raw_tracks = list(result.tracks)
+                self._repair_library = tuple(result.tracks)
                 self.sidebar.set_active(1)
                 self.status_bar.set_status(f"{len(result.tracks)} Titel geladen")
             except Exception as exc:
@@ -5673,7 +5096,13 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         if self._hearing_process is not None and self._hearing_process.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.warning(self, "Hörtest", "Zuerst den Browser-Server beenden.")
             return
-        path, audio = preview_source
+        # Ältere Aufrufer übergeben nur Pfad und Audio. Der Player kennt
+        # auch bei indexlosen Empfehlungen die tatsächliche Paarposition.
+        if len(preview_source) == 3:
+            path, audio, pair_index = preview_source
+        else:
+            path, audio = preview_source
+            pair_index = int(getattr(transition, "index", 0))
         if audio:
             audio = bytes(audio)
         if not audio and (not path or not os.path.isfile(path)):
@@ -5799,7 +5228,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             "to_genre": to_genre,
             "to_bpm": to_bpm,
             "to_file_identity": to_file_identity,
-            "transition_index": int(getattr(transition, "index", 0)),
+            "transition_index": pair_index,
             "transition_type": str(getattr(transition, "transition_type", "") or ""),
             "scoring_context": scoring_context,
             "plan": repr(getattr(transition, "plan", None)),
@@ -6102,6 +5531,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             settings["candidate_choice_snapshot"] = candidate_choices.snapshot()
             if self.playlist:
                 settings["preserve_playlist_membership"] = True
+            elif isinstance(settings.get("bpm_values"), str):
+                settings["bpm_values"] = parse_bpm_values(settings["bpm_values"])
         except Exception as exc:
             self.analytics_panel.hearing_status.setText(f"Gewichte gespeichert, aber Reload fehlgeschlagen; sichtbares Ranking ist veraltet: {exc}")
             self.toolbar.set_export_enabled(False)
@@ -6337,6 +5768,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             StrategyConfig.from_mapping(advanced)
             settings["advanced_params"] = advanced
             settings["ai_enabled"] = False
+            settings["bpm_values"] = parse_bpm_values(str(settings.get("bpm_values", "")))
             settings["scoring_context"] = resolve_run_scoring_context(settings["strategy"], advanced)
             settings["candidate_choice_snapshot"] = deepcopy(candidate_choices.snapshot())
             settings["preserve_playlist_membership"] = bool(self.playlist)
@@ -6562,6 +5994,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             playlist_length = settings.get("playlist_length", 0)
             if type(playlist_length) is not int or not 0 <= playlist_length <= 1000:
                 raise ValueError("playlist_length muss eine ganze Zahl von 0 bis 1000 sein")
+            bpm_values = parse_bpm_values(str(settings.get("bpm_values", "")))
             advanced_params = deepcopy(dict(advanced_source))
             ai_enabled = advanced_params.pop("ai_enabled", False)
             if type(ai_enabled) is not bool:
@@ -6598,6 +6031,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             "verify_audio": settings.get("verify_audio", False),
             "bpm_tolerance": bpm_tolerance,
             "advanced_params": advanced_params,
+            "genre_filter": settings.get("genre_filter", []),
+            "genre_own": settings.get("genre_own"),
+            "bpm_values": bpm_values,
+            "bpm_range": settings.get("bpm_range"),
             "ai_enabled": ai_enabled,
             "scoring_context": scoring_context,
             "candidate_choice_snapshot": candidate_choice_snapshot,
@@ -6832,15 +6269,18 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             )
             return
 
-        generation_tracks = self.analyzed_raw_tracks
-        if settings.get("collection_set_length"):
-            generation_tracks = [
-                track for track in generation_tracks
-                if any(genre in " ".join((track.genre or "", track.detected_genre or "",
-                                          track.fileName)).lower().replace("_", " ")
-                       for genre in ("techno", "progressive house"))
-            ]
         preserve_membership = bool(settings.get("preserve_playlist_membership"))
+        if (self.analyzed_raw_tracks
+                and settings.get("folder") == self.library_panel.current_folder):
+            self.library_panel.show_analyzed_genres(self.analyzed_raw_tracks)
+        if not preserve_membership:
+            generation_tracks = self._filtered_library(settings)
+            if not generation_tracks and self.analyzed_raw_tracks:
+                self._finish_run(
+                    RunState.ERROR,
+                    "Kein Titel passt zur BPM- und Genre-Auswahl.",
+                )
+                return
         if not preserve_membership:
             self._playlist_selection_report = None
             self._playlist_selection_warning = ""
@@ -6983,6 +6423,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         # Quality und N-1 Empfehlungen als einen unveraenderlichen Zustand.
         try:
             self._publiziere_generation_result(neues_result)
+            # Erst nach erfolgreicher Veröffentlichung den Kandidatenpool wechseln.
+            # Ein neues Ranking sortiert nur die Set-Mitglieder, nicht die Bibliothek.
+            if not (self._run_settings or {}).get("preserve_playlist_membership"):
+                self._repair_library = getattr(source_worker, "tracks", None)
         except Exception as exc:
             get_error_reporter().log_error(
                 "playlist_transitions", str(exc),
@@ -7362,6 +6806,14 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 "Trackquelle hat sich nach dem Rendern geändert; bitte erneut rendern.",
             )
             return
+        if selected.playlist is base:
+            # Ohne Planwechsel bleiben die vorhandenen Player und die Auswahl erhalten.
+            self.mix_tips_panel._show_ram_preview(
+                index, selected.audio, peaks, duration, selected.spec,
+                source_signature=expected_signature)
+            for queued in pending:
+                self.mix_tips_panel._request_preview(queued)
+            return
         old_cache = dict(self.mix_tips_panel._ram_preview_cache)
         old_sources = dict(self.mix_tips_panel._ram_preview_sources)
         try:
@@ -7393,6 +6845,22 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             return tuple(MainWindow._tuple_key(item) for item in value)
         return value
 
+    def _filtered_library(self, settings):
+        tracks = self.analyzed_raw_tracks
+        if settings.get("collection_set_length"):
+            tracks = [
+                track for track in tracks
+                if any(genre in " ".join((track.genre or "", track.detected_genre or "",
+                                          track.fileName)).lower().replace("_", " ")
+                       for genre in ("techno", "progressive house"))
+            ]
+        return filter_tracks(
+            tracks, genres=settings.get("genre_filter", ()),
+            bpm_values=settings.get("bpm_values", ()),
+            bpm_range=settings.get("bpm_range"),
+            own_genres=settings.get("genre_own"),
+        )
+
     def _on_transition_repair_requested(self, index: int, action: str) -> None:
         from hpg_core.ui.transition_repair import TransitionRepairDialog
 
@@ -7400,7 +6868,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         if self._close_pending or self._run_is_active() or base is None:
             return
         # Audiopruefung gilt, wenn das aktuelle Set so erzeugt wurde oder die Box jetzt aktiv ist.
-        dialog = TransitionRepairDialog(base, index, action, tuple(self.analyzed_raw_tracks), self,
+        library = self._repair_library
+        if library is None:
+            library = tuple(self._filtered_library(self._run_settings or {}))
+        dialog = TransitionRepairDialog(base, index, action, library, self,
                                         verify_audio=self._requires_audio_verification())
         try:
             dialog.worker.start()
@@ -7479,14 +6950,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         except (TypeError, ValueError):
             return
         recs = list(self.playlist_panel.transition_recommendations or [])
-        rec = next(
-            (
-                recommendation
-                for position, recommendation in enumerate(recs)
-                if int(getattr(recommendation, "index", position)) == index
-            ),
-            None,
-        )
+        rec = recommendations_by_index(recs).get(index)
         if rec is None:
             return
         kandidat = next((k for k in (getattr(rec, "kandidaten", []) or []) if int(k.get("rang", 0)) == int(rang)), None)
@@ -7794,16 +7258,15 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             return f"Export erfolgreich; Rotationshistorie nicht aktualisiert: {exc}"
         return ""
 
+    def _export_playlist_name(self) -> str:
+        result = self.current_generation_result
+        mode = result.mode if result is not None else self.current_playlist_mode
+        return f"HPG - {mode}"
+
     def _export_m3u8(self, file_path: str):
         try:
             exporter = M3U8Exporter()
-            mode = (
-                self.current_generation_result.mode
-                if self.current_generation_result is not None
-                else self.current_playlist_mode
-            )
-            playlist_name = f"HPG - {mode}"
-            report = exporter.export(self.playlist, file_path, playlist_name)
+            report = exporter.export(self.playlist, file_path, self._export_playlist_name())
             set_warning = ""
             if report.status == "success" and self.current_generation_result is not None:
                 from hpg_core.saved_set import save_result
@@ -7839,14 +7302,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
     def _export_rekordbox_xml(self, file_path: str):
         try:
             exporter = RekordboxXMLExporter()
-            mode = (
-                self.current_generation_result.mode
-                if self.current_generation_result is not None
-                else self.current_playlist_mode
-            )
-            playlist_name = f"HPG - {mode}"
             report = exporter.export(
-                self.playlist, file_path, playlist_name,
+                self.playlist, file_path, self._export_playlist_name(),
                 transitions=self.playlist_panel.transition_recommendations,
             )
             history_warning = self._record_successful_playlist_export(report)
@@ -7964,6 +7421,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
 
         self.playlist = []
         self.current_generation_result = None
+        self._repair_library = None
         self.quality_metrics = {}
         # AUDIT-FIX F5 (2026-07-26): START OVER raeumt jetzt WIRKLICH auf.
         # Vorher blieben die alte Playlist-Tabelle, Mix-Tips-Karten (inkl.

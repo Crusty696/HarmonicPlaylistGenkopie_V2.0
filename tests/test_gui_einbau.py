@@ -13,7 +13,9 @@ def _window(qtbot, monkeypatch, tmp_path):
     monkeypatch.setattr(main.MainWindow, "check_dependencies_and_warn", lambda self: None)
     settings = QSettings(str(tmp_path / "window.ini"), QSettings.Format.IniFormat)
     window = main.MainWindow(settings)
-    qtbot.addWidget(window)
+    # qtbot speichert nur eine schwache Referenz. Das Fenster muss bis zum
+    # Schliessen auch waehrend der ausstehenden Paint-Events am Leben bleiben.
+    qtbot.addWidget(window, before_close_func=lambda widget, owner=window: None)
     window.resize(800, 600)
     window.show()
     return window

@@ -261,7 +261,9 @@ def test_ai_worker_uses_cache_and_stops_after_first_failure(monkeypatch):
 def test_thousand_transitions_create_no_eager_players_or_render_jobs(qtbot):
   panel = MixTipsPanel()
   qtbot.addWidget(panel)
-  transitions = [Mock() for _ in range(1000)]
+  # Ohne gueltigen int-Index sortiert recommendations_by_index eine Empfehlung
+  # aus; ein nackter Mock liefert fuer .index wieder einen Mock.
+  transitions = [Mock(index=i) for i in range(1000)]
 
   panel.setup_transition_previews(transitions)
 

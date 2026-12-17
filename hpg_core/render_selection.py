@@ -11,7 +11,8 @@ from .playlist import (PlaylistGenerationResult, rebuild_result_for_order,
                        _resolve_track_genre, _normalize_energy_direction)
 from .pair_candidates import rank_pair_candidates, MAX_RESERVE_COMBINATIONS
 from .candidate_choices import schluessel
-from .transition_renderer import TransitionClipSpec, BeatSyncError, TransitionLoudnessError
+from .transition_renderer import (TransitionClipSpec, BeatSyncError, TransitionLoudnessError,
+                                  ReferenceDeckABeatSyncError, deck_a_window_key)
 from .hearing_playback import render_wav_bytes, MAX_PLAYBACK_BYTES
 
 
@@ -22,6 +23,25 @@ class RenderSelection:
     spec: TransitionClipSpec
     audio: bytes
     rejected: tuple[tuple[str, str], ...]
+
+
+def _reserve_priority(candidate, original):
+    """Gleiche Mixpunkte zuerst, bei anderen Punkten die Rangfolge behalten."""
+    if (candidate.t_out, candidate.t_in) == (original.mix_out_a, original.mix_in_b):
+        return 0, abs(candidate.overlap_sec - original.overlap)
+    return 1, 0
+
+
+def _neighbors_compatible(previous, updated, index, *, preserve):
+    """Alle geplanten Kanten erhalten, im ersten Durchgang auch deren Pläne."""
+    for position, recommendation in enumerate(previous):
+        if position == index or recommendation.plan is None:
+            continue
+        if position >= len(updated) or updated[position].plan is None:
+            return False
+        if preserve and updated[position].plan != recommendation.plan:
+            return False
+    return True
 
 
 def render_with_reserve(result, index, sources, checkpoint, *, render=render_wav_bytes):
@@ -47,6 +67,7 @@ def render_with_reserve(result, index, sources, checkpoint, *, render=render_wav
     pair_key = schluessel(a.filePath, b.filePath)
     order = [item.occurrence_id for item in result.occurrences]
     tried, rejected = set(), []
+    failed_windows = set()
 
     def attempt(candidate_result):
         checkpoint()
@@ -55,12 +76,15 @@ def render_with_reserve(result, index, sources, checkpoint, *, render=render_wav
             return None
         spec = TransitionClipSpec.from_plan(plan, a, b)
         identity = json.dumps(asdict(spec), sort_keys=True, allow_nan=False)
-        if identity in tried:
+        window = deck_a_window_key(spec)
+        if identity in tried or window in failed_windows:
             return None
         tried.add(identity)
         try:
             audio = render(asdict(spec), sources)
         except (BeatSyncError, TransitionLoudnessError) as error:
+            if window is not None and isinstance(error, ReferenceDeckABeatSyncError):
+                failed_windows.add(window)
             rejected.append((identity, str(error)))
             checkpoint()
             return None
@@ -78,29 +102,43 @@ def render_with_reserve(result, index, sources, checkpoint, *, render=render_wav
         allow_experimental=context.get('allow_experimental', True),
         tolerances=profile('candidate_tolerances_by_genre'),
         schema_rang=profile('candidate_schema_ranks_by_genre'),
-        wahl=choices.get(pair_key, {}), max_combinations=MAX_RESERVE_COMBINATIONS)
-    for candidate in candidates:
+        wahl=choices.get(pair_key, {}), max_combinations=MAX_RESERVE_COMBINATIONS,
+        render_reserve=True)
+    original = result.recommendations[index].plan
+    if original is not None:
+        candidates = sorted(candidates, key=lambda c: _reserve_priority(c, original))
+
+    def rebuild(candidate, *, preserve):
         checkpoint()
         updated_choices = dict(choices)
         updated_choices[pair_key] = dict(t_out=candidate.t_out, t_in=candidate.t_in,
                                          blend_bars=candidate.blend_bars)
         updated = rebuild_result_for_order(result, order, updated_choices,
-                                            cancel_check=checkpoint)
-        if any(
-            boundary != index and previous.plan is not None
-            and (boundary >= len(updated.recommendations)
-                 or updated.recommendations[boundary].plan is None)
-            for boundary, previous in enumerate(result.recommendations)
-        ):
-            continue  # Eine Reserve darf keinen geplanten Nachbaruebergang opfern.
+                                            cancel_check=checkpoint,
+                                            reserve_index=index if preserve else None)
+        if not _neighbors_compatible(result.recommendations, updated.recommendations,
+                                     index, preserve=preserve):
+            return None
         plan = updated.recommendations[index].plan
         if (plan is None or abs(plan.mix_out_a-candidate.t_out) > 1e-9
                 or abs(plan.mix_in_b-candidate.t_in) > 1e-9
                 or abs(plan.overlap-candidate.overlap_sec) > 1e-9):
-            continue  # Die spielbare Playlistkette hat Vorrang vor Einzelwahl.
-        selected = attempt(updated)
-        if selected is not None:
-            return selected
+            return None  # Die spielbare Playlistkette hat Vorrang vor Einzelwahl.
+        return updated
+
+    # Nur zurückgestellte Kandidaten erneut planen, keine Audiofehler wiederholen.
+    for preserve in (True, False):
+        deferred = []
+        for candidate in candidates:
+            updated = rebuild(candidate, preserve=preserve)
+            if updated is None:
+                if preserve and len(result.recommendations) > 1:
+                    deferred.append(candidate)
+                continue
+            selected = attempt(updated)
+            if selected is not None:
+                return selected
+        candidates = deferred
     raise BeatSyncError(
         f'Kein Kandidat bestand die Audioprüfung in der begrenzten Reserve ({len(tried)} Specs)'
     )

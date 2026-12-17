@@ -105,7 +105,8 @@ def test_rating_dialog_keeps_preview_in_ram_and_blocks_rating_after_player_error
 
 
 @pytest.mark.artifact_contract
-def test_ram_rating_persists_metadata_reopens_and_rejects_changed_source(monkeypatch, tmp_path):
+@pytest.mark.parametrize("pair_index", [None, 2])
+def test_ram_rating_persists_metadata_reopens_and_rejects_changed_source(monkeypatch, tmp_path, pair_index):
     import main
     from hpg_core import hearing_panel
     from hpg_core.transition_renderer import TransitionClipSpec
@@ -152,10 +153,11 @@ def test_ram_rating_persists_metadata_reopens_and_rejects_changed_source(monkeyp
     window = SimpleNamespace(_close_pending=False, _hearing_native_active=False,
         _hearing_worker=None, _hearing_process=None,
         playlist_panel=SimpleNamespace(scoring_context={}), _update_hearing_buttons=Mock())
-    main.MainWindow._rate_transition_preview(window, transition, (None, audio))
+    preview = (None, audio) if pair_index is None else (None, audio, pair_index)
+    main.MainWindow._rate_transition_preview(window, transition, preview)
     ratings = tmp_path / "transition_ratings.json"
     saved_bytes = ratings.read_bytes()
-    main.MainWindow._rate_transition_preview(window, transition, (None, audio))
+    main.MainWindow._rate_transition_preview(window, transition, preview)
 
     assert ratings.read_bytes() == saved_bytes
     persisted = json.loads(saved_bytes)
@@ -167,6 +169,11 @@ def test_ram_rating_persists_metadata_reopens_and_rejects_changed_source(monkeyp
         )
     )
     normalized = _normalize_transition_ratings_for_golden(persisted)
+    source = normalized["ratings"]["$PAIR_ID"]["source"]
+    assert source["transition_index"] == (0 if pair_index is None else pair_index)
+    # Die Referenzdatei stammt vom ersten Paar. Alle übrigen Felder müssen
+    # auch beim späteren Paar identisch bleiben.
+    source["transition_index"] = 0
     canonical = json.dumps(
         normalized, sort_keys=True, ensure_ascii=False, allow_nan=False,
         separators=(",", ":"),

@@ -13,6 +13,12 @@ import pytest
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
+# Das Offscreen-Plugin findet unter Windows die Systemschriften nicht selbst.
+if sys.platform == "win32" and os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+  fonts = os.path.join(os.environ.get("WINDIR", ""), "Fonts")
+  if os.path.isdir(fonts):
+    os.environ.setdefault("QT_QPA_FONTDIR", fonts)
+
 # Der Cache muss vor dem ersten hpg_core-Import isoliert werden. Jeder
 # pytest-/xdist-Prozess erhaelt eine eigene DB; ProcessPool-Kinder erben den
 # Pfad ueber die Umgebung.

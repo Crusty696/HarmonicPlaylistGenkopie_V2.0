@@ -101,7 +101,7 @@ if mix_out >= 0.0:   # richtig
 if mix_out > 0:      # FALSCH — verwirft den Mixpoint bei t=0
 ```
 
-Anzeige: `format_mix_point_display` [main.py] zeigt `--:-- (- bars)` bei
+Anzeige: `format_mix_point_display` [hpg_core/ui/transition_display.py] zeigt `--:-- (- bars)` bei
 negativem Wert.
 
 ## Invarianten (bei jeder Aenderung pruefen)

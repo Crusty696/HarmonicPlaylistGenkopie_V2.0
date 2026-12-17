@@ -441,6 +441,97 @@ def test_native_memory_playback_retains_buffer_and_releases_on_reject(qtbot):
     assert dialog.player.sourceDevice() is None
 
 
+def test_release_player_source_stops_synchronously_with_python_slots(qtbot):
+    import io
+    import numpy as np
+    import soundfile as sf
+    from PyQt6.QtCore import QBuffer, QIODevice, QUrl
+    from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+    from hpg_core.hearing_panel import release_player_source
+
+    player = QMediaPlayer()
+    output = QAudioOutput()
+    player.setAudioOutput(output)
+    states = []
+    player.playbackStateChanged.connect(states.append)
+    data = io.BytesIO()
+    sf.write(data, np.zeros((16000, 2)), 8000, format="WAV", subtype="PCM_16")
+    buffer = QBuffer()
+    buffer.setData(data.getvalue())
+    assert buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+    player.setSourceDevice(buffer, QUrl("memory:preview.wav"))
+    player.play()
+    qtbot.waitUntil(lambda: player.playbackState() == QMediaPlayer.PlaybackState.PlayingState, timeout=3000)
+    release_player_source(player)
+    # Synchron: Zustand, Signal an den Python-Slot und leere Quelle direkt danach.
+    assert player.playbackState() == QMediaPlayer.PlaybackState.StoppedState
+    assert states[-1] == QMediaPlayer.PlaybackState.StoppedState
+    assert player.sourceDevice() is None
+    assert player.source() == QUrl()
+    buffer.close()
+
+
+def test_reject_while_playing_never_deadlocks_against_media_backend(tmp_path):
+    """Regression: stop() mit gehaltener GIL blockierte gegen den FFmpeg-Thread.
+
+    Mit dem alten Stopp hingen 9 von 20 Prozessen mit je 40 solchen Runden.
+    Eigener Prozess mit Watchdog, damit ein Haenger den Testlauf nicht blockiert.
+    """
+    import os
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    script = tmp_path / "reject_stress.py"
+    script.write_text(textwrap.dedent('''
+        import faulthandler, io, sys
+        faulthandler.dump_traceback_later(60, exit=True)
+        import numpy as np
+        import soundfile as sf
+        from PyQt6.QtCore import QElapsedTimer, QEventLoop
+        from PyQt6.QtMultimedia import QMediaPlayer
+        from PyQt6.QtWidgets import QApplication
+        from hpg_core.hearing_panel import HearingRatingDialog
+
+        app = QApplication(sys.argv)
+        data = io.BytesIO()
+        sf.write(data, np.zeros((16000, 2)), 8000, format="WAV", subtype="PCM_16")
+        wav = data.getvalue()
+        for _ in range(40):
+            session = {"mode": "einzel", "groups": [{"id": "p1", "ratings": {}, "clips": [{
+                "pair_id": "p1", "clip_id": "", "path": None, "spec": {"test": True},
+                "ratings": {"bewertung": ""},
+            }]}]}
+            dialog = HearingRatingDialog(session, save=lambda *_a: None)
+            source = object()
+            dialog._audio_worker = source
+            dialog._render_ready(wav, source, dialog._render_generation)
+            timer = QElapsedTimer()
+            timer.start()
+            while dialog.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                if timer.elapsed() > 3000:
+                    sys.exit("PlayingState nicht erreicht")
+                app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 20)
+            dialog._audio_worker = None
+            dialog.reject()
+            assert dialog._audio_buffer is None
+            dialog.deleteLater()
+            app.processEvents()
+        print("DONE")
+    '''), encoding="utf-8")
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", PYTHONPATH=str(root))
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script)], cwd=root, env=env,
+            capture_output=True, text=True, timeout=120,
+        )
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(f"Prozess haengt trotz Watchdog: {exc.stderr!r}")
+    assert proc.returncode == 0 and "DONE" in proc.stdout, proc.stdout[-2000:] + proc.stderr[-4000:]
+
+
 def test_native_candidate_action_persists_csv_and_reopens_without_server(tmp_path, qtbot):
     from tests.test_hearing_preview import _set
     from hpg_core.hearing_ratings import load_session, save_rating

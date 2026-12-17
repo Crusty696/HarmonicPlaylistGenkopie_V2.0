@@ -22,6 +22,7 @@ from ..downbeat import (
     REFERENCE_BEATGRID_CONFIDENCE,
 )
 from ..config import METER
+from ..transition_index import recommendations_by_index
 from ..mix_candidates import quantize_to_points
 from ..dj_brain import effective_track_phrase_unit, _verified_native_phrase_grid
 from ..models import (
@@ -360,13 +361,7 @@ class RekordboxXMLExporter(BaseExporter):
         punkte: dict = {}
         if not transitions:
             return punkte
-        for position, rec in enumerate(transitions):
-            try:
-                i = int(getattr(rec, "index", position))
-            except (TypeError, ValueError):
-                continue
-            if i < 0:
-                continue
+        for i, rec in recommendations_by_index(transitions).items():
             if i + 1 >= len(playlist):
                 continue
             plan = getattr(rec, "plan", None)

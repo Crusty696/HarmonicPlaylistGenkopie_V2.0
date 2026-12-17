@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QAbstractItemView, QFrame, QGridLayout,
     QSlider,
 )
+from hpg_core.media_player import release_player_source
 from hpg_core.theme import COLORS
 
 
@@ -499,8 +500,7 @@ class HearingRatingDialog(QDialog):
             self._current_render_ready = False
             self._rendered_clips.discard(self._clip_key())
             self._player_duration = 0
-            self.player.stop()
-            self.player.setSource(QUrl())
+            release_player_source(self.player)
             self._release_audio_buffer()
             self._refresh_ratings()
             self.status_label.setText(
@@ -596,8 +596,7 @@ class HearingRatingDialog(QDialog):
         self._render_generation += 1
         self._current_render_ready = False
         self._player_duration = 0
-        self.player.stop()
-        self.player.setSource(QUrl())
+        release_player_source(self.player)
         self._release_audio_buffer()
         if self._audio_worker is not None:
             self._audio_worker.request_cancel()
@@ -789,8 +788,7 @@ class HearingRatingDialog(QDialog):
     def _stop_player(self, _result=None):
         self._render_generation += 1
         self._sequence_playing = False
-        self.player.stop()
-        self.player.setSource(QUrl())
+        release_player_source(self.player)
         self._release_audio_buffer()
 
     def _start_render(self):
@@ -843,8 +841,7 @@ class HearingRatingDialog(QDialog):
         if worker is self._audio_worker and token == self._render_generation and self._closing_result is None:
             self._current_render_ready = False
             self._rendered_clips.discard(self._clip_key())
-            self.player.stop()
-            self.player.setSource(QUrl())
+            release_player_source(self.player)
             self._release_audio_buffer()
             self._refresh_ratings()
             self.status_label.setText(

@@ -800,6 +800,19 @@ class TestGetIntroEnd:
     assert _get_intro_end(track) == 0.0
 
 
+@pytest.mark.parametrize("points,entry,expected", [
+  ([], 16., 30.3),
+  ([0.3, 18., 48.], 16., 18.),
+  ([0.3, 18., 48.], 18., 18.),
+  ([0.3, 18., 48.], 50., -1.),
+  ([], -1., -1.),
+])
+def test_paired_entry_respects_phrase_source(points, entry, expected):
+  track = _make_track(sections=[], mix_in=entry)
+  track.first_downbeat = 0.3
+  assert dj_brain_mod._paired_mix_in(track, points, phrase_seconds=15.) == pytest.approx(expected)
+
+
 class TestCalculatePairedMixPoints:
   """
   Tests fuer calculate_paired_mix_points(track_a, track_b).
@@ -959,22 +972,61 @@ class TestCalculatePairedMixPoints:
     assert mix_in_b > 60.0, f"Mix-In B {mix_in_b}s liegt nicht nach dem Intro"
     assert mix_out_a < 360.0, f"Mix-Out A {mix_out_a}s im Outro"
 
-  def test_zu_kurzer_track_b_liefert_keinen_mix_in_auf_introgrenze(self):
+  @pytest.mark.parametrize(("mix_in", "duration"), [
+    (MIX_POINT_UNSET, 420.0),
+    (None, 420.0),
+    (True, 420.0),
+    (float("nan"), 420.0),
+    (65.0, 71.3),  # Bei 120 BPM liegt die nächste Phrase hinter dem Ende.
+  ])
+  @pytest.mark.parametrize("anchor", [0.0, 0.5])
+  def test_no_intro_does_not_invent_entry(self, mix_in, duration, anchor):
+    a = _make_track(bpm=120.0, sections=_standard_sections(), mix_out=320.0)
+    b = _make_track(bpm=120.0, duration=duration, sections=[], mix_in=mix_in)
+    b.first_downbeat = anchor
+    mix_out, entry = calculate_paired_mix_points(a, b)
+    assert entry == MIX_POINT_UNSET
+    assert 0 <= mix_out < a.duration
+
+  @pytest.mark.parametrize(("points", "expected"), [
+    ([0., 32., 64.], MIX_POINT_UNSET),
+    ([0., 32., 64.02, 93.5], 93.5),
+  ])
+  def test_pssi_entry_after_intro_preserves_valid_exit(self, points, expected):
+    a = _make_track(bpm=120., sections=_standard_sections(), mix_out=320.)
+    b = _make_track(bpm=120., sections=[{"label": "intro", "end_time": 64.}])
+    b.beatgrid_source = "rekordbox"
+    b.phrase_grid = points
+    b.phrases = [{"start_time": point} for point in points]
+    assert b.verified_pssi_phrase_grid
+    exit_a, entry_b = calculate_paired_mix_points(a, b)
+    assert 0 <= exit_a < a.duration
+    assert entry_b == expected
+
+  def test_regular_grid_skips_phrase_inside_intro_guard(self):
+    a = _make_track(bpm=120., sections=_standard_sections(), mix_out=320.)
+    b = _make_track(bpm=120., sections=[{"label": "intro", "end_time": 63.98}])
+    _, entry = calculate_paired_mix_points(a, b)
+    assert entry == 64. + 2. * dj_brain_mod.effective_track_phrase_unit(b)
+
+  @pytest.mark.parametrize("duration", [65.0, 66.0])
+  def test_zu_kurzer_track_b_liefert_keinen_mix_in_auf_introgrenze(self, duration):
     track_a = _make_track(
       genre="Tech House", bpm=128.0, duration=180.0,
       sections=_standard_sections(), mix_out=120.0,
     )
     track_b = _make_track(
-      genre="Tech House", bpm=128.0, duration=65.0,
+      genre="Tech House", bpm=128.0, duration=duration,
       sections=[
         {"label": "intro", "start_time": 0.0, "end_time": 64.0},
-        {"label": "main", "start_time": 64.0, "end_time": 65.0},
+        {"label": "main", "start_time": 64.0, "end_time": duration},
       ],
       mix_in=64.0,
     )
 
-    _mix_out_a, mix_in_b = calculate_paired_mix_points(track_a, track_b)
+    mix_out_a, mix_in_b = calculate_paired_mix_points(track_a, track_b)
 
+    assert 0 <= mix_out_a < track_a.duration
     assert mix_in_b == MIX_POINT_UNSET
 
   def test_sehr_fruehes_outro_bleibt_strikt_ausgeschlossen(self):

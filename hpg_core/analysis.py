@@ -1,20 +1,24 @@
 from __future__ import annotations  # Python 3.9 compatibility for | type hints
 
-import hashlib
 import json
 import logging
 import math
 from .mix_analyser_metadata import collection_key, read_collection_metadata
 import os
-import re
 import time
 from bisect import bisect_left
 
 import librosa
-import mutagen
 import numpy as np
 import soundfile as sf
 
+from .track_metadata import (
+    _mutagen_text_value as _mutagen_text_value,
+    extract_bpm_from_tags,
+    extract_metadata,
+    mutagen as mutagen,
+    parse_filename_for_metadata as parse_filename_for_metadata,
+)
 from .caching import (
     VALID_ANALYSIS_MODES,
     cache_track,
@@ -38,6 +42,13 @@ from .config import (
     PHRASE_CONFIDENCE_MIN,
     SECURITY_MAX_FILE_SIZE,
     SECURITY_MAX_TRACK_DURATION,
+)
+from .cue_binding import (
+    _bind_cue_scores,
+    _bound_cue_scores,
+    _cue_candidates_for_structure,
+    _cue_phrase_identities,
+    _cue_source_signature,
 )
 from .dj_brain import (
     _get_intro_end_from_sections,
@@ -326,6 +337,55 @@ def _validate_track_beatgrid(
         windows, sample_rate, bpm, anchor=anchor, grid_times=grid_times,
         collect_diagnostics=True, phase_method=phase_method,
     )
+
+def _check_audio_phase_evidence(file_path, duration, bpm, anchor, head, sr, baseline):
+    """Prüfe widersprüchliche DSP-Fenster ohne das Raster zu verschieben.
+
+    Die Fensterwahl sieht nur Bandenergie. Bass und breitbandige Attacke
+    müssen denselben Anker unabhängig bestätigen. Kein Takt-Eins-Votum.
+    """
+    if (baseline.status != 'mismatch' or baseline.phase_pattern != 'variable_phase'
+            or duration < BEATGRID_MIN_WINDOWS * _BEATGRID_WINDOW_SECONDS):
+        return baseline
+    from .ai_models.native_evidence_energy import source_energy
+    from .grid_evidence import pick_kick_rich_starts
+
+    span = _BEATGRID_WINDOW_SECONDS
+    try:
+        energy = source_energy(file_path, duration, head, sr, _load_analysis_audio)
+        starts = pick_kick_rich_starts(energy, span)
+        if not starts:
+            return BeatgridValidation('unverifiable', 0, -1., 'fewwindows')
+        windows = []
+        for start in starts:
+            pos, width = round(start * sr), round(span * sr)
+            if pos + width <= len(head):
+                samples = head[pos:pos + width]
+            else:
+                samples, rate = _load_analysis_audio(
+                    file_path, sr=sr, offset=start, duration=span)
+                if rate != sr or len(samples) != width:
+                    return baseline
+            windows.append((start, samples))
+    except (OSError, RuntimeError, ValueError, sf.LibsndfileError) as exc:
+        logger.debug("Zusätzliche Phasenprüfung nicht verfügbar: %s", exc)
+        return baseline
+
+    bass = validate_beatgrid_windows(windows, sr, bpm, anchor=anchor,
+                                     collect_diagnostics=True)
+    attack = validate_beatgrid_windows(windows, sr, bpm, anchor=anchor,
+                                       collect_diagnostics=True, phase_method='native_attack_v1')
+    logger.debug("DSP-Phasenprüfung bei %.3f BPM, Fenster %s: Bass %s ms, Attack %s ms",
+                 bpm, starts, bass.max_phase_error_ms, attack.max_phase_error_ms)
+    # Bei fehlender Evidenz die konkrete Diagnose erhalten, Attack zuerst.
+    if attack.status == 'unverifiable':
+        return attack
+    if bass.status == 'unverifiable':
+        return bass
+    if bass.status == attack.status == 'verified':
+        return bass
+    return baseline
+
 
 def _estimate_audio_downbeat(
     y: np.ndarray, sr: int, bpm: float, *, file_path: str, duration: float,
@@ -1386,184 +1446,6 @@ def calculate_mfcc_fingerprint(
         return []
 
 
-def parse_filename_for_metadata(file_path: str) -> tuple[str, str]:
-    """
-    Extracts Artist and Title from filename using common DJ filename patterns.
-
-    Supported patterns:
-    - "Artist - Track.ext"
-    - "01 - Artist - Track.ext"
-    - "Artist-Track.ext"
-    - "Track Number - Artist - Track.ext"
-
-    Returns:
-        tuple: (artist, title) or (None, None) if parsing fails
-    """
-    filename = os.path.basename(file_path)
-    # Remove file extension
-    name_without_ext = os.path.splitext(filename)[0]
-
-    # Pattern 1: "Artist - Track" (most common DJ format)
-    match = re.match(r"^(?:\d+[\s.-]*)?([^-]+?)\s*-\s*(.+)$", name_without_ext)
-    if match:
-        artist = match.group(1).strip()
-        title = match.group(2).strip()
-
-        # Validate: artist and title should have reasonable length
-        if 1 <= len(artist) <= 100 and 1 <= len(title) <= 200:
-            return artist, title
-
-    # Pattern 2: "Artist_Track" (underscore separator)
-    match = re.match(r"^(?:\d+[\s._-]*)?([^_]+?)_(.+)$", name_without_ext)
-    if match:
-        artist = match.group(1).strip()
-        title = match.group(2).strip()
-        if 1 <= len(artist) <= 100 and 1 <= len(title) <= 200:
-            return artist, title
-
-    # If no pattern matched, return None
-    return None, None
-
-
-def _mutagen_text_value(container, key: str) -> str | None:
-    """Liest einen Textwert aus Easy-Tags oder rohen Mutagen-Frames."""
-    if container is None:
-        return None
-    sources = (container, getattr(container, "tags", None))
-    for source in sources:
-        if source is None:
-            continue
-        try:
-            value = source.get(key)
-        except Exception:
-            continue
-        if hasattr(value, "text"):
-            value = value.text
-        if isinstance(value, (list, tuple)):
-            value = next(
-                (
-                    item.strip()
-                    for item in value
-                    if isinstance(item, str) and item.strip()
-                ),
-                None,
-            )
-        if isinstance(value, str):
-            value = value.strip()
-            if value:
-                return value
-    return None
-
-
-def extract_metadata(file_path: str) -> tuple[str, str, str]:
-    """
-    Liest Artist, Titel und Genre aus Easy-Tags oder rohen ID3-Frames.
-
-    Fehlende Easy-Felder werden einmalig mit TPE1/TIT2/TCON nachgelesen.
-    Nur weiterhin fehlende Artist-/Titelwerte kommen aus dem Dateinamen;
-    ein fehlendes Genre wird zu ``Unknown``.
-
-    Returns:
-        tuple: (artist, title, genre)
-    """
-    artist = None
-    title = None
-    genre = None
-
-    audio_easy = None
-    try:
-        audio_easy = mutagen.File(file_path, easy=True)
-    except Exception as e:
-        logger.warning(f"Easy-Tags nicht lesbar fuer {file_path}: {e}")
-    if audio_easy is not None:
-        artist = _mutagen_text_value(audio_easy, "artist")
-        title = _mutagen_text_value(audio_easy, "title")
-        genre = _mutagen_text_value(audio_easy, "genre")
-        if not artist:
-            artist = _mutagen_text_value(audio_easy, "TPE1")
-        if not title:
-            title = _mutagen_text_value(audio_easy, "TIT2")
-        if not genre:
-            genre = _mutagen_text_value(audio_easy, "TCON")
-
-    if not artist or not title or not genre:
-        audio_raw = None
-        try:
-            audio_raw = mutagen.File(file_path, easy=False)
-        except Exception as e:
-            logger.warning(f"Rohe ID3-Tags nicht lesbar fuer {file_path}: {e}")
-        if audio_raw is not None:
-            if not artist:
-                artist = _mutagen_text_value(audio_raw, "TPE1")
-            if not title:
-                title = _mutagen_text_value(audio_raw, "TIT2")
-            if not genre:
-                genre = _mutagen_text_value(audio_raw, "TCON")
-
-    # Fallback to filename parsing if artist or title is missing
-    if not artist or not title or artist == "Unknown" or title == "Unknown":
-        external = read_collection_metadata(file_path)
-        if not artist or artist == "Unknown":
-            artist = external.get("artist")
-        if not title or title == "Unknown":
-            title = external.get("title")
-        parsed_artist, parsed_title = parse_filename_for_metadata(file_path)
-
-        # Use parsed values if available
-        if not artist or artist == "Unknown":
-            artist = parsed_artist if parsed_artist else "Unknown"
-        if not title or title == "Unknown":
-            title = parsed_title if parsed_title else os.path.basename(file_path)
-
-    # Fallback for genre (always from tags or Unknown)
-    if not genre:
-        genre = "Unknown"
-
-    return artist, title, genre
-
-
-def extract_bpm_from_tags(file_path: str) -> float | None:
-    """
-    Liest BPM direkt aus ID3/AIFF-Tags (kein Librosa).
-
-    Der gelesene Wert ist nur Metadaten-Rohmaterial. ``analyze_track`` prueft
-    bekannte Faktorfehler spaeter gegen Audio und kanonisches ID3-Genre.
-
-    Returns:
-        float: BPM-Wert aus Tags, oder None wenn nicht vorhanden
-    """
-    try:
-        audio = mutagen.File(file_path, easy=True)
-        if audio is not None:
-            # easy=True normalisiert Tags auf lowercase-Keys
-            for key in ("bpm", "tempo"):
-                bpm_val = audio.get(key)
-                if not bpm_val:
-                    continue
-                try:
-                    bpm = float(str(bpm_val[0]).strip())
-                except (TypeError, ValueError, IndexError):
-                    continue
-                if 20.0 < bpm < 300.0:  # Plausibilitaetscheck
-                    return round(bpm, 2)
-        # Fallback: mutagen ohne easy=True fuer nicht-standardisierte Tags
-        audio_raw = mutagen.File(file_path)
-        if audio_raw is not None:
-            for key in ("TBPM", "BPM", "bpm", "tempo"):
-                if key in audio_raw:
-                    tag = audio_raw[key]
-                    try:
-                        raw_val = str(tag.text[0]) if hasattr(tag, "text") else str(tag)
-                        bpm = float(raw_val.strip())
-                    except (TypeError, ValueError, IndexError):
-                        continue
-                    if 20.0 < bpm < 300.0:
-                        return round(bpm, 2)
-    except Exception as e:
-        logger.warning(f"Fehler beim Lesen der BPM in ID3-Tags fuer {file_path}: {e}", exc_info=True)
-    return None
-
-
 def analyze_structure_and_mix_points(y: np.ndarray, sr: int, duration: float, energy_level: int, bpm: float, genre: str = "Unknown", anchor: float = 0.0, first_downbeat: float | None = None, phrase_unit: int | None = None) -> tuple[float, float, int, int]:
     """
     RMS-Fallback fuer Mix-Punkte, wenn keine Struktur-Analyse (Sections) vorliegt.
@@ -1750,102 +1632,6 @@ def _section_audio_slice(section, audio_windows, sr, fallback_cache=None):
             selected_cache = cache if cache is not None else fallback_cache
             return audio[first:last], selected_cache, (first, last)
     return np.empty(0, dtype=np.float32), fallback_cache, (0, 0)
-
-
-def _cue_phrase_identities(phrases):
-    """Phrase-Kandidatenidentität in Originalreihenfolge, ohne Zeitrundung."""
-    try:
-        result = []
-        for index, phrase in enumerate(phrases):
-            start, end = phrase['start_s'], phrase['end_s']
-            if (type(start) not in (int, float) or type(end) not in (int, float)
-                    or not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end):
-                return None
-            categories = tuple(phrase[key] for key in ('kind', 'mood', 'fill'))
-            if any(type(value) is not int for value in categories):
-                return None
-            result.append((index, start, end, *categories))
-        return tuple(result)
-    except (TypeError, KeyError):
-        return None
-
-
-def _bind_cue_scores(phrases, source_signature, verified):
-    from .ai_models.cue_predictor import MODEL_HASHES, PREPROCESS_VERSION
-    identity = _cue_phrase_identities(phrases)
-    return dict(phrases=identity, source_signature=source_signature,
-                model_hashes=dict(MODEL_HASHES), preprocess_version=PREPROCESS_VERSION,
-                valid=verified is True and identity is not None
-                      and type(source_signature) is str and bool(source_signature))
-
-
-def _cue_source_signature(file_path, rekordbox_signature):
-    """Bindet Cue-Ergebnisse an Dateiänderungen und optionalen RB-Import."""
-    try:
-        path = os.path.normcase(os.path.abspath(os.path.normpath(str(file_path))))
-        stat = os.stat(path)
-        identity = (path, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns,
-                    stat.st_dev, stat.st_ino, str(rekordbox_signature or ''))
-        return hashlib.sha256(json.dumps(identity, ensure_ascii=True,
-            separators=(',', ':')).encode('utf8')).hexdigest()
-    except (OSError, TypeError, ValueError):
-        return ''
-
-
-def _cue_candidates_for_structure(*, phrases, pssi_grid_usable,
-                                  native_phrase_analysis, phrase_phase_usable,
-                                  pssi_grid_verified):
-    """Wählt verifizierte Cue-Modellkandidaten mit PSSI-Vorrang.
-
-    Native Phrase-Ausgaben sind zulässig, wenn ihr Grid bereits für die
-    Phrasenphase freigegeben wurde. Ungeprüfte Kandidaten öffnen keinen
-    Modellkontext.
-    """
-    if pssi_grid_usable and pssi_grid_verified and phrases:
-        return phrases, True
-    if (phrase_phase_usable and type(native_phrase_analysis) is dict
-            and native_phrase_analysis.get('status') == 'ok'):
-        candidates = native_phrase_analysis.get('phrases')
-        if type(candidates) is list and candidates:
-            return candidates, True
-    return None, False
-
-
-def _bound_cue_scores(phrases, source_signature, binding, windows):
-    """Nur eindeutige gebundene Phrase-Erfolge nutzen; Ausfälle bleiben neutral."""
-    from .ai_models.cue_predictor import MODEL_HASHES, PREPROCESS_VERSION, CUE_SCORE_SOURCE
-    identity = _cue_phrase_identities(phrases)
-    if (not binding or binding.get('valid') is not True or identity is None
-            or binding.get('phrases') != identity or binding.get('source_signature') != source_signature
-            or binding.get('model_hashes') != MODEL_HASHES or binding.get('preprocess_version') != PREPROCESS_VERSION):
-        return {}
-    from collections import Counter
-    counts = Counter(item[1:] for item in identity)
-    successes, ambiguous = {}, set()
-    for window in windows:
-        if window.get('status') != 'evaluated':
-            continue
-        seen = set()
-        for result in window.get('results', []):
-            index = result.get('index')
-            if type(index) is not int or not 0 <= index < len(identity):
-                continue
-            if index in seen:
-                ambiguous.add(index)
-            seen.add(index)
-            if result.get('status') != 'ok':
-                continue
-            score = result.get('raw_score')
-            if (counts[identity[index][1:]] != 1 or type(score) not in (int, float)
-                    or not math.isfinite(score) or result.get('model_hashes') != binding['model_hashes']
-                    or result.get('preprocess_version') != binding['preprocess_version']
-                    or result.get('source') != CUE_SCORE_SOURCE):
-                ambiguous.add(index)
-                continue
-            if index in successes and successes[index] != score:
-                ambiguous.add(index)
-            successes[index] = float(score)
-    return {index: score for index, score in successes.items() if index not in ambiguous}
 
 
 def _kandidaten_berechnen(
@@ -3227,6 +3013,9 @@ def _resolve_track_anchor(file_path, duration, bpm, y, sr, rekordbox_grid,
                                                  duration=duration, diagnostics=diagnostic)
     validation = _validate_track_beatgrid(file_path, duration, bpm, anchor,
                                          head_audio=y, head_sr=sr, diagnostics=details)
+    if not rekordbox_grid and reference is None and not details.get('decode_failures'):
+        validation = _check_audio_phase_evidence(
+            file_path, duration, bpm, anchor, y, sr, validation)
     neural = dict(reason='no_candidates', transient=bool(details.get('decode_failures') or
         (reference and reference['measurement']['grid']['decode_failures'])), windows=[], candidate_anchor_s=None)
     phase_grid = reference['measurement']['grid'] if reference else None

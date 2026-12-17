@@ -14,6 +14,12 @@ from .scoring_primitives import (
     combine_weighted,
     energy_direction_score,
 )
+from .scoring_profiles import (
+    _validate_candidate_profile_genre,
+    _validate_candidate_tolerance_profile,
+    merge_candidate_profile,
+    validated_schema_ranks,
+)
 from .playlist_results import (
     _freeze_immutable,
     _thaw_immutable,  # noqa: F401 (Re-Export)
@@ -359,6 +365,13 @@ def _resolve_track_genre(track: Track) -> str:
     return resolve_track_genre(track)
 
 
+def _genre_profile(profiles, genre: str, default):
+    """Fehlender Profilsatz bleibt None, ein vorhandener nutzt zunächst Unknown."""
+    if not isinstance(profiles, Mapping):
+        return None
+    return profiles.get(genre, profiles.get("Unknown", default))
+
+
 def _kandidaten_fuer_paar(
     track1: Track,
     track2: Track,
@@ -386,20 +399,8 @@ def _kandidaten_fuer_paar(
         return []
     direction = _normalize_energy_direction(energy_direction)
     genre = _resolve_track_genre(track1)
-    toleranzprofile = kwargs.get("candidate_tolerances_by_genre")
-    if isinstance(toleranzprofile, Mapping):
-        tolerances = toleranzprofile.get(
-            genre, toleranzprofile.get("Unknown", {})
-        )
-    else:
-        tolerances = None
-    schema_profile = kwargs.get("candidate_schema_ranks_by_genre")
-    if isinstance(schema_profile, Mapping):
-        schema_rang = schema_profile.get(
-            genre, schema_profile.get("Unknown", [])
-        )
-    else:
-        schema_rang = None
+    tolerances = _genre_profile(kwargs.get("candidate_tolerances_by_genre"), genre, {})
+    schema_rang = _genre_profile(kwargs.get("candidate_schema_ranks_by_genre"), genre, [])
     choice_snapshot = kwargs.get("candidate_choice_snapshot")
     if isinstance(choice_snapshot, Mapping):
         from . import candidate_choices
@@ -2163,64 +2164,6 @@ def resolve_run_scoring_context(
     return context
 
 
-def _validate_candidate_profile_genre(genre, path: str) -> str:
-    """Akzeptiert nur kanonische Genres und den expliziten Unknown-Fallback."""
-    from .genres import CANONICAL_GENRES
-
-    allowed_genres = frozenset(CANONICAL_GENRES) | {"Unknown"}
-    if type(genre) is not str or genre not in allowed_genres:
-        raise ValueError(f"{path} enthaelt unbekanntes Genre {genre!r}")
-    return genre
-
-
-def _validate_candidate_tolerance_profile(profile, path: str) -> dict:
-    """Validiert ein partielles Profil nach seiner realen Konsumsemantik."""
-    from .tolerances import (
-        ERLAUBTE_TOLERANZ_SCHLUESSEL,
-        KANDIDATEN_GEWICHT_SCHLUESSEL,
-        TRACK_GEWICHT_SCHLUESSEL,
-    )
-
-    if not isinstance(profile, Mapping):
-        raise ValueError(f"{path} muss ein Mapping sein")
-    profile = deepcopy(dict(profile))
-    unknown_keys = sorted(
-        set(profile) - ERLAUBTE_TOLERANZ_SCHLUESSEL, key=repr
-    )
-    if unknown_keys:
-        raise ValueError(
-            f"{path} enthaelt unbekannte Profil-Schluessel: "
-            + ", ".join(repr(key) for key in unknown_keys)
-        )
-
-    weight_keys = frozenset(
-        TRACK_GEWICHT_SCHLUESSEL + KANDIDATEN_GEWICHT_SCHLUESSEL
-    )
-    normalized = {}
-    for key, value in profile.items():
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(float(value))
-        ):
-            if key in weight_keys:
-                raise ValueError(
-                    f"{path}[{key!r}] ist kein endliches Gewicht zwischen 0 und 1"
-                )
-            raise ValueError(f"{path}[{key!r}] muss eine endliche Zahl sein")
-        number = float(value)
-        if key in weight_keys and not 0.0 <= number <= 1.0:
-            raise ValueError(
-                f"{path}[{key!r}] ist kein endliches Gewicht zwischen 0 und 1"
-            )
-        if key == "groove_sim_floor" and not 0.0 <= number <= 1.0:
-            raise ValueError(f"{path}[{key!r}] muss zwischen 0 und 1 liegen")
-        if key in {"bass_delta_max", "brightness_delta_max"} and number <= 0.0:
-            raise ValueError(f"{path}[{key!r}] muss groesser als 0 sein")
-        normalized[key] = number
-    return normalized
-
-
 def _has_complete_run_profile_snapshot(scoring_context: Mapping) -> bool:
     """Erkennt den vollstaendigen GUI-Laufstart-Snapshot ohne Live-Zugriff."""
     from .tolerances import ERLAUBTE_TOLERANZ_SCHLUESSEL
@@ -2367,51 +2310,10 @@ def _complete_run_scoring_context(
             profile = _validate_candidate_tolerance_profile(
                 profile, f"{tolerance_key}[{genre!r}]"
             )
-            supplied_weights = {
-                key: profile[key] for key in GEWICHT_SCHLUESSEL if key in profile
-            }
-
-            base_profile = deepcopy(merged.get(str(genre), {}))
-            if supplied_weights:
-                supplied_sum = sum(float(value) for value in supplied_weights.values())
-                remaining_keys = [
-                    key for key in GEWICHT_SCHLUESSEL if key not in supplied_weights
-                ]
-                if remaining_keys and supplied_sum > 1.0 + 1e-12:
-                    raise ValueError(
-                        f"{tolerance_key}[{genre!r}] angegebene Gewichte "
-                        f"summieren auf {supplied_sum}, maximal erlaubt ist 1.0"
-                    )
-                if not remaining_keys and not math.isclose(
-                    supplied_sum, 1.0, rel_tol=0.0, abs_tol=1e-6
-                ):
-                    raise ValueError(
-                        f"{tolerance_key}[{genre!r}] vollstaendige Gewichte "
-                        f"summieren auf {supplied_sum}, erwartet ist 1.0"
-                    )
-                if remaining_keys:
-                    remaining_sum = sum(
-                        float(base_profile[key]) for key in remaining_keys
-                    )
-                    rest = max(0.0, 1.0 - supplied_sum)
-                    if remaining_sum <= 0.0 and rest > 1e-12:
-                        raise ValueError(
-                            f"{tolerance_key}[{genre!r}] hat keine positive "
-                            "Basis fuer die nicht angegebenen Gewichte"
-                        )
-                    for key in remaining_keys:
-                        base_profile[key] = (
-                            float(base_profile[key]) / remaining_sum * rest
-                            if remaining_sum > 0.0
-                            else 0.0
-                        )
-                for key, value in supplied_weights.items():
-                    base_profile[key] = float(value)
-            base_profile.update({
-                key: value for key, value in profile.items()
-                if key not in supplied_weights
-            })
-            merged[str(genre)] = base_profile
+            merged[str(genre)] = merge_candidate_profile(
+                merged.get(str(genre), {}), profile, GEWICHT_SCHLUESSEL,
+                f"{tolerance_key}[{genre!r}]",
+            )
         context[tolerance_key] = merged
 
     if schemas_were_supplied:
@@ -2422,19 +2324,9 @@ def _complete_run_scoring_context(
         merged = deepcopy(context[schema_key])
         for genre, ranks in supplied_schemas.items():
             genre = _validate_candidate_profile_genre(genre, schema_key)
-            if (
-                not isinstance(ranks, (list, tuple))
-                or any(
-                    not isinstance(rank, str) or rank not in SCHEMA_PRIORITAET
-                    for rank in ranks
-                )
-                or len(set(ranks)) != len(ranks)
-            ):
-                raise ValueError(
-                    f"{schema_key}[{genre!r}] muss eine eindeutige Liste "
-                    "bekannter Schemata sein"
-                )
-            merged[str(genre)] = list(ranks)
+            merged[str(genre)] = validated_schema_ranks(
+                ranks, SCHEMA_PRIORITAET, f"{schema_key}[{genre!r}]",
+            )
         context[schema_key] = merged
     return context
 
@@ -2531,6 +2423,11 @@ class _BoundaryCandidateMap(dict):
         self.rejection_reasons = tuple(rejection_reasons)
 
 
+def _candidate_timing(candidate) -> tuple[float, float, float]:
+    """Exakte Zeiten für den Planvergleich, ohne Rastertoleranz der gespeicherten Wahl."""
+    return candidate.t_out, candidate.t_in, candidate.overlap_sec
+
+
 def _rank_fixed_boundaries(
     occurrences: tuple[TrackOccurrence, ...],
     bpm_tolerance: float,
@@ -2540,6 +2437,7 @@ def _rank_fixed_boundaries(
     max_combinations=None,
     *,
     exhaustive=False,
+    preferred=None,
 ) -> tuple[
     tuple[tuple["CandidateSnapshot", ...], ...],
     tuple[dict[tuple, object], ...],
@@ -2551,6 +2449,9 @@ def _rank_fixed_boundaries(
     all_snapshots: list[tuple[CandidateSnapshot, ...]] = []
     mutable_maps: list[dict[tuple, object]] = []
     saved_present = 0
+    reserve = {} if max_combinations is None else {"max_combinations": max_combinations}
+    if exhaustive:
+        reserve["exhaustive"] = True
     for index in range(max(0, len(occurrences) - 1)):
         _check_cancel(cancel_check)
         track_a = occurrences[index].track
@@ -2562,19 +2463,10 @@ def _rank_fixed_boundaries(
         genre = _resolve_track_genre(track_a)
         tolerance_profiles = context.get("candidate_tolerances_by_genre", {})
         schema_profiles = context.get("candidate_schema_ranks_by_genre", {})
-        tolerances = tolerance_profiles.get(
-            genre, tolerance_profiles.get("Unknown", {})
-        ) if isinstance(tolerance_profiles, Mapping) else None
-        schema_rank = schema_profiles.get(
-            genre, schema_profiles.get("Unknown", [])
-        ) if isinstance(schema_profiles, Mapping) else None
+        tolerances = _genre_profile(tolerance_profiles, genre, {})
+        schema_rank = _genre_profile(schema_profiles, genre, [])
         rejection_reasons = []
-        reserve = {} if max_combinations is None else {"max_combinations": max_combinations}
-        if exhaustive:
-            reserve["exhaustive"] = True
-        mutable = rank_pair_candidates(
-            track_a,
-            track_b,
+        ranking_options = dict(
             bpm_tolerance=bpm_tolerance,
             energy_direction=_normalize_energy_direction(
                 context.get("energy_direction")
@@ -2585,10 +2477,22 @@ def _rank_fixed_boundaries(
             wahl=persisted,
             schema_rang=schema_rank,
             rejection_reasons=rejection_reasons,
-            **reserve,
         )
+        mutable = rank_pair_candidates(track_a, track_b, **ranking_options, **reserve)
         if not exhaustive:
             mutable = mutable[:12 if max_combinations is None else max_combinations]
+        previous = preferred.get(index) if preferred else None
+        if previous is not None:
+            # Verifizierte Sets können einen Punkt jenseits der Kurzliste
+            # enthalten. Er muss die aktuellen Qualitätsprüfungen bestehen.
+            timing = _candidate_timing(previous)
+            if not any(_candidate_timing(item) == timing for item in mutable):
+                _check_cancel(cancel_check)
+                extended = rank_pair_candidates(
+                    track_a, track_b, **ranking_options, exhaustive=True, render_reserve=True)
+                retained = next((item for item in extended if _candidate_timing(item) == timing), None)
+                if retained is not None:
+                    mutable = [*mutable[:11], retained]
         _check_cancel(cancel_check)
         snapshots = tuple(
             CandidateSnapshot.from_pair_candidate(candidate, original_ordinal=ordinal)
@@ -2837,7 +2741,7 @@ def _refine_order_with_chain(occurrences, mode, bpm_tolerance, context,
         return (sum(x is not None for x in selection),
                 sum(bool(_snapshot_flag(x, "gespeicherte_wahl")) for x in selection if x is not None),
                 sum(x.score for x in selection if x is not None),
-                sum(a is not None and b is not None and _candidate_link_consistent(a, b, items[i+1].track)
+                sum(a is not None and b is not None and _candidate_link_consistent(a, b, items[i+1].track, items[i].track.bpm)
                     for i, (a, b) in enumerate(zip(selection, selection[1:]))))
     gap_neighbors = {i for boundary, value in enumerate(selected) if value is None
                      for i in (boundary-1, boundary, boundary+1) if 0 <= i < len(order)-1}
@@ -2896,22 +2800,34 @@ def _build_generation_result(
     ranked_boundaries=None,
     include_dj_notes=True,
     fixed_candidate=None,
+    preferred=None,
 ) -> PlaylistGenerationResult:
     _check_cancel(cancel_check)
     snapshots_by_boundary, mutable_maps, saved_present = (
         ranked_boundaries if ranked_boundaries is not None else _rank_fixed_boundaries(
-            occurrences, bpm_tolerance, context, choice_snapshot, cancel_check
+            occurrences, bpm_tolerance, context, choice_snapshot, cancel_check,
+            preferred=preferred,
         )
     )
     path_options = snapshots_by_boundary
+    if preferred:
+        # Nur die Pfadsuche einschränken, nicht die Auswahllisten der GUI.
+        # Eine alte, inzwischen wieder mögliche Wahl darf im ersten Versuch
+        # keinen aktuell spielbaren Nachbarplan verdrängen.
+        pinned = list(path_options)
+        for position, previous in preferred.items():
+            pinned[position] = tuple(
+                candidate for candidate in pinned[position]
+                if _candidate_timing(candidate) == _candidate_timing(previous)
+            )
+        path_options = tuple(pinned)
     if fixed_candidate is not None:
         position, requested = fixed_candidate
-        path_options = list(snapshots_by_boundary)
+        path_options = list(path_options)
         path_options[position] = tuple(
             candidate for candidate in path_options[position]
             if candidate.key[:-1] == requested.key[:-1]
-            and (candidate.t_out, candidate.t_in, candidate.overlap_sec)
-            == (requested.t_out, requested.t_in, requested.overlap_sec)
+            and _candidate_timing(candidate) == _candidate_timing(requested)
         )
         path_options = tuple(path_options)
     selected, consistencies, link_checks, passed_links, states_retained = (
@@ -3260,6 +3176,7 @@ def rebuild_result_for_order(
     cancel_check=None,
     *,
     fixed_candidate=None,
+    reserve_index=None,
 ) -> PlaylistGenerationResult:
     """Baut nur Kanten neu; Trackstrategie und Occurrence-IDs bleiben unangetastet."""
     requested = tuple(tuple(item) for item in ordered_occurrence_ids)
@@ -3286,6 +3203,12 @@ def rebuild_result_for_order(
     selected_choices = _thaw_choice_snapshot(
         _freeze_choice_snapshot(selected_choices)
     )
+    preferred = {}
+    if reserve_index is not None:
+        if requested != existing or not 0 <= reserve_index < len(previous_result.boundaries):
+            raise ValueError("Renderreserve benötigt dieselbe Reihenfolge und eine gültige Kante")
+        preferred = {edge.index: edge.selected for edge in previous_result.boundaries
+                     if edge.index != reserve_index and edge.selected is not None}
     return _build_generation_result(
         run_id=previous_result.run_id,
         mode=previous_result.mode,
@@ -3297,6 +3220,7 @@ def rebuild_result_for_order(
         choice_snapshot=selected_choices,
         cancel_check=cancel_check,
         fixed_candidate=fixed_candidate,
+        preferred=preferred,
     )
 
 

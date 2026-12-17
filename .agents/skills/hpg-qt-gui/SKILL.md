@@ -79,7 +79,7 @@ Audio-Analyse = 0-80 %, KI = 80-95 %, Rest Playlist/Preview. Mapping ueber
 
 ## Peak-Worker / Wellenform
 
-`_PEAK_WORKERS` ist ein Modul-Set; `stop_peaks(wait_ms)` [main.py] macht
+`_PEAK_WORKERS` ist ein Modul-Set; `stop_peaks(wait_ms)` [hpg_core/ui/preview_widgets.py] macht
 `requestInterruption()` + `wait()` und faengt `RuntimeError` (C++-Objekt schon
 weg). Aufgerufen aus `_cleanup_existing_previews` und `closeEvent`. Ein
 laufender QThread darf **nie** per GC/`deleteLater` sterben.

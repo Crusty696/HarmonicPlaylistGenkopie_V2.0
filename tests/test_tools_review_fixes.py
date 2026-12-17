@@ -156,8 +156,6 @@ def test_validation_run_handles_none_plan_without_attribute_error(tmp_path, monk
 
 
 def test_manual_test_handles_zero_bpm_none_anchor_and_phrase_unit_label(monkeypatch):
-    # tools/manual_test.py wrapped sys.stdout beim Import; daher temporaer kapseln.
-    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(io.BytesIO(), encoding="utf-8"))
     from tools import manual_test as mt
 
     def _make_track(**overrides):
@@ -199,6 +197,14 @@ def test_manual_test_handles_zero_bpm_none_anchor_and_phrase_unit_label(monkeypa
     assert "n/a (unbekannt)" in out
     assert "Phrasen-Anker unbekannt" in out
     assert "4-Bar-Grid" not in out
+
+    early = _make_track(mix_in_point=0.25, phrase_anchor=0.25,
+                        beatgrid_status="verified", mix_in_candidates=[{"t": 0.25}])
+    monkeypatch.setattr(mt, "analyze_track", lambda _p: early)
+    assert mt.dj_report("early.wav") is True
+    assert "Frueher Phraseneinstieg" in buf.getvalue()
+    early.mix_in_candidates = []
+    assert mt.dj_report("unsupported.wav") is False
 
     # 3) Abweichung gegen phrase_unit (8 Bars = 16s bei 120 BPM) meldet 8-Bar-Phrase statt 4-Bar-Grid
     buf = io.StringIO()

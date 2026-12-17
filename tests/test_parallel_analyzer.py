@@ -835,12 +835,17 @@ def test_per_task_timeout_limits_inflight_submissions(monkeypatch):
     def cancel(self):
       return True
 
-  submitted = []
+  pools = []
+  stopped = []
 
   class FakeExecutor:
     def __init__(self, max_workers, initializer=None, **kwargs):
       self.max_workers = max_workers
+      # Jeder Neustart erst, nachdem der vorige Pool beendet ist.
+      assert len(stopped) == len(pools)
       self._processes = {}
+      self.submitted = []
+      pools.append(self)
 
     def __enter__(self):
       return self
@@ -849,11 +854,11 @@ def test_per_task_timeout_limits_inflight_submissions(monkeypatch):
       return False
 
     def submit(self, func, path, deadline=None, cache_policy="reuse"):
-      submitted.append((self.max_workers, path))
+      self.submitted.append(path)
       return NeverFuture()
 
     def shutdown(self, wait=True, cancel_futures=False):
-      return None
+      stopped.append(self)
 
   ticks = count(0)
   monkeypatch.setattr(parallel_analyzer, "ProcessPoolExecutor", FakeExecutor)
@@ -867,8 +872,14 @@ def test_per_task_timeout_limits_inflight_submissions(monkeypatch):
     [f"track-{index}.wav" for index in range(4)]
   )
 
-  main_submissions = [path for workers, path in submitted if workers == 2]
-  assert main_submissions == ["track-0.wav", "track-1.wav"]
+  # Pro Pool hoechstens zwei Tasks gleichzeitig (kein Future wird je fertig).
+  # Der Timeout startet einen neuen Pool mit voller Workerzahl fuer den Rest.
+  assert [pool.max_workers for pool in pools] == [2, 2]
+  assert [pool.submitted for pool in pools] == [
+    ["track-0.wav", "track-1.wav"],
+    ["track-2.wav", "track-3.wav"],
+  ]
+  assert stopped == pools
 
 
 class TestRecoveryExecutorReuse:

@@ -5,9 +5,11 @@ import pytest
 from hpg_core import render_selection_worker as module
 
 
-@pytest.mark.parametrize('case', ['ok', 'crashed', 'stuck', 'cancelled', 'late'])
+@pytest.mark.parametrize('case', ['ok', 'unchanged', 'crashed', 'stuck', 'cancelled', 'late'])
 def test_result_requires_clean_timely_uncancelled_child(monkeypatch, case):
-    worker = module.RenderSelectionWorker(None, 0, timeout=10.)
+    from hpg_core.render_selection import RenderSelection
+    original = object()
+    worker = module.RenderSelectionWorker(original, 0, timeout=10.)
     errors = []
     worker.clip_error.connect(lambda index, message: errors.append(message))
     clock = [0.]
@@ -17,13 +19,13 @@ def test_result_requires_clean_timely_uncancelled_child(monkeypatch, case):
     process.exitcode = 1 if case == 'crashed' else 0
     process.is_alive.side_effect = lambda: alive[0]
     process.terminate.side_effect = lambda: alive.__setitem__(0, False)
-    selected = object()
+    selected = RenderSelection(object(), 0, None, b'wave', ())
     def receive():
         if case == 'cancelled':
             worker.request_cancel()
         if case == 'late':
             clock[0] = 11.
-        return True, selected, [.2], 2.
+        return True, selected, [.2], 2., case == 'unchanged'
     receiver, sender = Mock(), Mock()
     receiver.poll.return_value = True
     receiver.recv.side_effect = receive
@@ -31,7 +33,11 @@ def test_result_requires_clean_timely_uncancelled_child(monkeypatch, case):
                               Process=lambda **kw: process)
     monkeypatch.setattr(module.multiprocessing, 'get_context', lambda *a: context)
     worker.run()
-    if case == 'ok':
+    if case == 'unchanged':
+        assert worker.selection.playlist is original
+        assert worker.selection.audio == selected.audio
+        assert not errors
+    elif case == 'ok':
         assert worker.selection is selected
         assert not errors
     else:

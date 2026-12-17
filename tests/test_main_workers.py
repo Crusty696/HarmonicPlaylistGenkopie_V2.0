@@ -38,6 +38,65 @@ def test_resolve_transition_mix_points_prefers_plan_and_dj_values():
   assert main.resolve_transition_mix_points(transition) == (180.0, 8.0, 24.0)
 
 
+@pytest.mark.parametrize("adjusted,measured,expected", [
+  (128, 64, 128), (0, 95, 0), (215, None, 215), (None, 184, 184),
+  (-5, 0, 0), (-1, None, -1), (-1, -1, -1), (float("inf"), 42, 42),
+  (False, float("nan"), -1),
+])
+def test_legacy_mix_points_preserve_missing_and_zero(adjusted, measured, expected):
+  transition = SimpleNamespace(
+    plan=None, overlap=16,
+    dj_rec=SimpleNamespace(adjusted_mix_out_a=adjusted, adjusted_mix_in_b=adjusted),
+    from_track=SimpleNamespace(mix_out_point=measured),
+    to_track=SimpleNamespace(mix_in_point=measured),
+  )
+  assert main.resolve_transition_mix_points(transition) == (expected, expected, 16.)
+
+
+def test_preview_distinguishes_unset_exit_from_entry_at_zero(qtbot):
+  transition = SimpleNamespace(
+    plan=None, dj_rec=None, overlap=16.,
+    from_track=Track(filePath="a.wav", fileName="a.wav", mix_out_point=-1.),
+    to_track=Track(filePath="b.wav", fileName="b.wav", mix_in_point=0.),
+  )
+  widget = main.TransitionPreviewWidget(0, transition)
+  qtbot.addWidget(widget)
+  assert "Ausgang: nicht gesetzt" in widget.lbl_a.text()
+  assert "Eingang: 0.0s" in widget.lbl_b.text()
+  assert "nicht gesetzt" in widget._info_timeline_label.text()
+  assert "-1.0s" not in widget.lbl_a.toolTip()
+
+
+def test_preview_clock_truncates_partial_seconds(qtbot):
+  transition = SimpleNamespace(
+    plan=None, dj_rec=None, overlap=16.,
+    from_track=Track(filePath="a.wav", fileName="a.wav"),
+    to_track=Track(filePath="b.wav", fileName="b.wav"),
+  )
+  widget = main.TransitionPreviewWidget(0, transition)
+  qtbot.addWidget(widget)
+  for ms, clock in ((999, "0:00"), (59999, "0:59"), (60000, "1:00"), (3600999, "60:00")):
+    widget._on_position_changed(ms)
+    assert widget._time_label.text().split(" / ")[0] == clock
+
+
+def test_unindexed_preview_sends_actual_pair_position_for_rating(qtbot, monkeypatch):
+  panel = main.MixTipsPanel()
+  qtbot.addWidget(panel)
+  transition = SimpleNamespace(
+    from_track=Track(filePath="a.wav", fileName="a.wav"),
+    to_track=Track(filePath="b.wav", fileName="b.wav"),
+    plan=SimpleNamespace(mix_out_a=100., mix_in_b=0., overlap=15.),
+  )
+  widget = main.TransitionPreviewWidget(2, transition, panel)
+  widget._source_signature = ("source",)
+  monkeypatch.setattr(panel, "_preview_source_signature", lambda i: ("source",))
+  with qtbot.waitSignal(widget.rating_requested) as signal:
+    widget._request_rating()
+  assert signal.args[1] == (None, None, 2)
+  assert not hasattr(transition, "index")
+
+
 def test_sparse_timeline_plaene_behalten_paarindex():
   plan = SimpleNamespace(mix_out_a=190.0, mix_in_b=80.0)
   tracks = [object(), object(), object()]
@@ -54,6 +113,18 @@ def test_zeitformat_traegt_hundertstel_ueber_minutengrenze():
   assert main.format_seconds_centiseconds(59.999) == "01:00.00"
   assert main.format_seconds_centiseconds(61.234) == "01:01.23"
   assert main.format_mix_point_display(59.999, 8) == "01:00.00 (8 bars)"
+
+
+@pytest.mark.parametrize("seconds,expected", [
+  (0, "00:00.00 (8 bars)"),
+  (12.344, "00:12.34 (8 bars)"),
+  (59.996, "01:00.00 (8 bars)"),
+  (125.678, "02:05.68 (8 bars)"),
+  (6000, "100:00.00 (8 bars)"),
+  (-3.25, "--:-- (- bars)"),
+])
+def test_mixpunktanzeige_bei_rundung_und_fehlenden_werten(seconds, expected):
+  assert main.format_mix_point_display(seconds, 8) == expected
 
 
 def test_timeline_panel_zeigt_planstatus_overlap_und_praezision(qtbot):
@@ -965,6 +1036,33 @@ def test_library_preparation_scans_all_roots_once(tmp_path):
   assert set(captured) == {str(source) for source in sources}
   assert len(captured) == worker.scan_count == worker.cache_hits == 2
   assert worker.new_analyses == 0
+
+
+def test_library_prunes_external_junction_before_visiting(tmp_path, monkeypatch):
+  import os
+  root = tmp_path / "music"
+  link = root / "external"
+  link.mkdir(parents=True)
+  (link / "outside.wav").touch()
+  (root / "inside.wav").touch()
+  visited = []
+  realpath = os.path.realpath
+  walk = os.walk
+
+  def observed_walk(path):
+    for entry in walk(path):
+      visited.append(entry[0])
+      yield entry
+
+  monkeypatch.setattr(os, "walk", observed_walk)
+  monkeypatch.setattr(os.path, "isjunction", lambda path: path == str(link))
+  monkeypatch.setattr(os.path, "realpath", lambda path, **kw:
+                      str(tmp_path / "other") if path == str(link) else realpath(path, **kw))
+  worker = main.AnalysisWorker(str(root), cache_policy="only")
+  worker._create_analyzer = Mock(return_value=Mock(analyze_files=Mock(side_effect=InterruptedError)))
+  worker.run()
+  assert visited == [str(root)]
+  assert worker.scan_count == 1
 
 
 def test_library_folder_includes_listed_extra_tracks_once(tmp_path):
@@ -1945,6 +2043,30 @@ def test_playlist_generation_laeuft_im_worker_und_gui_bleibt_responsiv(
   publish.assert_called_once_with(result)
 
 
+def test_audio_search_uses_same_complete_profiles_as_ordering(monkeypatch):
+  tracks = [Track(filePath=name, fileName=name, bpm=128.0) for name in ("a.wav", "b.wav")]
+  worker = main.PlaylistGenerationWorker(
+    tracks, mode="Harmonic Flow", bpm_tolerance=2.0, advanced_params={},
+    scoring_context={}, candidate_choice_snapshot={}, verify_audio=True,
+  )
+  contexts = []
+
+  def order(items, **kwargs):
+    contexts.append(kwargs["scoring_context"])
+    return tuple(items)
+
+  def verify(items, length, tolerance, context, *args, **kwargs):
+    contexts.append(context)
+    return SimpleNamespace(tracks=items)
+
+  monkeypatch.setattr("hpg_core.playlist.generate_playlist_result", order)
+  monkeypatch.setattr("hpg_core.verified_playlist.generate_verified_set", verify)
+  worker.run()
+  assert len(contexts) == 2
+  assert contexts[0] == contexts[1]
+  assert contexts[1]["candidate_tolerances_by_genre"]["Psytrance"]
+
+
 def test_playlist_worker_bricht_innerhalb_der_berechnung_ohne_signal_ab(
   monkeypatch,
 ):
@@ -2219,23 +2341,27 @@ def test_preview_error_shows_message_in_widget_and_allows_retry(qtbot):
   button.deleteLater()
 
 
-def test_transition_preview_labels_and_tooltips_are_german(qtbot):
+@pytest.mark.parametrize("mix_out, pre", [(42.0, 30.0), (12.5, 12.5), (0.0, 0.0)])
+def test_transition_preview_labels_and_tooltips_are_german(qtbot, mix_out, pre):
   transition = SimpleNamespace(
     from_track=Track(filePath="C:/a.wav", fileName="a.wav"),
     to_track=Track(filePath="C:/b.wav", fileName="b.wav"),
-    plan=SimpleNamespace(mix_out_a=30.0, mix_in_b=0.0, overlap=8.0),
+    plan=SimpleNamespace(mix_out_a=mix_out, mix_in_b=0.0, overlap=8.0),
     transition_type="blend",
   )
   panel = main.MixTipsPanel()
   qtbot.addWidget(panel)
   widget = main.TransitionPreviewWidget(0, transition, panel)
 
-  assert "Ausgang: 30.0s" in widget.lbl_a.text()
+  assert f"Ausgang: {mix_out:.1f}s" in widget.lbl_a.text()
   assert "Eingang: 0.0s" in widget.lbl_b.text()
   assert "Titel A:" in widget.lbl_a.toolTip()
   assert "Originaltitels A" in widget.lbl_a.toolTip()
   assert "Titel B:" in widget.lbl_b.toolTip()
-  assert "nur Titel A" in widget._info_timeline_label.text()
+  assert f"bis Sekunde {pre+8:.1f}" in widget.lbl_a.toolTip()
+  assert f"ab Sekunde {pre:.1f}" in widget.lbl_b.toolTip()
+  assert f"{pre:.1f}–{pre+8:.1f}s Mischung" in widget._info_timeline_label.text()
+  assert ("nur Titel A" in widget._info_timeline_label.text()) == bool(pre)
   assert "Track" not in widget._info_timeline_label.text()
 
 
@@ -4098,6 +4224,10 @@ def test_reorder_table_snapshot_survives_each_retirement_step_error(
 
   assert panel.table is not moved_table
   assert tuple(panel.table.item(row, 1).text() for row in range(2)) == old_rows
+  delegate = panel.table.itemDelegateForColumn(main.PlaylistColumn.TRANSITION)
+  with qtbot.waitSignal(panel.transition_preview_requested, timeout=500) as preview:
+    delegate.preview_requested.emit(0)
+  assert preview.args == [0]
 
 
 def test_reorder_slot_without_about_to_move_snapshot_fails_closed(qtbot):

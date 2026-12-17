@@ -6,6 +6,7 @@ from PyQt6.QtCore import QUrl
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
+from .media_player import release_player_source
 from .hearing_sources import strict_json_bytes
 from tools.hoertest_server import (
     BEWERTUNG_KANDIDATEN_SPALTEN,
@@ -59,7 +60,7 @@ class HearingPreviewDialog(QDialog):
         self._show_clip()
 
     def _show_clip(self):
-        self.player.stop()
+        release_player_source(self.player)
         path = self.pairs[self.pair_index][self.clip_index]
         self.player.setSource(QUrl.fromLocalFile(str(path)))
         self.pair_label.setText(f"Paar {self.pair_index + 1}/{len(self.pairs)}")
@@ -84,8 +85,7 @@ class HearingPreviewDialog(QDialog):
             self.player.play()
 
     def _stop_player(self, _result=None):
-        self.player.stop()
-        self.player.setSource(QUrl())
+        release_player_source(self.player)
 
     def closeEvent(self, event):
         self._stop_player()

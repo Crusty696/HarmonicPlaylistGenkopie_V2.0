@@ -1,5 +1,7 @@
 """Lesende Detaildarstellung aus dem aktiven Track und seinen Empfehlungen."""
 
+from ..transition_index import recommendations_by_index
+
 
 def playlist_track_details(track, index, recommendations):
     """Keine Neuanalyse und keine Änderung der gespeicherten Messwerte."""
@@ -17,8 +19,7 @@ def playlist_track_details(track, index, recommendations):
     if index == 0:
         parts.append("Erster Track: kein eingehender Übergang.")
     else:
-        rec = next((rec for pos, rec in enumerate(recommendations or ())
-                    if getattr(rec, "index", pos) == index - 1), None)
+        rec = recommendations_by_index(recommendations).get(index - 1)
         plan = getattr(rec, "plan", None)
         if plan is None:
             parts.extend([

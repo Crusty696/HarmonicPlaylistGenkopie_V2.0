@@ -43,7 +43,7 @@ from .models import (
   quantize_to_grid,
   seconds_to_bars,
 )
-from .mix_candidates import quantize_to_points
+from .mix_candidates import _quantize as _quantize_mix_point, quantize_to_points
 
 
 # === Genre-Wissen ===
@@ -667,27 +667,20 @@ def _get_intro_end(track: Track) -> float:
     sections: [intro(0-53s), intro(53-106s), drop(106-...)]
     -> gibt 106.0 zurueck (Ende aller Intro-Sections)
   """
-  if not track.sections:
-    return track.mix_in_point if track.mix_in_point >= 0 else 0.0
-
-  last_intro_end = 0.0
-  for section in track.sections:
-    label = section.get("label", "main")
-    if label == "intro":
-      # Akkumuliere Ende des Intros (auch Multi-Section Intros)
-      last_intro_end = section.get("end_time", section.get("start_time", 0.0))
-    else:
-      # AUDIT-FIX B7 (2026-07-24): IMMER beim ersten Non-Intro abbrechen.
-      # Vorher lief der Scan weiter, wenn die erste Section kein Intro war —
-      # eine "intro"-Section aus dem Tail-Analysefenster konnte intro_end
-      # dann ans Track-ENDE ziehen und alle Mix-Punkte mitreissen.
-      break
-
+  last_intro_end = _get_intro_end_from_sections(track.sections or [])
   if last_intro_end > 0.0:
     return last_intro_end
 
   # Kein Intro erkannt -> gespeicherter mix_in_point als Schaetzung
-  return track.mix_in_point if track.mix_in_point >= 0 else 0.0
+  return max(0.0, _stored_mix_in(track))
+
+
+def _stored_mix_in(track: Track) -> float:
+  point = track.mix_in_point
+  if (isinstance(point, bool) or not isinstance(point, numbers.Real)
+      or not math.isfinite(point) or point < 0):
+    return MIX_POINT_UNSET
+  return point
 
 
 def _get_intro_end_from_sections(sections: list[dict]) -> float:
@@ -812,42 +805,36 @@ def _verified_native_phrase_grid(track: Track) -> bool:
     return False
 
 
+def _paired_mix_in(track: Track, points, phrase_seconds: float) -> float:
+  """Erster zulässiger Phrasenpunkt nach dem Intro oder ab dem gespeicherten Einstieg."""
+  intro_end = _get_intro_end_from_sections(track.sections or [])
+  anchor = track.phrase_anchor
+  if anchor is None:
+    anchor = track.first_downbeat
+  entry = intro_end if intro_end > 0 else _stored_mix_in(track)
+  if phrase_seconds <= 0 or entry < 0:
+    return MIX_POINT_UNSET
+
+  # ceil toleriert Treffer vor der Suchzeit. Auch diese müssen außerhalb
+  # des Intro-Schutzbands liegen. Ein fehlender Einstieg bleibt ungesetzt.
+  intro_limit = intro_end + QUANTIZE_TOLERANCE_SEC
+  threshold = max(entry - 1e-9, intro_limit + QUANTIZE_TOLERANCE_SEC + 1e-9)
+  point = _quantize_mix_point(threshold, "in", points, phrase_seconds, anchor)
+  if point is not None and intro_limit < point < track.duration:
+    return point
+  return MIX_POINT_UNSET
+
+
 def calculate_paired_mix_points(
   track_a: Track,
   track_b: Track,
 ) -> tuple[float, float]:
-  """
-  Berechnet aufeinander abgestimmte Mix-Out (Track A) und Mix-In (Track B).
+  """Liefert den Ausstieg aus A und den Einstieg in B in Quellsekunden.
 
-  Problem mit per-Track-Berechnung: Mix-In wird ohne Kenntnis des Partner-Tracks
-  berechnet. Bei Psytrance zB: Mix-In = immer 0.0, egal ob Intro 30s oder 300s.
-
-  Diese Funktion loest das: Overlap = min(intro_dauer_B, outro_dauer_A).
-
-  ACHTUNG (AUDIT-FIX N3, 2026-08-14): Dieser Overlap steuert nur die
-  A-SEITE. Mix-In B ergibt sich ausschliesslich aus dem Intro-Guard
-  (Invariante 5: nie im Intro mixen) — die fruehere Rechnung
-  "Mix-In B = intro_end - overlap" landete per Definition im Intro und
-  wurde vom Guard in 50 von 51 realen Paaren sofort wieder ueberschrieben.
-
-  Beispiel Psytrance (phrase_unit=16, ~1.68 s/Bar):
-    Track A: Duration 420s, Outro ab 367s -> Outro-Dauer = 53s
-    Track B: Intro bis 106s
-    Overlap (A-Seite) = min(106, 53) = 53s
-    -> Mix-Out A = max(367, 420 - 53) = 367s (unveraendert)
-    -> Mix-In B  = ceil(106) auf die naechste 16-Bar-Phrasengrenze
-
-  Kurzes Intro (Track B Intro = 26s, Track A Outro = 53s):
-    Overlap (A-Seite) = min(26, 53) = 26s
-    -> Mix-Out A = max(367, 420 - 26) = 394s  (spaeter als Original!)
-    -> Mix-In B  = ceil(26) auf die naechste Phrasengrenze
-
-  Args:
-    track_a: Ausgehender Track (dessen Mix-Out angepasst wird)
-    track_b: Eingehender Track (dessen Mix-In angepasst wird)
-
-  Returns:
-    (adjusted_mix_out_a, adjusted_mix_in_b) in Sekunden
+  Die gewünschte Überlappung bestimmt nur den Ausstieg aus A. Das Intro
+  von B oder dessen gespeicherter Einstieg bestimmt unabhängig davon den
+  Mix-In. Auf dem Phrasenraster wird A abgerundet und B aufgerundet.
+  Unbelegte Punkte bleiben MIX_POINT_UNSET.
   """
   native_a = _verified_native_phrase_grid(track_a)
   native_b = _verified_native_phrase_grid(track_b)
@@ -913,49 +900,9 @@ def calculate_paired_mix_points(
   # Overlap nicht ueber die halbe Laenge eines der beiden Tracks ziehen
   target_overlap = min(target_overlap, track_a.duration * 0.5, track_b.duration * 0.5)
 
-  # --- Track A Mix-Out: target_overlap Sekunden vor Track-Ende ---
-  # target_overlap steuert AUSSCHLIESSLICH die A-Seite (siehe N3 unten).
-  adjusted_mix_out_a = track_a.duration - target_overlap
-  # Aber nicht frueher als das urspruenglich berechnete Mix-Out
-  # (wir verschieben nur nach hinten, nie nach vorne -- das waere schlechter)
-  adjusted_mix_out_a = max(outro_start_a, adjusted_mix_out_a)
-
-  # --- Track B Mix-In: Intro-Guard ist die Autoritaet ---
-  # AUDIT-FIX N3 (2026-08-14): Vorher stand hier
-  #   adjusted_mix_in_b = max(0.0, intro_end_b - target_overlap)
-  # und direkt danach ein Guard, der jeden Wert unterhalb des Intro-Endes
-  # wieder auf ceil(intro_end) hochzog. Da target_overlap immer > 0 ist, lag
-  # der Startwert per Definition VOR dem Intro-Ende — der Guard feuerte in
-  # 50 von 51 realen Paaren und ueberschrieb das Ergebnis vollstaendig.
-  # target_overlap war fuer Track B also rechnerisch tot und suggerierte eine
-  # Wirkung, die es nie hatte. Invariante 5 (Mix-In nie im Intro) verlangt
-  # ohnehin genau das Guard-Ergebnis, deshalb wird es jetzt direkt berechnet.
-  # Der 51. Fall (Track B ohne Intro-Sektion) lief in den Sonderfall unten:
-  # _get_intro_end faellt dort auf track_b.mix_in_point zurueck, und
-  # (mix_in_point - target_overlap) schob den Mix-In faktisch an den
-  # Track-Anfang (gemessen 85.7 s -> 3.4 s, mitten in den ersten Drop).
-  intro_end_sections_b = _get_intro_end_from_sections(track_b.sections or [])
-  phrase_unit_b = effective_track_phrase_unit(track_b)
-  phrase_seconds_b = seconds_per_bar_b * phrase_unit_b
-  anchor_b = track_b.phrase_anchor
-  if anchor_b is None:
-    anchor_b = track_b.first_downbeat
-  if intro_end_sections_b > 0:
-    # ceil auf naechste Phrasengrenze nach Intro-Ende (downbeat-verankert).
-    # Invariante 2: PHRASEN-Gitter (seconds_per_bar * phrase_unit), nicht ein
-    # einzelner Bar — sonst weicht der Punkt bei Trance/Psytrance
-    # (phrase_unit=16) bis zu 15 Bars von der Phrasengrenze ab (H2-Fix).
-    threshold = intro_end_sections_b + QUANTIZE_TOLERANCE_SEC + 1e-9
-    adjusted_mix_in_b = (
-      quantize_to_points(threshold, points_b, "ceil")
-      if points_b else quantize_to_grid(threshold, phrase_seconds_b, anchor_b, "ceil")
-    )
-    if adjusted_mix_in_b is None:
-      return MIX_POINT_UNSET, MIX_POINT_UNSET
-  else:
-    # Kein Intro erkannt: der per-Track berechnete Mix-In ist der beste
-    # verfuegbare Schaetzwert und wird nicht nach vorn verschoben.
-    adjusted_mix_in_b = max(0.0, track_b.mix_in_point)
+  # Die Blenddauer darf den geplanten Ausstieg nur nach hinten verschieben.
+  adjusted_mix_out_a = max(outro_start_a, track_a.duration - target_overlap)
+  phrase_seconds_b = seconds_per_bar_b * effective_track_phrase_unit(track_b)
 
   # --- Guard: Mix-Out A NIEMALS im Outro ---
   outro_start_sections_a = _get_outro_start_from_sections(
@@ -965,27 +912,21 @@ def calculate_paired_mix_points(
   seconds_per_bar_a = (60.0 / bpm_a) * METER
   phrase_unit_a = effective_track_phrase_unit(track_a)
   phrase_seconds_a = seconds_per_bar_a * phrase_unit_a
+  anchor_a = track_a.phrase_anchor
+  if anchor_a is None:
+    anchor_a = track_a.first_downbeat
   if adjusted_mix_out_a >= outro_start_sections_a:
     # floor auf Phrasengrenze VOR dem Outro (Invariante 1, downbeat-verankert)
-    anchor_a = track_a.phrase_anchor
-    if anchor_a is None:
-      anchor_a = track_a.first_downbeat
     if phrase_seconds_a > 0:
       threshold = outro_start_sections_a - QUANTIZE_TOLERANCE_SEC - 1e-9
-      adjusted_mix_out_a = (
-        quantize_to_points(threshold, points_a, "floor")
-        if points_a else quantize_to_grid(threshold, phrase_seconds_a, anchor_a, "floor")
-      )
+      adjusted_mix_out_a = _quantize_mix_point(threshold, "out", points_a, phrase_seconds_a, anchor_a)
       if adjusted_mix_out_a is None:
         return MIX_POINT_UNSET, MIX_POINT_UNSET
       # floor kann exakt auf outro_start landen -> eine Phrase zurueck, damit
       # der Mix-Out garantiert VOR dem Outro liegt
       if adjusted_mix_out_a >= outro_start_sections_a:
         adjusted_mix_out_a = (
-          quantize_to_points(
-            outro_start_sections_a - QUANTIZE_TOLERANCE_SEC - 1e-9,
-            points_a, "floor",
-          )
+          quantize_to_points(threshold, points_a, "floor")
           if points_a else adjusted_mix_out_a - phrase_seconds_a
         )
         if adjusted_mix_out_a is None:
@@ -1006,29 +947,16 @@ def calculate_paired_mix_points(
   # druecken; negativer Wert wuerde den Sentinel-Check (>= 0.0) fehlleiten
   adjusted_mix_out_a = max(adjusted_mix_out_a, 0.0)
 
-  # AUDIT-FIX B1 (2026-07-24): Die Endwerte werden IMMER aufs Phrasen-Gitter
-  # quantisiert (downbeat-verankert). Vorher quantisierten nur die
-  # Intro-/Outro-Guards — im Regelfall (Punkt ausserhalb Intro/Outro) gingen
-  # ROHE Subtraktionswerte zurueck, und genau diese ueberschreiben in
-  # playlist.compute_transition_recommendations die sauber quantisierten
-  # Track-Werte. Der real gerenderte Uebergang startete damit off-grid.
-  # Konvention: Mix-Out floor (nie NACH dem musikalischen Ereignis),
-  # Mix-In ceil (nie davor). Quantisierte Werte nur uebernehmen, wenn sie
-  # die Sicherheitsgrenzen nicht verletzen.
-  anchor_a = track_a.phrase_anchor
-  if anchor_a is None:
-    anchor_a = track_a.first_downbeat
+  # Auch außerhalb der Strukturgrenzen muss der endgültige Ausstieg
+  # auf dem Phrasenraster liegen.
   # AUDIT-FIX N3b (2026-08-14): Epsilon gegen Float-Rauschen. Ein Wert, der
   # bereits exakt auf dem Gitter liegt, darf durch ceil/floor nicht eine
   # ganze Phrase weit springen (bei Psytrance ~27 s) — dieselbe Konvention
   # wie in align_ai_mix_points und calculate_genre_aware_mix_points.
   grid_epsilon = 1e-9
   if phrase_seconds_a > 0:
-    q_out = (
-      quantize_to_points(adjusted_mix_out_a + grid_epsilon, points_a, "floor")
-      if points_a else quantize_to_grid(
-        adjusted_mix_out_a + grid_epsilon, phrase_seconds_a, anchor_a, "floor"
-      )
+    q_out = _quantize_mix_point(
+      adjusted_mix_out_a + grid_epsilon, "out", points_a, phrase_seconds_a, anchor_a
     )
     if q_out is None:
       return MIX_POINT_UNSET, MIX_POINT_UNSET
@@ -1036,26 +964,7 @@ def calculate_paired_mix_points(
       adjusted_mix_out_a = q_out
     elif points_a:
       return MIX_POINT_UNSET, MIX_POINT_UNSET
-  if phrase_seconds_b > 0:
-    q_in = (
-      quantize_to_points(adjusted_mix_in_b - grid_epsilon, points_b, "ceil")
-      if points_b else quantize_to_grid(
-        adjusted_mix_in_b - grid_epsilon, phrase_seconds_b, anchor_b, "ceil"
-      )
-    )
-    if q_in is None:
-      return MIX_POINT_UNSET, MIX_POINT_UNSET
-    if 0.0 <= q_in < track_b.duration:
-      adjusted_mix_in_b = q_in
-    elif q_in >= track_b.duration:
-      if points_b:
-        return MIX_POINT_UNSET, MIX_POINT_UNSET
-      # Bei sehr kurzen Tracks kann die naechste Phrase hinter dem Ende liegen.
-      # Der rohe Wert darf dann nicht als ungueltiger Off-Track-Mixpunkt
-      # zurueckbleiben. Fallback: letzter gueltiger Takt, mindestens nach dem
-      # erkannten Intro, sofern das Zeitfenster dies noch erlaubt.
-      last_bar = max(0.0, track_b.duration - seconds_per_bar_b)
-      adjusted_mix_in_b = max(last_bar, intro_end_sections_b)
+  adjusted_mix_in_b = _paired_mix_in(track_b, points_b, phrase_seconds_b)
 
   # Letzter, bindender Vertrag: Strukturgrenzen sind ausgeschlossen. Fehlt ein
   # passender Punkt auf dem aktiven nativen Phrasengitter, fail closed.
@@ -1073,28 +982,6 @@ def calculate_paired_mix_points(
     )
   if not (0.0 <= adjusted_mix_out_a < outro_limit_a):
     adjusted_mix_out_a = MIX_POINT_UNSET
-
-  intro_ok = (
-    0.0 <= adjusted_mix_in_b < track_b.duration
-    and adjusted_mix_in_b > intro_end_sections_b + QUANTIZE_TOLERANCE_SEC
-  )
-  if not intro_ok and intro_end_sections_b < track_b.duration:
-    # Wie beim Mix-Out darf ein fehlender nativer Phrase-Punkt nicht durch eine
-    # synthetische Taktgrenze ersetzt werden.
-    adjusted_mix_in_b = (
-      MIX_POINT_UNSET if points_b else quantize_to_grid(
-        intro_end_sections_b + QUANTIZE_TOLERANCE_SEC + 1e-9,
-        seconds_per_bar_b,
-        anchor_b,
-        "ceil",
-      )
-    )
-    intro_ok = (
-      0.0 <= adjusted_mix_in_b < track_b.duration
-      and adjusted_mix_in_b > intro_end_sections_b + QUANTIZE_TOLERANCE_SEC
-    )
-  if not intro_ok:
-    adjusted_mix_in_b = MIX_POINT_UNSET
 
   # Keine Rundung innerhalb der Quantisierungskette (R9/N15).
   return adjusted_mix_out_a, adjusted_mix_in_b

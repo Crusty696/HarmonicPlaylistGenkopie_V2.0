@@ -1373,11 +1373,28 @@ def dedupe_and_cap(paare: list[PairCandidate], grid_a: float, grid_b: float,
     return list(je_punkt.values())
 
 
+def _saved_short_blend(choice) -> tuple[float, float] | None:
+    """Mixpunkte einer ausdrücklich gewählten Mindestblende, falls vorhanden."""
+    try:
+        if choice and int(choice["blend_bars"]) == MIN_TRANSITION_BARS:
+            return float(choice["t_out"]), float(choice["t_in"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return None
+
+
+def _matches_short_blend(choice, out_time, in_time) -> bool:
+    return (choice is not None
+            and abs(out_time - choice[0]) <= QUANTIZE_TOLERANCE_SEC
+            and abs(in_time - choice[1]) <= QUANTIZE_TOLERANCE_SEC)
+
+
 def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=None,
                           harmonic_strictness: int = 7, allow_experimental: bool = True,
                           tolerances: dict | None = None, bass_swap_geplant: bool = False,
                           schema_rang: list[str] | None = None,
                           preserve_choice: dict | None = None,
+                          render_reserve: bool = False,
                           max_combinations: int | None = None,
                           gate_rejections: set[str] | None = None,
                           quality_rejections: list[tuple[PairCandidate, list[str]]] | None = None,
@@ -1455,6 +1472,14 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
         if key not in native_windows:
             native_windows[key] = _native_blend_supported(track, start, duration)
         return native_windows[key]
+    # Ein gespeichertes Rekordbox-Set braucht kein zusätzliches natives
+    # Analysemodell für eine kürzere Reserve. Die reguläre Rangliste bleibt
+    # unverändert. Bei Neuberechnung nur die gewählte Kurzblende zulassen.
+    short_choice = _saved_short_blend(preserve_choice)
+    short_allowed = (
+        (render_reserve or short_choice is not None)
+        and track_a.verified_pssi_phrase_grid and track_b.verified_pssi_phrase_grid
+    )
     for o in outs:
         out_covered, out_section_label = out_context[id(o)]
         if not out_covered or not out_ok[id(o)]:
@@ -1462,9 +1487,13 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
         if o.t >= outro_start_a - QUANTIZE_TOLERANCE_SEC:
             continue
         deckel = _outro_deckel(track_a, o)
+        lengths = blend_bars_options(track_a, o, rel)
+        add_short = short_allowed and bool(lengths) and MIN_TRANSITION_BARS not in lengths
+        if add_short:
+            lengths = [*lengths, MIN_TRANSITION_BARS]
         overlaps = [
             (bars, _effective_overlap_sec(bars, spb, o.t, deckel))
-            for bars in blend_bars_options(track_a, o, rel)
+            for bars in lengths
             if math.isfinite(bars * spb)
         ]
         if not overlaps:
@@ -1477,9 +1506,11 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
                 continue
             if i.t <= intro_end_b + QUANTIZE_TOLERANCE_SEC:
                 continue
+            allow_short = not add_short or render_reserve or _matches_short_blend(short_choice, o.t, i.t)
             valid_overlaps = [
                 (bars, overlap) for bars, overlap in overlaps
                 if 0.0 < overlap <= MAX_TRANSITION_OVERLAP_SECONDS
+                and (allow_short or bars != MIN_TRANSITION_BARS)
                 and _within_mix_region(regions_a, o.t, o.t + overlap)
                 and _within_mix_region(regions_b, *_incoming_mix_envelope(
                     track_a.bpm, track_b.bpm, i.t, overlap, source_b_rate))
@@ -1599,6 +1630,7 @@ def rank_pair_candidates(track_a: Track, track_b: Track, *, bpm_tolerance: float
                          tolerances: dict | None = None, wahl: dict | None = None,
                          schema_rang: list[str] | None = None,
                          rejection_reasons: list[str] | None = None,
+                         render_reserve: bool = False,
                          max_combinations: int | None = None,
                          exhaustive: bool = False) -> list[PairCandidate]:
     """Kandidaten des Paars in App-Reihenfolge (Spec Abschnitt 4): eine
@@ -1646,6 +1678,7 @@ def rank_pair_candidates(track_a: Track, track_b: Track, *, bpm_tolerance: float
         schema_rang=effektiver_schema_rang, quality_rejections=abgelehnt,
         **({'gate_rejections': gate_rejections} if rejection_reasons is not None else {}),
         **({'preserve_choice': w} if w else {}),
+        **({'render_reserve': True} if render_reserve else {}),
         **({'exhaustive': True} if exhaustive else {}),
         **({'max_combinations': max_combinations} if max_combinations is not None else {}))
     if not paare:

@@ -12,6 +12,7 @@ import time
 import tempfile
 import shutil
 import uuid
+from collections import deque
 from pathlib import Path
 from .ai_models import cue_service
 from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
@@ -352,13 +353,18 @@ class ParallelAnalyzer:
 
         with cue_service.CueServiceOwner(max_workers=min(worker_count, 2)) as cue_owner:
             # Process in batches
-            for batch_start in range(0, total_files, BATCH_SIZE):
-                batch_paths = file_paths[batch_start : batch_start + BATCH_SIZE]
-                batch_indices = list(range(batch_start, min(batch_start + BATCH_SIZE, total_files)))
+            batches = deque(
+                list(range(start, min(start + BATCH_SIZE, total_files)))
+                for start in range(0, total_files, BATCH_SIZE)
+            )
+            while batches:
+                batch_indices = batches.popleft()
+                batch_paths = [file_paths[idx] for idx in batch_indices]
 
-                logger.info(f"Starte Batch {batch_start // BATCH_SIZE + 1} ({len(batch_paths)} Dateien)...")
+                logger.info(f"Starte Batch ab Datei {batch_indices[0] + 1} ({len(batch_paths)} Dateien)...")
 
                 pool_broken = False
+                restart_pool = False
                 adjusted_at = time.monotonic()
                 batch_results = {}  # index -> Track or None
 
@@ -455,7 +461,9 @@ class ParallelAnalyzer:
                                                 total_files,
                                                 f"[TIMEOUT] {os.path.basename(file_paths[idx])}",
                                             )
-                                    pool_broken = True
+                                    # Haengenden Worker nur durch Pool-Ende loswerden.
+                                    # Kein Absturz: Rest laeuft mit vollem Pool weiter.
+                                    restart_pool = True
                                     terminate_executor()
                                     break
 
@@ -692,6 +700,14 @@ class ParallelAnalyzer:
                 # Apply batch results to master list
                 for idx, track in batch_results.items():
                     analyzed_tracks[idx] = track
+
+                if restart_pool:
+                    # Jeder Neustart erledigt mindestens einen Titel: endliche Schleife.
+                    remaining = [idx for idx in batch_indices if idx not in batch_results]
+                    if remaining:
+                        if cancel_callback and cancel_callback():
+                            raise InterruptedError("Analysis cancelled by user")
+                        batches.appendleft(remaining)
 
         # Filter out None values (failed analyses)
         successful_tracks = [

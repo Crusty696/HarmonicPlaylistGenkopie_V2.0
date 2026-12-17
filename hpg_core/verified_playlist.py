@@ -15,7 +15,7 @@ import soundfile as sf
 from .candidate_path import _candidate_link_consistent, _check_cancel
 from .config import SECURITY_MAX_PLAYLIST_SIZE
 from .playlist import _build_generation_result, _rank_fixed_boundaries, calculate_compatibility
-from .playlist_results import TrackOccurrence
+from .playlist_results import TrackOccurrence, TransitionPlan
 from .playlist_selection import _eligible_unique, transition_history_key
 from .theme import MIN_PASSEND_PERCENT
 from .transition_renderer import (
@@ -87,12 +87,22 @@ def _latest_usable_exit(track, cancel_check):
 
 def weak_transition_count(result):
     """Zaehlt ungeplante, fehlende oder zu schwache Uebergaenge eines Sets."""
+    from .pair_candidates import _renderer_source_b_rate
+    from .transition_renderer import _half_double_relation
     expected = max(0, len(result.tracks) - 1)
-    good = sum(
-        rec.plan is not None and rec.compatibility_score >= MIN_PASSEND_PERCENT
-        for rec in result.recommendations
-    )
-    return max(expected - good, len(result.recommendations) - good)
+    good = 0
+    for index, rec in enumerate(result.recommendations[:expected]):
+        if rec.plan is None or not rec.compatibility_score >= MIN_PASSEND_PERCENT:
+            continue
+        previous = result.recommendations[index - 1].plan if index else None
+        if isinstance(previous, TransitionPlan) and isinstance(rec.plan, TransitionPlan):
+            a, b = result.tracks[index - 1:index + 1]
+            relation = _half_double_relation(a.bpm, b.bpm) or "direct"
+            rate = _renderer_source_b_rate(a.bpm, b.bpm, relation)
+            if rec.plan.mix_out_a < previous.mix_in_b + previous.overlap * rate - 1e-9:
+                continue
+        good += 1
+    return max(expected, len(result.recommendations)) - good
 
 
 def transitions_fit(result):
@@ -276,6 +286,7 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
         (*preferred, *extras), len(preferred), base.bpm_tolerance, context, choices, cancel_check,
         mode=base.mode, render_audio=verify_audio, preferred=preferred,
         start_track=prefix[-1].track, incoming_candidate=incoming,
+        incoming_bpm=prefix[-2].track.bpm if incoming is not None else None,
     )
     pinned.update({index + i: boundary.selected for i, boundary in enumerate(revised.boundaries)})
     available = {}
@@ -291,7 +302,7 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
 def generate_verified_set(tracks, length, tolerance, context, choices, cancel_check, history=None, progress=None,
                           *, mode="Harmonic Flow", render_audio=True, preferred=(),
                           start_track=None, incoming_candidate=None, transition_history=None,
-                          last_order=()):
+                          last_order=(), incoming_bpm=None):
     pool = _eligible_unique(tracks)
     if start_track is not None:
         # An anchored repair may start from an existing set with repeated titles.
@@ -349,13 +360,11 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
 
     cancel_check = search_cancelled
 
-    def state(last, previous, visited, previous_repeat, matches_last):
-        # Gleicher letzter Track, gleicher eingehender Kandidat und dieselben
-        # verbrauchten Tracks haben exakt dieselben verbleibenden Moeglichkeiten.
-        # Die Anschlusspruefung verwendet nur t_in des eingehenden Kandidaten.
-        # Andere Mix-Out-Zeitpunkte des vorherigen Tracks aendern die Zukunft
-        # nicht. Der ganze Key bleibt als konservativer Fallback fuer Adapter.
-        entry = getattr(previous, 't_in', previous.key) if previous is not None else None
+    def state(last, previous, visited, previous_repeat, matches_last, source):
+        # Gleicher Einstieg kann je nach Quelltempo und Blenddauer früher enden.
+        entry = (getattr(previous, 't_in', previous.key),
+                 getattr(previous, 'overlap_sec', None),
+                 getattr(previous, 'bpm_relation', None), pool[source].bpm)
         return last, entry, frozenset(visited), previous_repeat, matches_last
 
     def result(path, edges, *, include_dj_notes=True):
@@ -373,7 +382,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
     deferred = object()
     audio_rejected = object()
 
-    def options(a, previous, visited, cost, previous_repeat, matches_last):
+    def options(a, previous, visited, cost, previous_repeat, matches_last, source_bpm):
         nonlocal rejected_dead_ends
         slice_start = time.monotonic()
         def rotate_due():
@@ -420,15 +429,15 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     getattr(c, 't_in', float('inf')), -getattr(c, 'score', 0.))))
             audio_rejections = 0
             for c in candidates:
-                key_state = state(b, c, visited | {b}, repeat, matches_next)
+                key_state = state(b, c, visited | {b}, repeat, matches_next, a)
                 if scheduled_states.get(key_state, (float("inf"),)) <= next_cost:
                     continue
-                if previous and not _candidate_link_consistent(previous,c,pool[a]):
+                if previous and not _candidate_link_consistent(previous,c,pool[a],source_bpm):
                     continue
                 if len(visited) + 1 < length and hasattr(c, 't_in'):
                     if b not in latest_exit:
                         latest_exit[b] = _latest_usable_exit(pool[b], cancel_check)
-                    if not _candidate_link_consistent(c, SimpleNamespace(t_out=latest_exit[b]), pool[b]):
+                    if not _candidate_link_consistent(c, SimpleNamespace(t_out=latest_exit[b]), pool[b], pool[a].bpm):
                         rejected_dead_ends += 1
                         continue
                 if rotate_due():
@@ -470,7 +479,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             visited = frozenset((seed,))
             initial_cost = (0, 0, 0)
             matches_last = bool(identities and len(last_order) == length and identities[seed] == last_order[0])
-            candidates = options(seed, incoming_candidate, visited, initial_cost, False, matches_last)
+            candidates = options(seed, incoming_candidate, visited, initial_cost, False, matches_last, incoming_bpm)
             return (seed,), (), visited, initial_cost, matches_last, candidates
 
         rotations = 0
@@ -518,7 +527,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 pending.appendleft(frame)
                 b, c, next_cost, repeat, matches_next = step
                 used = visited | {b}
-                next_state = state(b, c, used, repeat, matches_next)
+                next_state = state(b, c, used, repeat, matches_next, path[-1])
                 if scheduled_states.get(next_state, (float("inf"),)) <= next_cost:
                     continue
                 # Dieselbe Zukunft nur einmal bearbeiten, auch solange ein
@@ -535,7 +544,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     best = len(new_path)
                     deadline = time.monotonic() + MAX_SEARCH_SECONDS
                 pending.appendleft((new_path, (*edges, c), used, next_cost, matches_next,
-                                    options(b, c, used, next_cost, repeat, matches_next)))
+                                    options(b, c, used, next_cost, repeat, matches_next, pool[path[-1]].bpm)))
     selected = best_complete[1] if best_complete is not None else identical_complete
     if selected is not None:
         if display:

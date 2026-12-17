@@ -39,13 +39,23 @@ def _snapshot_flag(snapshot: "CandidateSnapshot", name: str, default=False):
     return dict(snapshot.flags).get(name, default)
 
 
+def _incoming_end(previous, middle, source_bpm):
+    """Ende der ersten Blende auf der unveränderten Zeitachse von Deck B."""
+    from .pair_candidates import _renderer_source_b_rate
+    rate = _renderer_source_b_rate(source_bpm, middle.bpm, previous.bpm_relation)
+    return previous.t_in + previous.overlap_sec * rate
+
+
 def _candidate_link_consistent(
-    previous: "CandidateSnapshot", current: "CandidateSnapshot", middle: Track
+    previous: "CandidateSnapshot", current: "CandidateSnapshot", middle: Track,
+    source_bpm=None,
 ) -> bool:
     grid = seconds_per_bar(middle.bpm) * effective_track_phrase_unit(middle)
     return (
-        current.t_out
-        >= previous.t_in + 2.0 * grid - QUANTIZE_TOLERANCE_SEC
+        current.t_out >= previous.t_in + 2.0 * grid - QUANTIZE_TOLERANCE_SEC
+        and current.t_out >= _incoming_end(
+            previous, middle, middle.bpm if source_bpm is None else source_bpm
+        ) - 1e-9
     )
 
 
@@ -83,7 +93,7 @@ def _select_snapshot_path(
                 else:
                     link_checks += 1
                     link_ok = _candidate_link_consistent(
-                        previous, option, occurrences[index].track
+                        previous, option, occurrences[index].track, occurrences[index - 1].track.bpm
                     )
                     # Physisch unspielbare Kombinationen erzeugen keinen Zustand.
                     if not link_ok:

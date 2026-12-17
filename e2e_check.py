@@ -21,11 +21,9 @@ from hpg_core.config import PAAR_BPM_MAX
 from hpg_core.models import METER
 from hpg_core.playlist import (
     calculate_enhanced_compatibility,
-    generate_playlist,
-    compute_transition_recommendations,
-    resolve_scoring_context,
+    resolve_run_scoring_context,
 )
-from hpg_core.transition_renderer import TransitionClipSpec, render_transition_clip
+from hpg_core.transition_renderer import BeatSyncError, TransitionClipSpec, render_transition_clip
 from hpg_core.rekordbox_importer import RekordboxImporter
 
 PASS, FAIL, INFO = [], [], []
@@ -100,6 +98,24 @@ def has_local_edge(tracks, bpm_tolerance, scoring_context) -> bool:
     return metrics.kandidat is not None
 
 
+def verified_pair_result(pair, context):
+    """Use the same audio-verified candidate search and result as the GUI."""
+    from hpg_core.app_workers import PlaylistGenerationWorker
+
+    worker = PlaylistGenerationWorker(
+        pair, mode="Harmonic Flow", bpm_tolerance=E2E_BPM_TOLERANCE,
+        advanced_params={}, scoring_context=context, candidate_choice_snapshot={},
+        verify_audio=True,
+    )
+    results, errors = [], []
+    worker.generation_done.connect(results.append)
+    worker.generation_failed.connect(errors.append)
+    worker.run()
+    if errors or not results:
+        raise ValueError(errors[0] if errors else "Kein Playlist-Ergebnis")
+    return results[0]
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     PASS.clear()
@@ -153,7 +169,7 @@ def main(argv=None) -> int:
     # --- 1) Echte Analyse + A1-Invarianten ---
     tracks = []
     selected_pair = None
-    ctx = resolve_scoring_context("Harmonic Flow", {})
+    ctx = resolve_run_scoring_context("Harmonic Flow", {})
     for path in candidates:
         try:
             t = analyze_track(path)
@@ -211,20 +227,19 @@ def main(argv=None) -> int:
         return 3
     else:
         # --- 2) Playlist + Empfehlungen ---
-        ordered = generate_playlist(
-            selected_pair,
-            "Harmonic Flow",
-            bpm_tolerance=E2E_BPM_TOLERANCE,
-        )
+        try:
+            result = verified_pair_result(selected_pair, ctx)
+        except ValueError as error:
+            print(f"E2E FEHLER: Audio-Pruefung der Playlist: {error}")
+            return 1
+        ordered = result.tracks
         check("Playlist generiert", len(ordered) >= 2, f"{len(ordered)} Tracks")
         check(
             "Playlist behaelt eine gueltige gerichtete Kante",
             has_local_edge(ordered, E2E_BPM_TOLERANCE, ctx),
             "A -> B nach Sortierung",
         )
-        recs = compute_transition_recommendations(
-            ordered, bpm_tolerance=E2E_BPM_TOLERANCE, scoring_context=ctx
-        )
+        recs = result.recommendations
         plans = [r.plan for r in recs if getattr(r, "plan", None) is not None]
         check("Empfehlungen", len(recs) >= 1, f"{len(recs)} Uebergaenge")
         check("Renderbarer Plan", bool(plans), f"{len(plans)} Plaene")
@@ -236,8 +251,15 @@ def main(argv=None) -> int:
             with tempfile.TemporaryDirectory(prefix="hpg_e2e_") as temp_dir:
                 out = os.path.join(temp_dir, "preview.wav")
                 spec = TransitionClipSpec.from_plan(plans[0], ordered[0], ordered[1])
-                render_transition_clip(spec, out)
+                try:
+                    render_transition_clip(spec, out)
+                except BeatSyncError as error:
+                    print(f"E2E FEHLER: Beat-Synchronisation: {error}")
+                    return 1
                 data, sr = sf.read(out, dtype="float32", always_2d=True)
+                if not data.size:
+                    print("E2E FEHLER: Leere Hoerprobe")
+                    return 1
                 peak = float(np.max(np.abs(data)))
                 check("Render laeuft", data.size > 0, f"{len(data)/sr:.1f}s @ {sr}Hz")
                 check("Kein Clipping", peak <= 1.0 + 1e-4, f"peak={peak:.3f}")

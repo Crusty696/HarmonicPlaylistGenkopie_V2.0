@@ -12,6 +12,7 @@ from copy import deepcopy
 from PyQt6.QtCore import QThread, pyqtSignal
 from . import config as hpg_config
 from .caching import VALID_ANALYSIS_MODES
+from .library_sources import inside_scan_root, listed_audio_files
 from .parallel_analyzer import ParallelAnalyzer
 from .resource_limits import filter_library_tracks as apply_resource_limits
 from .error_reporter import get_error_reporter
@@ -498,20 +499,22 @@ class AnalysisWorker(QThread):
                 if not os.path.isdir(folder):
                     raise FileNotFoundError(f"Bibliotheksordner nicht erreichbar: {folder}")
                 scan_root = os.path.realpath(folder)
-                for root, _, files in os.walk(folder):
+                for root, directories, files in os.walk(folder):
                     if self._should_cancel:
                         raise InterruptedError("Analysis cancelled by user")
+                    # Windows folgt Junctions auch bei followlinks=False. Fremde
+                    # Verzeichnisse vor dem Abstieg überspringen, nicht je Titel.
+                    for name in directories.copy():
+                        child = os.path.join(root, name)
+                        if os.path.isjunction(child) and not inside_scan_root(
+                                scan_root, os.path.realpath(child)):
+                            directories.remove(name)
+                            logger.info("Externer Bibliotheksordner übersprungen: %s", child)
                     for file in files:
                         if file.lower().endswith(self.supported_formats):
                             candidate = os.path.abspath(os.path.join(root, file))
                             real_candidate = os.path.realpath(candidate)
-                            try:
-                                inside_root = os.path.commonpath(
-                                    [scan_root, real_candidate]
-                                ) == scan_root
-                            except ValueError:
-                                inside_root = False
-                            if not inside_root:
+                            if not inside_scan_root(scan_root, real_candidate):
                                 logger.warning(
                                     "Audio-Symlink ausserhalb des Scanroots uebersprungen: %s",
                                     candidate,
@@ -523,20 +526,7 @@ class AnalysisWorker(QThread):
                                 audio_files.append(candidate)
 
                 # Ausdruecklich aufgelistete Dateien duerfen ausserhalb liegen.
-                extra_list = os.path.join(folder, hpg_config.LIBRARY_EXTRA_LIST_NAME)
-                if not os.path.isfile(extra_list):
-                    continue
-                with open(extra_list, encoding="utf-8-sig") as handle:
-                    entries = [line.strip() for line in handle]
-                for entry in entries:
-                    if not entry or entry.startswith("#"):
-                        continue
-                    if not (os.path.isabs(entry)
-                            and entry.lower().endswith(self.supported_formats)
-                            and os.path.isfile(entry)):
-                        logger.warning("Zusatztrack nicht lesbar, uebersprungen: %s", entry)
-                        continue
-                    candidate = os.path.abspath(entry)
+                for candidate in listed_audio_files(folder, self.supported_formats):
                     identity = os.path.normcase(os.path.realpath(candidate))
                     if identity not in seen:
                         seen.add(identity)
@@ -767,10 +757,14 @@ class PlaylistGenerationWorker(QThread):
         if self.isInterruptionRequested():
             return
         try:
-            from hpg_core.playlist import generate_playlist_result
+            from hpg_core.playlist import _complete_run_scoring_context, generate_playlist_result
             from .playlist_results import OrderProgress
             from .playlist_selection import load_transition_rotation, transition_history_key
 
+            # Auswahl, Sortierung und Audio-Prüfung brauchen denselben Profilstand.
+            context = _complete_run_scoring_context(
+                self.mode, self.advanced_params, self.scoring_context
+            )
             progress = OrderProgress(self.selection_progress.emit, self.isInterruptionRequested)
             transition_history, last_order = (
                 load_transition_rotation(self.transition_history_path)
@@ -785,20 +779,20 @@ class PlaylistGenerationWorker(QThread):
                 from .playlist import calculate_compatibility, calculate_transition_objective
                 from .playlist_selection import select_tracks
                 from .pair_candidates import preliminary_ordering
-                context = dict(self.scoring_context, cancel_check=self.isInterruptionRequested,
-                               candidate_choice_snapshot=self.candidate_choice_snapshot)
+                selection_context = dict(context, cancel_check=self.isInterruptionRequested,
+                                         candidate_choice_snapshot=self.candidate_choice_snapshot)
                 with preliminary_ordering():
                     tracks_snapshot, self.selection_report = select_tracks(
                         tracks_snapshot, self.selection_length, self.selection_history,
-                        compatibility=lambda a, b: calculate_compatibility(a, b, self.bpm_tolerance, **context),
-                        transition_score=lambda a, b: calculate_transition_objective(a, b, self.bpm_tolerance, **context),
+                        compatibility=lambda a, b: calculate_compatibility(a, b, self.bpm_tolerance, **selection_context),
+                        transition_score=lambda a, b: calculate_transition_objective(a, b, self.bpm_tolerance, **selection_context),
                     )
             result = generate_playlist_result(
                 list(tracks_snapshot),
                 mode=self.mode,
                 bpm_tolerance=self.bpm_tolerance,
                 advanced_params=self.advanced_params,
-                scoring_context=self.scoring_context,
+                scoring_context=context,
                 candidate_choice_snapshot=self.candidate_choice_snapshot,
                 cancel_check=self.isInterruptionRequested,
                 order_progress=progress.update,
@@ -809,7 +803,7 @@ class PlaylistGenerationWorker(QThread):
             if isinstance(result, tuple) and not preferred:
                 result = generate_playlist_result(
                     [], mode=self.mode, bpm_tolerance=self.bpm_tolerance,
-                    advanced_params=self.advanced_params, scoring_context=self.scoring_context,
+                    advanced_params=self.advanced_params, scoring_context=context,
                     candidate_choice_snapshot=self.candidate_choice_snapshot,
                     cancel_check=self.isInterruptionRequested,
                 )
@@ -827,7 +821,7 @@ class PlaylistGenerationWorker(QThread):
                     if len(genres) == 1:
                         library = tuple(track for track in library if resolve_track_genre(track) in genres)
                 result = generate_verified_set(
-                    library, len(preferred), self.bpm_tolerance, self.scoring_context,
+                    library, len(preferred), self.bpm_tolerance, context,
                     self.candidate_choice_snapshot, self.isInterruptionRequested,
                     self.selection_history, self.selection_progress.emit, mode=self.mode,
                     render_audio=self.verify_audio, preferred=preferred,

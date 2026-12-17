@@ -16,6 +16,30 @@ def _track(name):
   return SimpleNamespace(filePath=f"C:/{name}.wav", fileName=f"{name}.wav")
 
 
+def test_verified_pair_uses_worker_result_without_replanning(monkeypatch):
+  from hpg_core import app_workers
+
+  worker = Mock()
+  factory = Mock(return_value=worker)
+  monkeypatch.setattr(app_workers, "PlaylistGenerationWorker", factory)
+  result = SimpleNamespace(recommendations=[object()])
+  worker.run.side_effect = lambda: worker.generation_done.connect.call_args.args[0](result)
+  pair = [_track("a"), _track("b")]
+  assert e2e_check.verified_pair_result(pair, {}) is result
+  assert factory.call_args.kwargs["verify_audio"] is True
+  assert factory.call_args.kwargs["bpm_tolerance"] == PAAR_BPM_MAX
+
+
+def test_verified_pair_propagates_worker_failure(monkeypatch):
+  from hpg_core import app_workers
+
+  worker = Mock()
+  monkeypatch.setattr(app_workers, "PlaylistGenerationWorker", Mock(return_value=worker))
+  worker.run.side_effect = lambda: worker.generation_failed.connect.call_args.args[0]("Audiofehler")
+  with pytest.raises(ValueError, match="Audiofehler"):
+    e2e_check.verified_pair_result([_track("a"), _track("b")], {})
+
+
 def test_find_first_local_pair_skips_three_incompatible_tracks(monkeypatch):
   tracks = [_track(name) for name in ("a", "b", "c", "d", "e")]
 

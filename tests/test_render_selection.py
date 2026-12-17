@@ -42,8 +42,8 @@ def test_non_sync_errors_never_start_reserve(result, error):
     assert render.call_count == 1
 
 
-@pytest.mark.parametrize('neighbor_planned', [True, False])
-def test_reserve_preserves_previously_planned_neighbors(result, monkeypatch, neighbor_planned):
+@pytest.mark.parametrize('neighbor_planned, shifted', [(True, False), (False, False), (True, True)])
+def test_reserve_preserves_previously_planned_neighbors(result, monkeypatch, neighbor_planned, shifted):
     import hpg_core.render_selection as selection
 
     # Der Neuplaner wird isoliert: zuerst verliert er den Nachbarn, dann erhaelt er ihn.
@@ -54,7 +54,8 @@ def test_reserve_preserves_previously_planned_neighbors(result, monkeypatch, nei
                    recommendations=(recommendation, neighbor))
     alternatives = []
     candidates = []
-    for offset, next_neighbor in ((1., missing), (2., neighbor)):
+    changed = replace(neighbor, plan=replace(neighbor.plan, mix_out_a=190.)) if shifted else missing
+    for offset, next_neighbor in ((1., changed), (2., neighbor)):
         plan = replace(recommendation.plan,
                        mix_out_a=recommendation.plan.mix_out_a + offset)
         alternatives.append(replace(base, recommendations=(
@@ -72,6 +73,84 @@ def test_reserve_preserves_previously_planned_neighbors(result, monkeypatch, nei
     assert selected.playlist is expected
     assert rebuild.call_count == (2 if neighbor_planned else 1)
     assert render.call_count == 2
+
+
+@pytest.mark.parametrize("preserve", [True, False])
+def test_new_plan_elsewhere_cannot_compensate_for_lost_neighbor(result, preserve):
+    from hpg_core.render_selection import _neighbors_compatible
+    planned = result.recommendations[0]
+    missing = replace(planned, plan=None)
+    assert not _neighbors_compatible(
+        (planned, planned, missing), (planned, missing, planned), 0, preserve=preserve)
+
+
+def test_active_neighbor_survives_older_saved_preference(result):
+    from hpg_core.playlist import _build_generation_result
+    from hpg_core.candidate_choices import schluessel
+    first, second = result.boundaries[0].snapshots[:2]
+    key = schluessel(*(track.filePath for track in result.tracks))
+    saved = {key: dict(t_out=first.t_out, t_in=first.t_in, blend_bars=first.blend_bars)}
+    args = dict(run_id=result.run_id, mode=result.mode, occurrences=result.occurrences,
+                input_tracks=2, invalid_bpm_excluded=0, bpm_tolerance=result.bpm_tolerance,
+                context=result.scoring_context_dict(), choice_snapshot=saved)
+    normal = _build_generation_result(**args)
+    pinned = _build_generation_result(**args, preferred={0: second})
+    assert normal.boundaries[0].selected.key == first.key
+    assert pinned.boundaries[0].selected.key == second.key
+    assert pinned.boundaries[0].snapshots == normal.boundaries[0].snapshots
+    assert pinned.candidate_choice_snapshot_dict() == saved
+
+
+def test_changed_neighbor_is_last_resort(result, monkeypatch):
+    import hpg_core.render_selection as selection
+    rec = result.recommendations[0]
+    base = replace(result, recommendations=(rec, rec))
+    alt = replace(rec.plan, mix_out_a=rec.plan.mix_out_a+1.)
+    changed = replace(rec, plan=alt)
+    updated = replace(base, recommendations=(changed, changed))
+    candidate = SimpleNamespace(t_out=alt.mix_out_a, t_in=alt.mix_in_b,
+                                blend_bars=8, overlap_sec=alt.overlap)
+    monkeypatch.setattr(selection, 'rank_pair_candidates', Mock(return_value=[candidate]))
+    rebuild = Mock(return_value=updated)
+    monkeypatch.setattr(selection, 'rebuild_result_for_order', rebuild)
+    render = Mock(side_effect=[BeatSyncError('erste Wahl'), b'RAM'])
+    assert render_with_reserve(base, 0, [], lambda: None, render=render).playlist is updated
+    assert [c.kwargs['reserve_index'] for c in rebuild.call_args_list] == [0, None]
+
+
+@pytest.mark.parametrize('verified', [False, True])
+def test_short_reserve_requires_verified_grids_and_rebuilds_same_points(verified):
+    from hpg_core.pair_candidates import rank_pair_candidates
+    from hpg_core.config import MIN_TRANSITION_BARS
+    grid = _grid()
+    x, y = round(5 * grid, 3), round(3 * grid, 3)
+    a = _track_mit_kandidaten('a.mp3', outs=[_voll(x)])
+    b = _track_mit_kandidaten('b.mp3', ins=[_voll(y)])
+    for track in (a, b):
+        track.phrases = [dict(start_s=0., end_s=track.duration, label="Chorus", mood=1)]
+        track.phrase_grid = [0., y, x]
+        track.beatgrid_source = 'rekordbox'
+    if not verified:
+        b.beatgrid_status = 'unknown'
+    def lengths(**kwargs):
+        return {c.blend_bars for c in rank_pair_candidates(a, b, schema_rang=[], **kwargs)}
+    normal = lengths(wahl={})
+    assert MIN_TRANSITION_BARS not in normal
+    reserve = lengths(wahl={}, render_reserve=True)
+    assert reserve == (normal | {MIN_TRANSITION_BARS} if verified else normal)
+    if verified:
+        assert normal
+        assert lengths(wahl=dict(t_out=x, t_in=y, blend_bars=MIN_TRANSITION_BARS)) == reserve
+        assert lengths(wahl=dict(t_out=x+.001, t_in=y-.001, blend_bars=MIN_TRANSITION_BARS)) == reserve
+        base = generate_playlist_result([a, b], 'Harmonic Flow', candidate_choice_snapshot={})
+        def short_only(spec, sources):
+            if spec['crossfade_sec'] > MIN_TRANSITION_BARS * 240 / a.bpm + 1e-6:
+                raise BeatSyncError("Langes Fenster unmessbar")
+            return b'RAM'
+        selected = render_with_reserve(base, 0, [], lambda: None, render=short_only)
+        plan = selected.playlist.recommendations[0].plan
+        assert (plan.mix_out_a, plan.mix_in_b) == (x, y)
+        assert plan.overlap == pytest.approx(MIN_TRANSITION_BARS * 240 / a.bpm)
 
 
 def test_cancel_before_render(result):

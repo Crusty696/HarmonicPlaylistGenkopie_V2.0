@@ -155,6 +155,15 @@ class TestFilenameParsingBasic:
     assert artist == "Artist Name"
     assert title == "Track Title"
 
+  def test_spaced_separator_preserves_internal_hyphens(self):
+    for name, artist, title in (
+      ("Mira Vell-Stone - Paper Tides.flac", "Mira Vell-Stone", "Paper Tides"),
+      ("01 - The Quiet-Set - Re-Entry - Slow Version.wav", "The Quiet-Set", "Re-Entry - Slow Version"),
+      ("DJ Kor-7 - Twenty-One Sparks.m4a", "DJ Kor-7", "Twenty-One Sparks"),
+      ("Artist-Title.mp3", "Artist", "Title"),
+    ):
+      assert parse_filename_for_metadata(name) == (artist, title)
+
   def test_with_directory_path(self):
     """Pfad mit Verzeichnissen wird korrekt verarbeitet."""
     artist, title = parse_filename_for_metadata(

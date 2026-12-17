@@ -10,14 +10,14 @@ Aufruf:
 """
 
 import sys
-import io
 import math
 import os
 import argparse
 from pathlib import Path
 
 # UTF-8 Ausgabe fuer Windows erzwingen
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+if __name__ == "__main__" and hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from hpg_core.config import SUPPORTED_AUDIO_EXTENSIONS  # noqa: E402
@@ -156,7 +156,18 @@ def dj_report(track_path: str) -> bool:
     print(f"  Outro-Platz     : {outro_bars:.1f} Bars  {outro_status}{outro_label}")
 
     # Mix-In Timing
-    if bars_at_mix_in < 4:
+    early_candidate = (
+        0 <= bars_at_mix_in < 4
+        and getattr(track, "beatgrid_status", None) == "verified"
+        and phrase_deviation is not None and phrase_deviation < 0.5
+        and any(
+            isinstance(candidate, dict) and candidate.get("t") == mix_in
+            for candidate in getattr(track, "mix_in_candidates", ())
+        )
+    )
+    if early_candidate:
+        print(f"  Mix-In Timing   : {WARN}Frueher Phraseneinstieg, wenig Vorlauf")
+    elif bars_at_mix_in < 4:
         print(f"  Mix-In Timing   : {ERR}Zu frueh (< 4 Bars)")
     elif bars_at_mix_in < 8:
         print(f"  Mix-In Timing   : {WARN}Kurz (< 8 Bars)")
@@ -208,7 +219,9 @@ def dj_report(track_path: str) -> bool:
         issues.append(f"Zu wenig Outro ({outro_bars:.1f} Bars)")
     elif outro_bars < 8:
         warnings.append(f"Wenig Outro ({outro_bars:.1f} Bars)")
-    if bars_at_mix_in < 4:
+    if early_candidate:
+        warnings.append(f"Frueher Phraseneinstieg ({bars_at_mix_in:.1f} Bars Vorlauf)")
+    elif bars_at_mix_in < 4:
         issues.append(f"Mix-In zu frueh ({bars_at_mix_in:.0f} Bars)")
     elif bars_at_mix_in < 8:
         warnings.append(f"Kurzes Intro ({bars_at_mix_in:.0f} Bars)")

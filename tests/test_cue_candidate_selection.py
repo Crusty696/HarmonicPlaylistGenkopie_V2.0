@@ -98,6 +98,24 @@ def scored(values, start=0., end=240.):
     return output
 
 
+@pytest.mark.parametrize("order,signature,model_changed,verified,expected", [
+    ((0, 1, 2), "A", False, True, {0: 0., 1: 1., 2: 2.}),
+    ((0, 2, 1), "A", False, True, {}),
+    ((0, 1),    "A", False, True, {}),
+    ((0, 1, 2), "B", False, True, {}),
+    ((0, 1, 2), "A", True,  True, {}),
+    ((0, 1, 2), "A", False, False, {}),
+])
+def test_reuse_requires_exact_cue_binding(order, signature, model_changed, verified, expected):
+    original = phrases()[:3]
+    binding = analysis._bind_cue_scores(original, "A", verified)
+    if model_changed:
+        binding["model_hashes"]["cue"] = "0" * 64
+    window = dict(status="evaluated", results=scored(original))
+    current = [original[index] for index in order]
+    assert analysis._bound_cue_scores(current, signature, binding, [window]) == expected
+
+
 def test_binding_head_tail_conflicts_mutation_and_identity():
     values = phrases()
     binding = analysis._bind_cue_scores(values, 'rb-source', True)

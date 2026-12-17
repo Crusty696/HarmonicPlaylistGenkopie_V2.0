@@ -268,9 +268,9 @@ def test_playlist_generation():
     analyzer = ParallelAnalyzer()
     tracks = analyzer.analyze_files(files)
 
-    if len(tracks) < 2:
-        warn("Nicht genug Tracks fuer Playlist", f"nur {len(tracks)} analysiert")
-        return
+    # Ein Ausfall der Analyse darf nicht als bestandener Test durchgehen.
+    check("Mindestens zwei Tracks analysiert", len(tracks) >= 2,
+          f"nur {len(tracks)} von {len(files)} analysiert")
 
     print(f"  {len(tracks)} Tracks analysiert, generiere Playlist...")
 

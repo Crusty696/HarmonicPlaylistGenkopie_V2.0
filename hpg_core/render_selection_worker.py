@@ -1,5 +1,6 @@
 """Abbrechbarer Einmalprozess fuer Playlist-Reserve und RAM-Vorschau."""
 import copy
+from dataclasses import replace
 import math
 import multiprocessing
 import threading
@@ -29,9 +30,11 @@ def _child(sender, result, index, timeout):
         import soundfile as sf
         audio, sr = sf.read(io.BytesIO(selected.audio), always_2d=True)
         peaks = [float(np.max(np.abs(block))) for block in np.array_split(audio, 512) if len(block)]
-        sender.send((True, selected, peaks, len(audio)/sr))
+        # Nur im Kindprozess ist der Identitätsvergleich noch aussagekräftig.
+        # Bei unverändertem Plan muss die GUI ihr bestehendes Result behalten.
+        sender.send((True, selected, peaks, len(audio)/sr, selected.playlist is result))
     except Exception as error:
-        sender.send((False, f'{type(error).__name__}: {error}', None, None))
+        sender.send((False, f'{type(error).__name__}: {error}', None, None, False))
     finally:
         sender.close()
 
@@ -80,7 +83,7 @@ class RenderSelectionWorker(QThread):
                 if time.monotonic() >= deadline:
                     raise TimeoutError('Renderreserve ueberschreitet Zeitlimit')
                 if receiver.poll(.1):
-                    ok, payload, peaks, duration = receiver.recv()
+                    ok, payload, peaks, duration, unchanged = receiver.recv()
                     if self._cancel.is_set():
                         return
                     if time.monotonic() >= deadline:
@@ -96,6 +99,8 @@ class RenderSelectionWorker(QThread):
                         raise TimeoutError('Renderreserve ueberschreitet Zeitlimit')
                     if process.is_alive() or process.exitcode != 0:
                         raise RuntimeError('Renderprozess nach Ergebnis nicht sauber beendet')
+                    if unchanged:
+                        payload = replace(payload, playlist=self.base_result)
                     self.selection, self.peaks, self.duration = payload, peaks, duration
                     return
                 if not process.is_alive():

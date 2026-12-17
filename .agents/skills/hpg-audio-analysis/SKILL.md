@@ -167,7 +167,7 @@ sie gegen die Trackfelder ab.
 
 Fehlt Rekordbox-BPM, liefert ein vorhandener ID3-/AIFF-Tag die BPM. Artist,
 Titel und Genre werden feldweise aus Easy-Tags und bei dort fehlenden Werten
-aus rohen `TPE1`-/`TIT2`-/`TCON`-Frames ergaenzt via `_mutagen_text_value` [hpg_core/analysis.py]. Der
+aus rohen `TPE1`-/`TIT2`-/`TCON`-Frames ergaenzt via `_mutagen_text_value` [hpg_core/track_metadata.py]. Der
 Tag bleibt praezise, kann aber einen Oktav-/Faktorfehler enthalten.
 
 `analyze_track` prueft deshalb den Faktor gegen das Audio. Korrigiert wird nur,

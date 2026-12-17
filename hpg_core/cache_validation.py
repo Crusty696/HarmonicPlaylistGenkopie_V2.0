@@ -506,6 +506,20 @@ def validate_track_dict(data: dict) -> dict:
         raise CacheValidationError(f"Pflichtfeld {missing[0]} fehlt")
 
     filtered = {key: value for key, value in data.items() if key in TRACK_REQUIRED_FIELDS}
+    # Containertypen zuerst: die Pruefungen darunter greifen mit .get() hinein.
+    # Sonst wirft eine kaputte Zeile AttributeError, entgeht der Quarantaene und
+    # blockiert ihre eigene Ersetzung.
+    for name in TRACK_BOOL_FIELDS:
+        if not isinstance(filtered[name], bool):
+            raise CacheValidationError(f"{name} muss ein Boolean sein")
+
+    for name in TRACK_LIST_FIELDS:
+        if name in filtered and not isinstance(filtered[name], list):
+            raise CacheValidationError(f"{name} muss eine Liste sein")
+    for name in TRACK_DICT_FIELDS:
+        if name in filtered and not isinstance(filtered[name], dict):
+            raise CacheValidationError(f"{name} muss ein Dictionary sein")
+
     # Bereichsfehler benennen, bevor Herkunftsprüfungen diese Werte vergleichen.
     for name in TRACK_CONFIDENCE_FIELDS:
         _require_real_in_range(filtered, name, 0.0, 1.0)
@@ -697,17 +711,6 @@ def validate_track_dict(data: dict) -> dict:
             "reference_verified", "reference_candidate", "native_candidate",
             "audio_estimate", "blocked", "unknown"}:
         raise CacheValidationError("Ungültiger Taktpositionsstatus")
-    for name in TRACK_BOOL_FIELDS:
-        if not isinstance(filtered[name], bool):
-            raise CacheValidationError(f"{name} muss ein Boolean sein")
-
-    for name in TRACK_LIST_FIELDS:
-        if name in filtered and not isinstance(filtered[name], list):
-            raise CacheValidationError(f"{name} muss eine Liste sein")
-    for name in TRACK_DICT_FIELDS:
-        if name in filtered and not isinstance(filtered[name], dict):
-            raise CacheValidationError(f"{name} muss ein Dictionary sein")
-
     for name in TRACK_NUMERIC_FIELDS:
         if name in filtered and (
             isinstance(filtered[name], bool)

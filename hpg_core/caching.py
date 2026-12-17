@@ -19,6 +19,8 @@ from contextlib import contextmanager
 from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from .library_sources import listed_audio_files
 from .models import (
     Track,
 )
@@ -606,6 +608,58 @@ def init_cache() -> None:
 
 def cache_path_identity(file_path: str) -> str:
     return os.path.normcase(os.path.abspath(os.path.normpath(str(file_path))))
+
+
+def cached_folder_tracks(folder: str) -> list | None:
+    """Genre und BPM der analysierten, noch vorhandenen Titel eines Ordners.
+
+    Nur lesend. Je Datei zaehlt genau eine Zeile: zuerst die, deren Key zum
+    jetzigen Dateistand passt, sonst bzw. bei Gleichstand die zuletzt
+    geschriebene. Zeilen mit unbrauchbaren Anzeigefeldern zaehlen nicht.
+    None bedeutet Lesefehler, eine leere Liste bedeutet keine Treffer.
+    """
+    prefix = os.path.join(os.path.normcase(os.path.abspath(folder)), "")
+    if not os.path.isfile(CACHE_FILE):
+        return []
+    try:
+        uri = Path(CACHE_FILE).absolute().as_uri()
+        if not uri.startswith("file:///"):  # UNC-Pfad
+            uri = "file:////" + uri[len("file://"):]
+        # Bei einer Sperre soll die Vorschau nicht auf Wiederholungen warten.
+        conn = sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=2.0)
+        try:
+            rows = conn.execute(
+                "SELECT key, json_extract(data, '$.filePath'),"
+                " json_extract(data, '$.detected_genre'), json_extract(data, '$.genre'),"
+                " json_extract(data, '$.bpm'), json_extract(data, '$.rekordbox_signature')"
+                " FROM cache WHERE CASE WHEN version = ? THEN json_valid(data) ELSE 0 END"
+                " ORDER BY rowid",
+                (CACHE_VERSION,),
+            ).fetchall()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError) as error:
+        logger.warning("Genres aus dem Cache nicht lesbar: %s", error)
+        return None
+    try:
+        extras = {cache_path_identity(p) for p in listed_audio_files(folder)}
+    except (OSError, UnicodeError) as error:
+        logger.warning("Zusatzliste nicht lesbar: %s", error)
+        extras = set()
+    tracks = {}
+    for key, path, detected, tag, bpm, signature in rows:
+        if not (isinstance(path, str) and isinstance(detected, str) and isinstance(tag, str)
+                and isinstance(bpm, (int, float)) and math.isfinite(bpm) and bpm >= 0):
+            continue
+        identity = cache_path_identity(path)
+        if not (identity.startswith(prefix) or identity in extras) or not os.path.isfile(identity):
+            continue
+        current = key == generate_cache_key(path, signature or "")
+        # Zeilen kommen nach rowid: bei gleichem Rang gewinnt die juengere.
+        if identity not in tracks or current >= tracks[identity][0]:
+            tracks[identity] = (current, SimpleNamespace(
+                filePath=path, detected_genre=detected, genre=tag, bpm=bpm))
+    return [track for _, track in tracks.values()]
 
 
 def generate_cache_key(file_path: str, source_signature: str = "") -> str | None:

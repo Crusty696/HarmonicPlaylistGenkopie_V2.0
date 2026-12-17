@@ -5,17 +5,29 @@ HPG analysiert ausgewählte Musik, bewertet Trackpaarungen und Mixpunkte,
 erstellt eine Playlist und macht geplante Übergänge als Vorschau hörbar.
 Die Ergebnisse lassen sich als M3U8 oder Rekordbox-XML exportieren.
 
-**Stand 11.11.2026:** Die letzte Vollsuite bestand mit **6.679 Tests und
-81,11 % Coverage** (Exitcode 0). Der neueste Playlist-Aktionszustandsfix besteht
-den gezielten Qt-Test und wurde im isolierten Frozen-Build geprüft. Details und
-Verifikationsgrenzen stehen im Entwicklungsbericht. Ein vorheriger isolierter
-Frozen-Build samt Native-Smoke bestand. Der aktuelle GUI-Build wurde separat
-geprüft. Das belegt Tests und Paketierung, keine
-vollständige manuelle Audio-/Usability-Abnahme. Offene Punkte, Build-Hash,
-ComfyUI-Live-Status und genaue Verifikationsgrenzen stehen im
-[aktuellen Entwicklungsbericht](docs/STATUSBERICHT_2026-11-11.md). Frühere
-Originaltrack-Läufe bleiben historische Einzelbelege und ersetzen diese
-Abnahme nicht.
+**Stand 13.12.2026:** Letzter Commit `98656092` vom 10.12. auf dem lokalen
+Branch `review-gui-zeitlimit` (ohne Upstream). Im Arbeitsbaum liegen
+uncommittete Änderungen an Code und Tests, darunter das neue
+`hpg_core/track_filter.py` (Auswahl der Sammlung nach BPM und Genre vor der
+Playlist). Der letzte in `docs/` dokumentierte Volltest steht in der
+[Laufstichprobe vom 05.12.](docs/LAUFSTICHPROBE_2026-12-05.md) (nur lokal, nicht
+in git): **6.938 Tests bestanden, 8 übersprungen, 81,61 % Coverage**. Er liegt vor
+den Commits vom 07. bis 10.12. und belegt den aktuellen Stand nicht. Eine
+vollständige manuelle Audio-/Usability-Abnahme ist nicht belegt. Derselbe Bericht
+hält fest: Der Analyselauf brach bei 771 von 2.521 Dateien mit beschädigtem
+Analysepool ab; von 770 Ergebnissen hatten nur 49 ein verifiziertes Beatgrid. Der
+spätere Commit `17a4c6e4` macht die Beat-Erkennung von der Rekordbox-Version
+unabhängig. Ein neuer Lauf dazu ist dort nicht dokumentiert.
+
+## Regeln und Fallen
+
+- Arbeitsregeln: [AGENTS.md](AGENTS.md). Originalmusik nur am Quellort lesen;
+  Hörbewertungen, Datenbanken und Caches schützen.
+- `build.bat` installiert die Abhängigkeiten aus `requirements.txt`, löscht
+  `build/` und `dist/` und ersetzt die EXE im Projektordner.
+- Ein Tag `v*.*.*` auf GitHub löst den Release-Workflow aus. Der manuell
+  startbare Workflow `auto-merge-all-prs.yml` mergt offene PRs, die seine
+  Prüfungen bestehen, und löscht deren Branches.
 
 ## Start aus dem Projekt
 
