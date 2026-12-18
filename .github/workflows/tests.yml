@@ -28,7 +28,8 @@ jobs:
     - name: Set up Python 3.12
       uses: actions/setup-python@v7
       with:
-        python-version: '3.12.10'
+        # Ubuntu-Runner fuehren 3.12.10 nicht; Ruff braucht keine exakte Patch-Version
+        python-version: '3.12'
 
     - name: Ruff
       run: |
