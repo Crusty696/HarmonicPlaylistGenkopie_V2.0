@@ -1,0 +1,15 @@
+# Ruff-Lint fuer CI und lokal (`ruff check .`).
+# Bewusst eng: nur Regeln, die echte Laufzeitfehler finden (Syntaxfehler,
+# undefinierte Namen, falsche Vergleiche). Stilregeln erst nach Bereinigung.
+target-version = "py312"
+extend-exclude = [
+  "venv312",
+  "build",
+  "dist",
+  "logs",
+  "Claude-Autopilot-v5",
+  "Claude-Autopilot-v6",
+]
+
+[lint]
+select = ["E9", "F63", "F7", "F82"]

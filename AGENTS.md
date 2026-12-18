@@ -32,7 +32,7 @@ David hat Python für das gesamte HPG-Projekt auch für künftige Sitzungen ausd
 ## Prüfung
 
 - Projektinterpreter `venv312\Scripts\python.exe` verwenden. App-Version und Python-Mindestversion stehen in `hpg_core/app_metadata.py`.
-- Betroffene Regressionen gezielt prüfen. Bei erforderlichem Volllauf `venv312\Scripts\python.exe -m pytest tests/ --tb=short -q` ausführen. `pytest.ini` bestimmt Parallelisierung und Coverage. Reine Markdown-Änderungen anhand Inhalt, Links und Git-Diff prüfen.
+- Betroffene Regressionen gezielt prüfen. Der Volllauf läuft auf GitHub (`.github/workflows/tests.yml`, bei jedem Push auf `main`); Stand per `gh run list --workflow tests.yml --limit 3` lesen, bei Rot `gh run view <id> --log-failed`. Lokal `venv312\Scripts\python.exe -m pytest tests/ --tb=short -q` nur, wenn das CI ohne klare Ursache rot ist oder David es verlangt, dann mit niedriger Priorität und `-n 4`. `pytest.ini` bestimmt Parallelisierung und Coverage. Reine Markdown-Änderungen anhand Inhalt, Links und Git-Diff prüfen.
 - Bei nativen Analyseänderungen frische Analyse und Cache-Wiederverwendung getrennt prüfen. Automatisierte Tests, vollständigen App-Lauf mit Originaltracks, musikalische Bewertung sowie Build und Start der EXE separat belegen.
 
 ## GitHub-Abgleich
