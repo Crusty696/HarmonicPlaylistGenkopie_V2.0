@@ -7579,6 +7579,12 @@ if __name__ == "__main__":
     window = MainWindow(settings=settings)
     window.show()
 
+    # Rekordbox-Version und aktive Wege sichtbar machen, nie still abschalten.
+    # Erst nach dem Hauptfenster, damit die Meldung im GUI-Log ankommt
+    # (gemessen ~0,2 s beim ersten Aufruf; wirft nie).
+    from hpg_core.ai_models.rekordbox_runtime import log_runtime_status
+    log_runtime_status(logging.getLogger("hpg.rekordbox"))
+
     # Wartung nutzt denselben App-Worker, ohne gespeicherte Ordnerwahl,
     # Strategie oder andere Bedienwerte fuer diesen Lauf umzuschreiben.
     if len(sys.argv) >= 2 and sys.argv[1] in {"--prepare-library", "--verify-library-cache"}:

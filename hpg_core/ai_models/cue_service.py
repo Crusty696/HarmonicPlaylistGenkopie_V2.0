@@ -48,11 +48,19 @@ def _path_job_timeout_limit(job, parameters):
 
 
 def model_config():
-    root = Path(os.environ.get('HPG_CUE_MODEL_DIR', str(REKORDBOX_ROOT/'models'/'detect_cue_model')))
-    beat_root = Path(os.environ.get('HPG_BEAT_MODEL_DIR', str(REKORDBOX_ROOT/'models'/'detect_beat')))
+    """Modellpfade: Umgebungsvariable, sonst geprüfte HPG-Kopie, sonst Rekordbox (siehe model_store)."""
+    try:
+        from . import model_store
+        dirs = model_store.resolve_model_dirs(REKORDBOX_ROOT)
+        root, model7, model8 = dirs.cue, dirs.model7, dirs.model8
+    except Exception:
+        logger.warning('HPG-Modellkopie nicht nutzbar; nutze die bisherigen Modellpfade.', exc_info=True)
+        root = Path(os.environ.get('HPG_CUE_MODEL_DIR', str(REKORDBOX_ROOT/'models'/'detect_cue_model')))
+        beat_root = Path(os.environ.get('HPG_BEAT_MODEL_DIR', str(REKORDBOX_ROOT/'models'/'detect_beat')))
+        model7, model8 = beat_root / 'model7', beat_root / 'model8'
     return dict(samplecnn_path=str(root / 'samplecnn.onnx'),
                 cue_model_path=str(root / 'cue_prediction_model_no_abs_position.onnx'),
-                beat_model7_path=str(beat_root / 'model7'), beat_model8_path=str(beat_root / 'model8'),
+                beat_model7_path=str(model7), beat_model8_path=str(model8),
                 prefer_directml=True)
 
 
@@ -79,6 +87,9 @@ def core_fingerprint(config=None):
     return hashlib.sha256(_json(components)).hexdigest()
 
 
+_CONFIG_KEYS = ('samplecnn_path', 'cue_model_path', 'prefer_directml', 'beat_model7_path', 'beat_model8_path')
+
+
 def _fingerprint_components(config=None, *, include_deep_features=True):
     from ..config import MODEL_PROCESS_MEMORY_LIMIT_BYTES
     from .native_phrase_adapter import identity as native_phrase_identity
@@ -86,7 +97,10 @@ def _fingerprint_components(config=None, *, include_deep_features=True):
     from .native_track_beats import CONTRACT as native_beat_contract, TF_SHA256, enabled as native_beat_enabled
     from .native_beat_selection import configured_mode, VERSION as selection_version
     from .native_audio_reader import CONTRACT as reader_contract
-    config = dict(model_config(), **(config or (_pool_client.config if _pool_client else {})))
+    override = config or (_pool_client.config if _pool_client else {})
+    # Vollständige Konfiguration (Pool-Owner hat sie schon aufgelöst): Standardwerte nicht erneut ermitteln.
+    complete = set(_CONFIG_KEYS) <= set(override)
+    config = dict(override) if complete else dict(model_config(), **override)
     identities = {}
     paths = {key: config[key] for key in ('samplecnn_path', 'cue_model_path')}
     for model_id, hashes in BEAT_HASHES.items():

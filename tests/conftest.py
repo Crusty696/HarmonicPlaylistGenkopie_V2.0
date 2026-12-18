@@ -30,6 +30,9 @@ os.environ["NUMBA_CACHE_DIR"] = os.path.join(_TEST_CACHE_DIR, "numba")
 os.environ["HPG_PLAYLIST_HISTORY_FILE"] = os.path.join(
   _TEST_CACHE_DIR, "playlist_export_history.json"
 )
+# Tests duerfen die echte Modellkopie in %LOCALAPPDATA%\HPG nie fuellen oder lesen;
+# test_model_store.py lenkt den Store gezielt auf tmp_path um.
+os.environ["HPG_MODEL_STORE_DIR"] = "off"
 
 from hpg_core.caching import CACHE_VERSION
 
