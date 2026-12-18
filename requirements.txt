@@ -14,7 +14,7 @@ onnxruntime-directml==1.21.0; sys_platform == "win32"
 
 # Rekordbox-Beat-SavedModels: CPU-Runtime, keine CUDA-/DirectML-Erweiterung
 tensorflow-cpu==2.16.2; sys_platform == "win32"
-protobuf==4.25.9; sys_platform == "win32"
+protobuf==7.37.0; sys_platform == "win32"
 ml-dtypes==0.3.2; sys_platform == "win32"
 keras==3.15.1; sys_platform == "win32"
 tensorboard==2.16.2; sys_platform == "win32"
