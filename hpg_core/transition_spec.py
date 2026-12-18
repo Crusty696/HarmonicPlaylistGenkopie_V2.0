@@ -41,6 +41,82 @@ class EqCrossfadeConfig:
     bass_swap_fraction: float | None = None
 
 
+def _usable_downbeat(track) -> float | None:
+    anchor = getattr(track, "first_downbeat", None)
+    duration = getattr(track, "duration", None)
+    if (isinstance(anchor, bool) or not isinstance(anchor, numbers.Real)
+            or isinstance(duration, bool) or not isinstance(duration, numbers.Real)):
+        return None
+    anchor, duration = float(anchor), float(duration)
+    if not math.isfinite(anchor) or not math.isfinite(duration) or duration <= 0.0:
+        return None
+    return anchor if 0.0 <= anchor < duration else None
+
+
+def _phase_reliability(track, native_grid: bool) -> tuple[bool, bool]:
+    confidence = float(getattr(track, "downbeat_confidence", 0.0) or 0.0)
+    source = getattr(track, "beatgrid_source", "unknown")
+    status = getattr(track, "beatgrid_status", "unknown")
+    has_anchor = _usable_downbeat(track) is not None
+    reference_grid = (
+        source == "rekordbox"
+        and status == "verified"
+        and has_anchor
+    )
+    # Native Rekordbox-Taktzahlen kommen aus dem separaten Analyselauf,
+    # nicht aus dem Datenbankimport. Herkunft und ggf. Audio-Zeitkorrektur
+    # vollständig prüfen, bevor dieselben Taktzahlen zum Renderer gehen.
+    # Beatgrid-Herkunft und Bar-1-Status bleiben getrennt: ein
+    # technisch bestaetigtes Rekordbox-Grid erlaubt Beat-Sync; Takt-1
+    # nutzt die ausdrücklich freigegebene native Position oder reference_verified.
+    # Auch model_audio_rotation bleibt Audioherkunft: Sie kann den
+    # Beatanker fuer Beat-Alignment liefern, belegt aber keine
+    # unabhaengige musikalische Takt-1 und setzt bar_phase nicht frei.
+    # Ein Diagnose-Mismatch sperrt diese Audio-Beatphase nicht: die
+    # Messkonfidenz qualifiziert den Anker; der strikte Renderpfad
+    # misst und korrigiert die Kicklage anschliessend erneut.
+    measured_audio = (
+        source == "audio"
+        and confidence >= DOWNBEAT_RELIABLE_MIN
+        and has_anchor
+    )
+    return (
+        reference_grid or native_grid or measured_audio,
+        (native_grid or (reference_grid
+         and getattr(track, "reference_bar_position_verified", False)))
+        and not getattr(track, "bar_position_usage_blocked", False),
+    )
+
+
+def _phase_method(track, native_grid: bool):
+    if native_grid:
+        return track.native_beat_analysis.get('phase_method', 'bass_fold')
+    # Verifiziertes Raster (Rekordbox oder eigenes Modellraster): das je
+    # Track gewaehlte Verfahren, mit dem es auch bestanden hat.
+    if getattr(track, "beatgrid_status", "") == "verified":
+        return getattr(track, "grid_phase_method", "bass_fold")
+    return 'bass_fold'
+
+
+def track_phase_fields(track, side: str) -> dict:
+    """Gemeinsame Phasenfelder eines Tracks fuer den Render-Vertrag.
+
+    Einzige Quelle fuer erste Downbeat, Beat-/Takt-Verlaesslichkeit und
+    Phasenverfahren; ``from_plan`` (App) und der Hoertest verwenden sie,
+    damit beide dieselbe Messung und dasselbe 6-ms-Gate sehen.
+    ``side`` ist ``"a"`` oder ``"b"`` (Feldsuffix).
+    """
+    from .ai_models.native_track_beats import has_verified_grid
+    native_grid = has_verified_grid(track)
+    downbeat, bar = _phase_reliability(track, native_grid)
+    return {
+        f"first_downbeat_{side}": _usable_downbeat(track) or 0.0,
+        f"downbeat_reliable_{side}": downbeat,
+        f"bar_phase_reliable_{side}": bar,
+        f"phase_method_{side}": _phase_method(track, native_grid),
+    }
+
+
 @dataclass
 class TransitionClipSpec:
     """Parameter fuer einen Transition-Preview-Clip."""
@@ -104,64 +180,6 @@ class TransitionClipSpec:
     @classmethod
     def from_plan(cls, plan, from_track, to_track):
         """Erzeugt eine Render-Spezifikation ohne zweite Timing-Berechnung."""
-        def usable_downbeat(track) -> float | None:
-            anchor = getattr(track, "first_downbeat", None)
-            duration = getattr(track, "duration", None)
-            if (isinstance(anchor, bool) or not isinstance(anchor, numbers.Real)
-                    or isinstance(duration, bool) or not isinstance(duration, numbers.Real)):
-                return None
-            anchor, duration = float(anchor), float(duration)
-            if not math.isfinite(anchor) or not math.isfinite(duration) or duration <= 0.0:
-                return None
-            return anchor if 0.0 <= anchor < duration else None
-
-        def _phase_reliability(track) -> tuple[bool, bool]:
-            confidence = float(getattr(track, "downbeat_confidence", 0.0) or 0.0)
-            source = getattr(track, "beatgrid_source", "unknown")
-            status = getattr(track, "beatgrid_status", "unknown")
-            has_anchor = usable_downbeat(track) is not None
-            reference_grid = (
-                source == "rekordbox"
-                and status == "verified"
-                and has_anchor
-            )
-            # Native Rekordbox-Taktzahlen kommen aus dem separaten Analyselauf,
-            # nicht aus dem Datenbankimport. Herkunft und ggf. Audio-Zeitkorrektur
-            # vollständig prüfen, bevor dieselben Taktzahlen zum Renderer gehen.
-            from .ai_models.native_track_beats import has_verified_grid
-            native_grid = has_verified_grid(track)
-            # Beatgrid-Herkunft und Bar-1-Status bleiben getrennt: ein
-            # technisch bestaetigtes Rekordbox-Grid erlaubt Beat-Sync; Takt-1
-            # nutzt die ausdrücklich freigegebene native Position oder reference_verified.
-            # Auch model_audio_rotation bleibt Audioherkunft: Sie kann den
-            # Beatanker fuer Beat-Alignment liefern, belegt aber keine
-            # unabhaengige musikalische Takt-1 und setzt bar_phase nicht frei.
-            # Ein Diagnose-Mismatch sperrt diese Audio-Beatphase nicht: die
-            # Messkonfidenz qualifiziert den Anker; der strikte Renderpfad
-            # misst und korrigiert die Kicklage anschliessend erneut.
-            measured_audio = (
-                source == "audio"
-                and confidence >= DOWNBEAT_RELIABLE_MIN
-                and has_anchor
-            )
-            return (
-                reference_grid or native_grid or measured_audio,
-                (native_grid or (reference_grid
-                 and getattr(track, "reference_bar_position_verified", False)))
-                and not getattr(track, "bar_position_usage_blocked", False),
-            )
-
-        downbeat_a, bar_a = _phase_reliability(from_track)
-        downbeat_b, bar_b = _phase_reliability(to_track)
-        def phase_method(track):
-            from .ai_models.native_track_beats import has_verified_grid
-            if has_verified_grid(track):
-                return track.native_beat_analysis.get('phase_method', 'bass_fold')
-            # Verifiziertes Raster (Rekordbox oder eigenes Modellraster): das je
-            # Track gewaehlte Verfahren, mit dem es auch bestanden hat.
-            if getattr(track, "beatgrid_status", "") == "verified":
-                return getattr(track, "grid_phase_method", "bass_fold")
-            return 'bass_fold'
         # Ein Plan-Render ist strikt beat-synchron. Fehlende/Null-BPM duerfen
         # deshalb nicht still als 120 BPM behandelt werden: das wuerde einen
         # plausibel aussehenden, aber auf einem erfundenen Raster ausgerichteten
@@ -194,14 +212,8 @@ class TransitionClipSpec:
             bpm_b=bpm_b,
             tempo_ratio=tempo_ratio,
             bass_swap_fraction=getattr(plan, "bass_swap_fraction", None),
-            first_downbeat_a=usable_downbeat(from_track) or 0.0,
-            first_downbeat_b=usable_downbeat(to_track) or 0.0,
-            downbeat_reliable_a=downbeat_a,
-            downbeat_reliable_b=downbeat_b,
-            bar_phase_reliable_a=bar_a,
-            bar_phase_reliable_b=bar_b,
-            phase_method_a=phase_method(from_track),
-            phase_method_b=phase_method(to_track),
+            **track_phase_fields(from_track, "a"),
+            **track_phase_fields(to_track, "b"),
             beatgrid_status_a=getattr(from_track, "beatgrid_status", "unknown"),
             beatgrid_status_b=getattr(to_track, "beatgrid_status", "unknown"),
             analysis_mode_a=getattr(from_track, "analysis_mode", "unknown"),
@@ -214,20 +226,24 @@ class TransitionClipSpec:
         return spec
 
 
+def _finite_number(value, message: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(message)
+    try:
+        numeric = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(message) from exc
+    if not math.isfinite(numeric):
+        raise ValueError(message)
+    return numeric
+
+
 def validate_transition_clip_spec(spec: TransitionClipSpec) -> None:
     """Validiert den Rendervertrag, ohne Timingwerte still zu veraendern."""
     for name in ("mix_out_sec", "mix_in_sec"):
-        value = getattr(spec, name)
-        if isinstance(value, bool) or not isinstance(value, numbers.Real):
-            raise ValueError(f"{name} muss eine endliche nichtnegative Zahl sein")
-        try:
-            numeric = float(value)
-        except (OverflowError, TypeError, ValueError) as exc:
-            raise ValueError(
-                f"{name} muss eine endliche nichtnegative Zahl sein"
-            ) from exc
-        if not math.isfinite(numeric) or numeric < 0.0:
-            raise ValueError(f"{name} muss eine endliche nichtnegative Zahl sein")
+        message = f"{name} muss eine endliche nichtnegative Zahl sein"
+        if _finite_number(getattr(spec, name), message) < 0.0:
+            raise ValueError(message)
 
     overlap = spec.crossfade_sec
     if isinstance(overlap, bool) or not isinstance(overlap, numbers.Real):
@@ -272,39 +288,20 @@ def validate_transition_clip_spec(spec: TransitionClipSpec) -> None:
         )
 
     for name in ("pre_roll_sec", "post_roll_sec"):
-        value = getattr(spec, name)
-        if isinstance(value, bool) or not isinstance(value, numbers.Real):
-            raise ValueError(f"{name} muss eine endliche nichtnegative Zahl sein")
-        try:
-            numeric = float(value)
-        except (OverflowError, TypeError, ValueError) as exc:
-            raise ValueError(
-                f"{name} muss eine endliche nichtnegative Zahl sein"
-            ) from exc
-        if not math.isfinite(numeric) or numeric < 0.0:
-            raise ValueError(f"{name} muss eine endliche nichtnegative Zahl sein")
+        message = f"{name} muss eine endliche nichtnegative Zahl sein"
+        if _finite_number(getattr(spec, name), message) < 0.0:
+            raise ValueError(message)
 
     for name in ("bpm_a", "bpm_b"):
-        value = getattr(spec, name)
-        if isinstance(value, bool) or not isinstance(value, numbers.Real):
-            raise ValueError(f"{name} muss eine endliche positive Zahl sein")
-        try:
-            numeric = float(value)
-        except (OverflowError, TypeError, ValueError) as exc:
-            raise ValueError(f"{name} muss eine endliche positive Zahl sein") from exc
-        if not math.isfinite(numeric) or numeric <= 0.0:
-            raise ValueError(f"{name} muss eine endliche positive Zahl sein")
+        message = f"{name} muss eine endliche positive Zahl sein"
+        if _finite_number(getattr(spec, name), message) <= 0.0:
+            raise ValueError(message)
 
     if spec.tempo_ratio is not None:
-        if (isinstance(spec.tempo_ratio, bool)
-                or not isinstance(spec.tempo_ratio, numbers.Real)):
-            raise ValueError("tempo_ratio muss eine endliche positive Zahl sein")
-        try:
-            tempo_ratio = float(spec.tempo_ratio)
-        except (OverflowError, TypeError, ValueError) as exc:
-            raise ValueError("tempo_ratio muss eine endliche positive Zahl sein") from exc
-        if not math.isfinite(tempo_ratio) or tempo_ratio <= 0.0:
-            raise ValueError("tempo_ratio muss eine endliche positive Zahl sein")
+        message = "tempo_ratio muss eine endliche positive Zahl sein"
+        tempo_ratio = _finite_number(spec.tempo_ratio, message)
+        if tempo_ratio <= 0.0:
+            raise ValueError(message)
         expected_ratio = float(spec.bpm_b) / float(spec.bpm_a)
         if not math.isclose(tempo_ratio, expected_ratio, rel_tol=1e-6, abs_tol=1e-9):
             raise ValueError(
@@ -312,10 +309,9 @@ def validate_transition_clip_spec(spec: TransitionClipSpec) -> None:
             )
 
     if spec.bass_swap_fraction is not None:
-        value = spec.bass_swap_fraction
-        if (isinstance(value, bool) or not isinstance(value, numbers.Real)
-                or not math.isfinite(float(value)) or not 0.0 < float(value) < 1.0):
-            raise ValueError("bass_swap_fraction muss innerhalb der Blende liegen")
+        message = "bass_swap_fraction muss innerhalb der Blende liegen"
+        if not 0.0 < _finite_number(spec.bass_swap_fraction, message) < 1.0:
+            raise ValueError(message)
         if spec.transition_type not in {"bass_swap", "pro_eq_swap"}:
             raise ValueError("bass_swap_fraction erfordert bass_swap oder pro_eq_swap")
 
@@ -336,15 +332,7 @@ def validate_transition_clip_spec(spec: TransitionClipSpec) -> None:
 
     for name in ("first_downbeat_a", "first_downbeat_b", "normalize_target_db",
                  "lufs_a", "lufs_b"):
-        value = getattr(spec, name)
-        if isinstance(value, bool) or not isinstance(value, numbers.Real):
-            raise ValueError(f"{name} muss eine endliche Zahl sein")
-        try:
-            numeric = float(value)
-        except (OverflowError, TypeError, ValueError) as exc:
-            raise ValueError(f"{name} muss eine endliche Zahl sein") from exc
-        if not math.isfinite(numeric):
-            raise ValueError(f"{name} muss eine endliche Zahl sein")
+        _finite_number(getattr(spec, name), f"{name} muss eine endliche Zahl sein")
 
     for name in ("downbeat_reliable_a", "downbeat_reliable_b",
                  "bar_phase_reliable_a", "bar_phase_reliable_b",

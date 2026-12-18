@@ -104,6 +104,52 @@ def test_rating_dialog_keeps_preview_in_ram_and_blocks_rating_after_player_error
     dialog.close()
 
 
+@pytest.mark.parametrize("ranks,active,expected", [
+    ([True], 1, None), ([1, 1], 1, None), ([2], 1, None), ([1], True, None),
+    ([5], 5, "Alternative 1/1"), ([2, 7], 7, "Alternative 2/2"),
+    ([], 0, "Übergang bewerten:"),
+])
+def test_preview_rank_and_position(monkeypatch, tmp_path, ranks, active, expected):
+    import main
+    from hpg_core import hearing_panel
+    from hpg_core.transition_renderer import TransitionClipSpec
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.touch()
+    b.touch()
+    transition = SimpleNamespace(
+        from_track=SimpleNamespace(filePath=str(a)), to_track=SimpleNamespace(filePath=str(b)),
+        plan=None, kandidat_aktiv=active, kandidaten=[{"rang": r} for r in ranks],
+    )
+    spec = TransitionClipSpec(str(a), str(b), 60., 30., 16.)
+    monkeypatch.setattr(main.TransitionClipSpec, "from_plan", lambda *_: spec)
+    monkeypatch.setattr(main.QStandardPaths, "writableLocation", lambda *_: str(tmp_path))
+    warning = Mock()
+    monkeypatch.setattr(main.QMessageBox, "warning", warning)
+    dialog = Mock()
+    monkeypatch.setattr(hearing_panel, "HearingRatingDialog", dialog)
+    window = SimpleNamespace(_close_pending=False, _hearing_native_active=False,
+        _hearing_worker=None, _hearing_process=None,
+        playlist_panel=SimpleNamespace(scoring_context={}), _update_hearing_buttons=Mock())
+    main.MainWindow._rate_transition_preview(window, transition, (None, b"preview"))
+    if expected is None:
+        dialog.assert_not_called()
+        assert "Kandidatensatz" in warning.call_args.args[-1]
+    else:
+        warning.assert_not_called()
+        title = dialog.return_value.setWindowTitle.call_args.args[0]
+        assert title.startswith(expected)
+        if ranks:
+            save = dialog.call_args.kwargs["save"]
+            clip = dialog.call_args.args[0]["groups"][0]["clips"][0]
+            save("/note", {"pair_id": clip["pair_id"], "note": 4})
+            saved = json.loads((tmp_path / "transition_ratings.json").read_text(encoding="utf-8"))
+            source = saved["ratings"][clip["pair_id"]]["source"]
+            assert source["candidate_snapshot"]["rank"] == active
+            return
+    assert not (tmp_path / "transition_ratings.json").exists()
+
+
 @pytest.mark.artifact_contract
 @pytest.mark.parametrize("pair_index", [None, 2])
 def test_ram_rating_persists_metadata_reopens_and_rejects_changed_source(monkeypatch, tmp_path, pair_index):
@@ -140,6 +186,8 @@ def test_ram_rating_persists_metadata_reopens_and_rejects_changed_source(monkeyp
                 assert self.clip["ratings"]["bewertung"] == ""
                 self.save("/note", payload)
                 self.save("/note", {**payload, "note": 3})
+            elif len(opened) == 2:
+                assert self.clip["ratings"]["bewertung"] == 3
             else:
                 assert self.clip["ratings"]["bewertung"] == 3
                 source_a.write_bytes(b"Nur die synthetische Testquelle wird geaendert")
@@ -187,6 +235,24 @@ def test_ram_rating_persists_metadata_reopens_and_rejects_changed_source(monkeyp
     assert entry["source"]["render_spec"]["mix_out_sec"] == 60.
     assert {path.name for path in tmp_path.iterdir()} == {"a.wav", "b.wav", ratings.name}
     assert audio.decode() not in saved_bytes.decode()
+
+    # Fremde Bindung unter demselben Schlüssel darf beim Speichern nicht verloren gehen.
+    entry["source"]["transition_index"] = 99
+    ratings.write_text(json.dumps(persisted), encoding="utf-8")
+    changed = ratings.read_bytes()
+    warning = Mock()
+    monkeypatch.setattr(main.QMessageBox, "warning", warning)
+    main.MainWindow._rate_transition_preview(window, transition, preview)
+    assert len(opened) == 2
+    assert "Bewertungsquelle" in warning.call_args.args[-1]
+    assert ratings.read_bytes() == changed
+    with pytest.raises(ValueError, match="Bewertungsquelle"):
+        opened[1].save("/note", {"pair_id": opened[1].clip["pair_id"], "note": 5})
+    assert ratings.read_bytes() == changed
+    ratings.write_bytes(saved_bytes)
+    main.MainWindow._rate_transition_preview(window, transition, preview)
+    assert len(opened) == 3
+    assert ratings.read_bytes() == saved_bytes
 
 
 @pytest.mark.artifact_contract

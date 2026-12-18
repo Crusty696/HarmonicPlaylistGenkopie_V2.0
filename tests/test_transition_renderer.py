@@ -1834,6 +1834,33 @@ class TestRenderTransitionClipMitNormalisierung:
 class TestTor1GridRegression:
     """Ausgabephase nach Stretch; Quellvorlauf bleibt in Quellsekunden."""
 
+    @pytest.mark.parametrize("sr", [44100, 48000])
+    def test_near_equal_tempos_preserve_planned_entry(self, monkeypatch, sr):
+        # A short rounding residual at a late cue must not move B by a beat.
+        import hpg_core.transition_renderer as renderer
+
+        spec = _strict_spec(
+            target_sr=sr, bpm_a=137.999, bpm_b=138.0, tempo_ratio=138 / 137.999,
+            mix_out_sec=257.38609736664756, mix_in_sec=250.43376,
+            first_downbeat_a=1.7320315288865982, first_downbeat_b=1.73876,
+            downbeat_reliable_a=True, downbeat_reliable_b=True,
+        )
+        align = renderer._align_beat_phase
+        cuts = []
+
+        def observe(a, b, *args, **kwargs):
+            aligned = align(a, b, *args, **kwargs)
+            cuts.append(len(b) - len(aligned))
+            return aligned
+
+        monkeypatch.setattr(renderer, "_align_beat_phase", observe)
+        monkeypatch.setattr(renderer, "_load_segment", lambda path, start, duration, sr:
+                            np.ones((round(duration * sr), 2), dtype=np.float32))
+        monkeypatch.setattr(renderer, "_synchronize_and_verify_kicks", lambda a, b, *args, **kw: b)
+        monkeypatch.setattr(renderer.sf, "write", Mock())
+        render_transition_clip(spec, "unused.wav")
+        assert cuts == [round(240 / spec.bpm_b * sr)]
+
     @pytest.mark.parametrize("bpm_a,bpm_b,factor,rate", [
         (140.0, 71.0, 2.0, 140.0 / 142.0),
         (71.0, 140.0, 1.0, 71.0 / 70.0),

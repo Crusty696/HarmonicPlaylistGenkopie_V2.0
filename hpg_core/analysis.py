@@ -4694,13 +4694,13 @@ def _analyze_audio_path(
             f"Features: brightness={brightness}, vocal={vocal_instrumental}, dance={danceability}"
         )
 
-        
+
         # --- Advanced Audio Analysis (Phase 2) ---
         try:
             # Signal und Samplerate liegen vor; der Fingerabdruck kommt aus
             # dem Merkmalsfenster, nicht aus dem vollen Signal (D8).
             timbre_fp = generate_timbre_fingerprint(y_fenster, sr, cache_fenster)
-            
+
             updated_sections = []
             section_audio_windows = getattr(
                 structure, '_section_audio_windows', [(0.0, y, feature_cache)]
@@ -4709,7 +4709,7 @@ def _analyze_audio_path(
                 y_seg, section_cache, sample_range = _section_audio_slice(
                     sec_dict, section_audio_windows, sr, feature_cache,
                 )
-                
+
                 if len(y_seg) > sr:
                     b, m, h = analyze_frequency_bands(y_seg, sr)
                     percussive_ratio, spectral_flatness = analyze_rhythm_complexity(
@@ -4732,7 +4732,7 @@ def _analyze_audio_path(
                         sec_dict['bass_punch'] = sec_punch
                 updated_sections.append(sec_dict)
             section_dicts = updated_sections
-            
+
             avg_b, avg_m, avg_h = analyze_frequency_bands(y_fenster, sr, cache_fenster)
             track_pr, track_sf = analyze_rhythm_complexity(y_fenster, sr, cache_fenster)
 

@@ -363,7 +363,7 @@ class TestInitCache:
       row = cursor.fetchone()
     finally:
       conn.close()
-    
+
     assert row is not None
     assert row[0] == version
 
@@ -390,13 +390,13 @@ class TestInitCache:
       cursor = conn.cursor()
       cursor.execute("SELECT version FROM cache WHERE key = 'version' LIMIT 1")
       row = cursor.fetchone()
-      
+
       # check some_key is cleared (since we clear on version mismatch)
       cursor.execute("SELECT data FROM cache WHERE key='some_key'")
       cleared_row = cursor.fetchone()
     finally:
       conn.close()
-      
+
     assert row is not None
     assert row[0] == version
     assert cleared_row is None
@@ -429,7 +429,7 @@ class TestInitCache:
       row_data = cursor.fetchone()
     finally:
       conn.close()
-      
+
     assert row is not None
     assert row[0] == version
     assert row_data is not None

@@ -41,28 +41,28 @@ def extract_genre_from_filename(name):
             pattern = re.compile(rf"[\(_]{re.escape(alias)}[\)_]", re.IGNORECASE)
             if pattern.search(name):
                 return alias
-    
+
     # 2. Versuche Beatport Style: __(Genre)__
     m = re.search(r"__\(([^)]+)\)__", name)
     if m:
         return m.group(1)
-    
+
     # 3. Versuche einfache Klammern: (Genre), aber filtere Mix/Remix aus
     all_brackets = re.findall(r"\(([^)]+)\)", name)
     for g in all_brackets:
         if not any(x in g.lower() for x in ["mix", "remix", "edit", "original", "rework"]):
             return g
-            
+
     return "?"
 
 def genre_match(fname_genre, detected):
     """Prüft ob detected_genre zum Dateinamen-Genre passt."""
     if not detected or detected == "n/a" or fname_genre == "?":
         return False
-        
+
     d = detected.lower()
     f = fname_genre.lower().replace("_", " ").replace("-", " ")
-    
+
     # Check Aliases
     for canonical, aliases in GENRE_ALIASES.items():
         if detected == canonical:
@@ -70,15 +70,15 @@ def genre_match(fname_genre, detected):
                 a_clean = alias.lower().replace("-", " ")
                 if a_clean in f or f in a_clean:
                     return True
-                    
+
     # Direkte Übereinstimmung
     if d in f or f in d:
         return True
-        
+
     # Psytrance Sonderfälle
     if "psy" in f and "psy" in d:
         return True
-    
+
     return False
 
 # Argument Parsing
@@ -114,7 +114,7 @@ for i, t in enumerate(tracks, 1):
         print(f"{i:>3}  {'ERROR':>6}  {'---':<14}  {fname_genre:<25}  {'ERROR':<22}  {'---':>5}  {str(e)[:20]}")
         fehlgeschlagen.append((i, name, str(e)))
         continue
-        
+
     if not tr:
         print(f"{i:>3}  {'FAIL':>6}  {'---':<14}  {fname_genre:<25}  {'---':<22}  {'---':>5}  FAILED")
         fehlgeschlagen.append((i, name, "analyze_track lieferte kein Ergebnis"))
@@ -127,7 +127,7 @@ for i, t in enumerate(tracks, 1):
 
     # Genre-Check
     ok = genre_match(fname_genre, audio_genre)
-    
+
     if ok:
         status = "[OK] "
     elif fname_genre == "?":

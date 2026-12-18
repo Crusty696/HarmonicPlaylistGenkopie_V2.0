@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import Callable, Mapping
 
 from .transition_renderer import TransitionClipSpec, SUPPORTED_TRANSITION_TYPES
+from .rating_scale import OPTIONAL_NOTE_TEXT
 
 SOURCE_MANIFEST_NAME = "hearing_source_manifest.json"
 SOURCE_FORMAT = "hpg_hearing_source_refs"
@@ -350,7 +351,7 @@ def _single_metadata(root, specs, rt):
     if [r["clip"] for r in ratings] != refs or set(refs) != set(specs):
         raise SourceValidationError("Einzel-Referenzen sind nicht exakt 1:1")
     for row, rating, ref in zip(rows, ratings, refs):
-        if rating["bewertung"] not in ("", "1", "2", "3", "4", "5"):
+        if rating["bewertung"] not in OPTIONAL_NOTE_TEXT:
             raise SourceValidationError("Einzel-Bewertung liegt nicht in 1..5")
         for key in rt.ALLE_FAKTOREN:
             if not 0 <= _number(row, key) <= 1:
@@ -519,10 +520,10 @@ def _dramaturgy_metadata(root, specs, rt):
             or [r["variant_id"] for r in variant_ratings] != [v["variant_id"] for v in variants]):
         raise SourceValidationError("Dramaturgie-Bewertungsreferenzen stimmen nicht")
     for row in ratings:
-        if any(row[key] not in ("", "1", "2", "3", "4", "5") for key in ("track_note", "technik_note", "gesamt_note")) or row["gewaehlt"] not in ("", "0", "1"):
+        if any(row[key] not in OPTIONAL_NOTE_TEXT for key in ("track_note", "technik_note", "gesamt_note")) or row["gewaehlt"] not in ("", "0", "1"):
             raise SourceValidationError("Dramaturgie-Transitionbewertung ist ungueltig")
     for row in variant_ratings:
-        if any(row[key] not in ("", "1", "2", "3", "4", "5") for key in (
+        if any(row[key] not in OPTIONAL_NOTE_TEXT for key in (
             "dramaturgie_gesamt", "energieverlauf", "peak_platzierung", "kohaerenz"
         )):
             raise SourceValidationError("Dramaturgie-Variantenbewertung ist ungueltig")

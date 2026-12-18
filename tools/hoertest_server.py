@@ -31,10 +31,12 @@ import sys
 import tempfile
 import threading
 from dataclasses import fields
+
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+from hpg_core.rating_scale import NOTES, NOTE_TEXT as NOTEN_TEXT
 
 # Spalten von bewertung.csv — muessen zu rate_transitions.befehl_prepare und
 # verbinde_bewertungen passen, sonst findet `fit` die Noten nicht wieder.
@@ -43,7 +45,7 @@ BEWERTUNG_SPALTEN = ("pair_id", "clip", "bewertung")
 # Erlaubte Clip-Dateinamen: die von prepare vergebenen laufenden Nummern.
 CLIP_NAME = re.compile(r"^[0-9A-Za-z_-]{1,32}\.wav$")
 
-NOTEN = (1, 2, 3, 4, 5)
+NOTEN = NOTES
 
 # Blockgroesse beim Ausliefern der Clips. 25-MB-WAVs am Stueck in den Socket
 # zu schreiben blockiert den Thread bis zum Ende und bricht ab, sobald der
@@ -119,6 +121,8 @@ def merge_bewertungen(zeilen: list[dict], noten: dict) -> list[dict]:
         pair_id = str(zeile.get("pair_id", "")).strip()
         if pair_id in noten:
             wert = noten[pair_id]
+            if not _bewertungswert_gueltig(wert):
+                raise ValueError("Ungültige Hörnote")
             kopie["bewertung"] = "" if wert in (None, "") else str(int(wert))
         neu.append(kopie)
     return neu
@@ -356,8 +360,8 @@ def schreibe_csv(pfad: Path, spalten, zeilen) -> None:
 
 
 def _bewertungswert_gueltig(value: object) -> bool:
-    text = str(value or "").strip()
-    return text == "" or text in {"1", "2", "3", "4", "5"}
+    text = "" if value is None else str(value).strip()
+    return text == "" or text in NOTEN_TEXT
 
 
 def _sicherer_dramaturgie_clip(ordner: Path, relativer_pfad: object) -> Path:
@@ -403,7 +407,8 @@ def validiere_dramaturgie_satz(ordner: Path, *, pruefe_dateien: bool = True) -> 
     }
     if not isinstance(manifest, dict) or set(manifest) != top_keys:
         raise ValueError("Dramaturgie-Manifest hat kein exaktes Top-Level-Schema")
-    if manifest["format_version"] != DRAMATURGIE_MANIFEST_VERSION:
+    version = manifest["format_version"]
+    if type(version) is not int or version != DRAMATURGIE_MANIFEST_VERSION:
         raise ValueError("Dramaturgie-Manifestversion stimmt nicht")
     if manifest["contract"] != DRAMATURGIE_CONTRACT:
         raise ValueError("Dramaturgie-Vertrag stimmt nicht")
@@ -420,8 +425,9 @@ def validiere_dramaturgie_satz(ordner: Path, *, pruefe_dateien: bool = True) -> 
             raise ValueError("Dramaturgie-Bindung enthaelt keinen SHA-256")
     pool = manifest["ordered_pool_track_ids"]
     if (
-        not isinstance(pool, list) or len(pool) < 2 or len(pool) != len(set(pool))
+        not isinstance(pool, list) or len(pool) < 2
         or any(not isinstance(track_id, str) or re.fullmatch(r"[0-9a-f]{64}", track_id) is None for track_id in pool)
+        or len(pool) != len(set(pool))
     ):
         raise ValueError("Dramaturgie-Pool ist ungueltig")
     pool_hash = hashlib.sha256(json.dumps(
@@ -464,7 +470,11 @@ def validiere_dramaturgie_satz(ordner: Path, *, pruefe_dateien: bool = True) -> 
         if variante["pool_hash"] != manifest["pool_hash"]:
             raise ValueError("Varianten-Poolhash weicht ab")
         ordered = variante["ordered_track_ids"]
-        if not isinstance(ordered, list) or sorted(ordered) != sorted(pool):
+        if (
+            not isinstance(ordered, list) or len(ordered) != len(pool)
+            or not all(isinstance(track_id, str) for track_id in ordered)
+            or set(ordered) != set(pool)
+        ):
             raise ValueError("Varianten-Playlist ist keine Pool-Permutation")
         transitions = variante["transitions"]
         if not isinstance(transitions, list) or not transitions:
@@ -744,7 +754,7 @@ function zeichne() {
 
     const noten = document.createElement('div');
     noten.className = 'noten';
-    for (const n of [1,2,3,4,5]) {
+    for (const n of __NOTES__) {
       const b = document.createElement('button');
       b.textContent = n;
       if (String(z.bewertung) === String(n)) b.className = 'aktiv';
@@ -802,7 +812,7 @@ function markiere() {
 }
 
 document.addEventListener('keydown', e => {
-  if (e.key >= '1' && e.key <= '5' && sichtbar[aktuell]) {
+  if (__NOTES__.map(String).includes(e.key) && sichtbar[aktuell]) {
     setze(sichtbar[aktuell].pair_id, Number(e.key));
     e.preventDefault();
   } else if (e.key === 'ArrowDown') {
@@ -1019,7 +1029,7 @@ function zeichne() {
       reihe.dataset.dimension = feld;
       const titel = document.createElement('span'); titel.textContent = label; titel.className = 'meta';
       reihe.appendChild(titel);
-      for (const n of [1,2,3,4,5]) {
+      for (const n of __NOTES__) {
         const b = document.createElement('button'); b.textContent = n;
         if (String(c[feld]) === String(n)) b.className = 'aktiv';
         b.onclick = () => setzeNote(p.pair_id, c.clip_id, n, feld);
@@ -1101,7 +1111,7 @@ function wechsle(schritt) {
 document.addEventListener('keydown', e => {
   const p = paare[pi];
   if (!p) return;
-  if (!DREINOTEN && e.key >= '1' && e.key <= '5' && p.clips[aktuell]) {
+  if (!DREINOTEN && __NOTES__.map(String).includes(e.key) && p.clips[aktuell]) {
     setzeNote(p.pair_id, p.clips[aktuell].clip_id, Number(e.key)); e.preventDefault();
   } else if ((e.key === 'b' || e.key === 'B') && p.clips[aktuell]) {
     setzeBester(p.pair_id, p.clips[aktuell].clip_id); e.preventDefault();
@@ -1206,7 +1216,7 @@ let varianten=[],vi=0,spielIndex=-1;
 const dimensionen=[['dramaturgie_gesamt','Dramaturgie gesamt'],['energieverlauf','Energieverlauf'],['peak_platzierung','Peak-Platzierung'],['kohaerenz','Kohärenz']];
 const transitionDims=[['track_note','Track-Passung'],['technik_note','Technik'],['gesamt_note','Gesamt']];
 function esc(x){return String(x).replace(/[&<>\"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
-function notenZeile(label,wert,fn){let s='<div>'+esc(label)+'</div>';for(let n=1;n<=5;n++)s+=`<button class="${String(wert)===String(n)?'aktiv':''}" onclick="${fn}(${n})">${n}</button>`;return s;}
+function notenZeile(label,wert,fn){let s='<div>'+esc(label)+'</div>';for(const n of __NOTES__)s+=`<button class="${String(wert)===String(n)?'aktiv':''}" onclick="${fn}(${n})">${n}</button>`;return s;}
 function zeichne(){const v=varianten[vi];if(!v)return;history.replaceState(null,'','?variant='+(vi+1));document.getElementById('status').textContent=`Variante ${vi+1} von ${varianten.length}`;let html=`<section class="karte"><h2>${esc(v.strategy)} — ${esc(v.label)}</h2><div class="parameter">${esc(JSON.stringify(v.parameters,null,2))}</div><h3>Ganze Playlist bewerten</h3><div class="noten">`;for(const [d,l] of dimensionen)html+=notenZeile(l,v.ratings[d],`sequenzNote.bind(null,'${d}')`);html+='</div>';
 v.transitions.forEach((t,i)=>{html+=`<div class="transition"><b>Übergang ${i+1}</b> · Playlist-Kante ${t.index+1} · ${esc(t.transition_type)} · ${esc(t.overlap)} s Blende<audio id="audio-${i}" controls preload="metadata" src="${esc(t.clip)}"></audio><div class="noten">`;for(const [d,l] of transitionDims)html+=notenZeile(l,t[d],`transitionNote.bind(null,'${esc(t.transition_id)}','${d}')`);html+='</div></div>';});html+='</section>';document.getElementById('inhalt').innerHTML=html;}
 async function sende(url,payload){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!r.ok){alert(await r.text());return false}return true;}
@@ -1218,6 +1228,12 @@ function spieleNaechsten(){const v=varianten[vi];if(spielIndex<0||spielIndex>=v.
 async function laden(){varianten=await (await fetch('/daten-dramaturgie')).json();const q=Number(new URLSearchParams(location.search).get('variant')||1);vi=Math.max(0,Math.min(varianten.length-1,q-1));zeichne();}
 document.addEventListener('keydown',e=>{if(e.key==='PageDown')wechsel(1);if(e.key==='PageUp')wechsel(-1);});laden();
 </script></body></html>"""
+
+
+SEITE, SEITE_KANDIDATEN, SEITE_DRAMATURGIE = (
+    page.replace("__NOTES__", json.dumps(NOTES, separators=(",", ":")))
+    for page in (SEITE, SEITE_KANDIDATEN, SEITE_DRAMATURGIE)
+)
 
 
 class HoertestHandler(BaseHTTPRequestHandler):
@@ -1331,7 +1347,7 @@ class HoertestHandler(BaseHTTPRequestHandler):
                 noten = {
                     str(z.get("pair_id", "")).strip(): int(z["bewertung"])
                     for z in lies_csv(self._bewertung_pfad())
-                    if str(z.get("bewertung") or "").strip().isdigit()
+                    if str(z.get("bewertung") or "").strip() in NOTEN_TEXT
                 }
             except (OSError, csv.Error):
                 self._sende(500, "text/plain; charset=utf-8", b"CSV-Lesen fehlgeschlagen")

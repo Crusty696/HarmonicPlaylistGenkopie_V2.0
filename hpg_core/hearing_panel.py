@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
     QSlider,
 )
 from hpg_core.media_player import release_player_source
+from hpg_core.rating_scale import NOTES
 from hpg_core.theme import COLORS
 
 
@@ -42,7 +43,7 @@ class NoteScale(QWidget):
         )
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
-        for note in range(1, 6):
+        for note in NOTES:
             button = QPushButton(str(note))
             button.setCheckable(True)
             button.setToolTip("1 – geht gar nicht" if note == 1 else "5 – sehr gut" if note == 5 else str(note))

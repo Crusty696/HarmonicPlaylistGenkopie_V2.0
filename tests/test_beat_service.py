@@ -1,5 +1,4 @@
 """Beat/Cue-Lane-Vertrag mit synthetischem PCM und Modell-Doubles."""
-from contextlib import contextmanager
 import time
 
 import numpy as np

@@ -523,7 +523,7 @@ class DJRecommendation:
   # Advanced Audio Alignment
   bass_match_advice: str = ""
   rhythm_advice: str = ""
-  
+
   # Paarspezifische Mix-Punkte (ueberschreiben die gespeicherten Track-Werte)
   # -1.0 = nicht berechnet -> UI nutzt track.mix_out_point / track.mix_in_point
   adjusted_mix_out_a: float = -1.0   # Angepasster Mix-Out fuer Track A (Sekunden)
@@ -611,9 +611,9 @@ def generate_dj_recommendation(
   risk_notes = _assess_transition_risks(
     track_a, track_b, compat, adjusted_mix_out_a, adjusted_mix_in_b
   )
-  
+
   # Texture Similarity (Phase 3)
-  
+
   # Rhythm Advice
   pr_a = track_a.percussive_ratio
   pr_b = track_b.percussive_ratio
@@ -1523,10 +1523,10 @@ def _assess_transition_risks(
 
   out_sec_data = next((s for s in track_a.sections if _section_covers(s, point_a)), {})
   in_sec_data = next((s for s in track_b.sections if _section_covers(s, point_b)), {})
-  
+
   bass_a = out_sec_data.get('avg_bass', track_a.avg_bass)
   bass_b = in_sec_data.get('avg_bass', track_b.avg_bass)
-  
+
   # Audit-Fix 2026-07-17: unabhaengige Checks — der alte elif-Zweig war bei
   # bass_a > 60 unerreichbar (bass_b > 80 impliziert bass_b > 60)
   if bass_a > 60 and bass_b > 60:
@@ -1588,10 +1588,10 @@ def _calculate_texture_similarity(fp_a: list, fp_b: list) -> float:
     dot = np.dot(a, b)
     norm_a = np.linalg.norm(a)
     norm_b = np.linalg.norm(b)
-    
+
     if norm_a == 0 or norm_b == 0:
         return 0.0
-        
+
     sim = dot / (norm_a * norm_b)
     return float(sim)
 

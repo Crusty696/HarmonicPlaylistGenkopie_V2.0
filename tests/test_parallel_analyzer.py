@@ -100,7 +100,6 @@ class _LifecycleProcess:
 
 @pytest.mark.parametrize("unsafe", [False, "alive", "unknown", "replaced_root"])
 def test_owned_cache_cleanup_requires_reaped_workers_and_same_root(tmp_path, monkeypatch, caplog, unsafe):
-  from pathlib import Path
   from hpg_core import parallel_analyzer as pa
   events = []
   process = _LifecycleProcess(events, stubborn=unsafe == "alive", unknown=unsafe == "unknown")
@@ -331,6 +330,18 @@ def single_wav():
 # ============================================================
 # get_optimal_worker_count Tests
 # ============================================================
+
+def test_cancel_before_start_skips_all_services(monkeypatch):
+  from hpg_core import parallel_analyzer as pa
+
+  def forbidden(*args, **kwargs):
+    pytest.fail("Abgebrochener Lauf darf keinen Dienst starten")
+
+  monkeypatch.setattr(pa.cue_service, "CueServiceOwner", forbidden)
+  monkeypatch.setattr(pa, "_create_executor", forbidden)
+  with pytest.raises(InterruptedError):
+    ParallelAnalyzer(max_workers=1).analyze_files(["synthetic.wav"], cancel_callback=lambda: True)
+
 
 class TestOptimalWorkerCount:
   """Worker-Count Berechnung."""
@@ -910,26 +921,47 @@ class TestRecoveryExecutorReuse:
     assert created == [2, 1, 2, 1]
     assert result == []
 
+  def test_cancel_during_final_cleanup(self, monkeypatch):
+    from contextlib import contextmanager
+    from hpg_core import parallel_analyzer
+
+    closed = False
+
+    @contextmanager
+    def service(**kwargs):
+      nonlocal closed
+      yield None
+      closed = True
+
+    fake_pool = _make_fake_executor([], broken_main_pool=False)
+    monkeypatch.setattr(parallel_analyzer.cue_service, "CueServiceOwner", service)
+    monkeypatch.setattr(parallel_analyzer, "_create_executor", lambda workers, owner: fake_pool(workers))
+    monkeypatch.setattr(parallel_analyzer, "wait", lambda futures, **kw: (set(futures), set()))
+    with pytest.raises(InterruptedError):
+      ParallelAnalyzer(max_workers=1).analyze_files(["a.wav"], cancel_callback=lambda: closed)
+    assert closed
+
   def test_cancel_is_polled_inside_recovery(self, monkeypatch):
+    from contextlib import nullcontext
     from hpg_core import parallel_analyzer
 
     created = []
+    fake_pool = _make_fake_executor(created, broken_main_pool=True)
+    monkeypatch.setattr(parallel_analyzer.cue_service, "CueServiceOwner", lambda **kw: nullcontext())
     monkeypatch.setattr(
       parallel_analyzer,
-      "ProcessPoolExecutor",
-      _make_fake_executor(created, broken_main_pool=True),
+      "_create_executor",
+      lambda workers, owner: fake_pool(workers),
     )
     monkeypatch.setattr(
       parallel_analyzer,
       "wait",
       lambda futures, timeout=None, return_when=None: (set(futures), set()),
     )
-    cancel_states = iter([False, False, True])
-
     with pytest.raises(InterruptedError):
       ParallelAnalyzer(max_workers=2).analyze_files(
         [f"track-{i}.wav" for i in range(4)],
-        cancel_callback=lambda: next(cancel_states),
+        cancel_callback=lambda: created == [2, 1],
       )
 
     assert created == [2, 1]

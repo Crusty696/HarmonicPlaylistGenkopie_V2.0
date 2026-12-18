@@ -1146,6 +1146,81 @@ def test_rendere_kandidat_verwendet_den_strikten_beatgridvertrag(monkeypatch, tm
     assert spec.analysis_mode_a == spec.analysis_mode_b == "rekordbox_fast"
 
 
+def _phasen_spec_des_tools(monkeypatch, tmp_path, a, b):
+    from tools import rate_transitions as rt
+    gesehen = {}
+
+    def fake_render(spec, pfad):
+        gesehen["spec"] = spec
+        Path(pfad).write_bytes(b"RIFF")
+
+    monkeypatch.setattr(rt, "render_transition_clip", fake_render)
+    rt.rendere_kandidat(a, b, _pc(100.0, 60.0, 16, 0.8), "001", 1, tmp_path)
+    return gesehen["spec"]
+
+
+def _audio_track(name, grid_phase_method):
+    t = _ns_track(name)
+    t.beatgrid_source = "audio"
+    t.beatgrid_status = "verified"
+    t.downbeat_confidence = 0.8
+    t.grid_phase_method = grid_phase_method
+    return t
+
+
+def test_hoertest_spec_uebernimmt_das_phasenverfahren_des_tracks(monkeypatch, tmp_path):
+    a = _audio_track("a.mp3", "native_attack_v1")
+    b = _audio_track("b.mp3", "bass_fold")
+    spec = _phasen_spec_des_tools(monkeypatch, tmp_path, a, b)
+    assert spec.phase_method_a == "native_attack_v1"
+    assert spec.phase_method_b == "bass_fold"
+
+
+def test_hoertest_spec_phasenfelder_gleich_from_plan(monkeypatch, tmp_path):
+    from hpg_core.transition_spec import TransitionClipSpec
+    a = _audio_track("a.mp3", "native_attack_v1")
+    a.first_downbeat = 1.5
+    b = _ns_track("b.mp3")  # Rekordbox, verified, Taktposition bestaetigt
+    b.first_downbeat = 2.5
+    b.reference_bar_position_verified = True
+    b.grid_phase_method = "bass_fold"
+    tool = _phasen_spec_des_tools(monkeypatch, tmp_path, a, b)
+    plan = SimpleNamespace(
+        mix_out_a=100.0, mix_in_b=60.0, overlap=16 * 1.714,
+        transition_type=tool.transition_type, target_sr=tool.target_sr,
+        tempo_ratio=b.bpm / a.bpm, bass_swap_fraction=None,
+    )
+    app = TransitionClipSpec.from_plan(plan, a, b)
+    for feld in (
+        "first_downbeat_a", "first_downbeat_b",
+        "downbeat_reliable_a", "downbeat_reliable_b",
+        "bar_phase_reliable_a", "bar_phase_reliable_b",
+        "phase_method_a", "phase_method_b",
+    ):
+        assert getattr(tool, feld) == getattr(app, feld), feld
+    # Feste Sollwerte, bewusst je Seite verschieden: eine vertauschte Seite
+    # oder ein gemeinsamer Fehler faellt sonst nicht auf.
+    assert (tool.first_downbeat_a, tool.first_downbeat_b) == (1.5, 2.5)
+    assert (tool.downbeat_reliable_a, tool.downbeat_reliable_b) == (True, True)
+    assert (tool.bar_phase_reliable_a, tool.bar_phase_reliable_b) == (False, True)
+    assert (tool.phase_method_a, tool.phase_method_b) == ("native_attack_v1", "bass_fold")
+
+
+def test_hoertest_spec_rekordbox_ohne_bestaetigte_taktposition_ist_nicht_taktphasen_verlaesslich(
+    monkeypatch, tmp_path
+):
+    a, b = _ns_track("a.mp3"), _ns_track("b.mp3")
+    assert not getattr(a, "reference_bar_position_verified", False)
+    spec = _phasen_spec_des_tools(monkeypatch, tmp_path, a, b)
+    assert spec.downbeat_reliable_a is True and spec.downbeat_reliable_b is True
+    assert spec.bar_phase_reliable_a is False
+    assert spec.bar_phase_reliable_b is False
+    a.reference_bar_position_verified = True
+    b.reference_bar_position_verified = True
+    spec = _phasen_spec_des_tools(monkeypatch, tmp_path, a, b)
+    assert spec.bar_phase_reliable_a is True and spec.bar_phase_reliable_b is True
+
+
 from tools.rate_transitions import (
     _kennzahlen, _standardisiere_mit, auc, baue_candidate_preferences, bootstrap_paarvergleich,
     filtere_reine_kandidatenpaare, fit_paarvergleich, gewichte_aus_paarvergleich,
@@ -3687,3 +3762,36 @@ def test_prepare_dramaturgie_finale_pruefung_bleibt_fail_closed(monkeypatch, tmp
         rt.befehl_prepare_dramaturgie(args)
     assert not args.out.exists()
     assert list(tmp_path.glob(".satz.staging-*")) == []
+
+
+def test_historische_prognose_begrenzt_jede_dimension_vor_gewichtung(monkeypatch, tmp_path):
+    """Regressionsausgaben ausserhalb 1..5 werden je Note begrenzt, dann 25/35/40 gewichtet."""
+    profil = {
+        "features": ["groove"], "feature_mean": {"groove": 0.0}, "feature_std": {"groove": 1.0},
+        "models": {
+            "track_note": {"intercept": 9.0, "coefficients": {"groove": 0.0}},
+            "technik_note": {"intercept": -3.0, "coefficients": {"groove": 0.0}},
+            "gesamt_note": {"intercept": 3.0, "coefficients": {"groove": 0.0}},
+        },
+        "excluded_undirected_pairs": [], "historical_track_counts": [],
+    }
+    monkeypatch.setattr(rate_transitions, "lade_auswahlprofil", lambda _pfad: profil)
+    kandidat = {
+        "track_a": type("T", (), {"filePath": str(tmp_path / "a.wav")})(),
+        "track_b": type("T", (), {"filePath": str(tmp_path / "b.wav")})(),
+        "merkmale": {"groove": 0.5},
+    }
+    ergebnis, _bester = rate_transitions.wende_auswahlprofil_an([kandidat], tmp_path / "p.json")
+    # Begrenzt: 5, 1, 3 -> 2.8. Ohne Begrenzung waere es 2.4.
+    assert ergebnis[0]["historische_prognose"] == pytest.approx(2.8)
+    assert 1.0 <= ergebnis[0]["historische_prognose"] <= 5.0
+
+
+def test_notenskala_kommt_aus_rating_scale():
+    from hpg_core.rating_scale import NOTES
+    from tools import hoertest_server as hs
+    assert hs.NOTEN == NOTES == (1, 2, 3, 4, 5)
+    assert rate_transitions.NOTEN_TEXT == hs.NOTEN_TEXT == {"1", "2", "3", "4", "5"}
+    assert hs._bewertungswert_gueltig("") and hs._bewertungswert_gueltig(" 5 ")
+    assert not hs._bewertungswert_gueltig("0") and not hs._bewertungswert_gueltig("6")
+    assert not hs._bewertungswert_gueltig("4.5")

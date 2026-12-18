@@ -10,6 +10,29 @@ from hpg_core.ai_models import native_audio_reader as reader_module
 from tests.test_native_track_beats import snapshot
 
 
+def test_callback_setup_failure_releases_decoder_and_file(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    library = Mock()
+    source = Mock()
+    reader = SimpleNamespace(path="dummy.mp3")
+    monkeypatch.setattr(reader_module, "multiprocessing", Mock())
+    monkeypatch.setattr(reader_module, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(reader_module, "_verify_mpg123_binary", lambda _: None)
+    monkeypatch.setattr(reader_module, "_mpg123_library", lambda _: library)
+    monkeypatch.setattr(reader_module, "_WinMpg123File", lambda _: source)
+    ctypes = Mock(wraps=reader_module.ct)
+    ctypes.sizeof.return_value = 8
+    ctypes.CFUNCTYPE.side_effect = MemoryError("callback setup")
+    monkeypatch.setattr(reader_module, "ct", ctypes)
+    with pytest.raises(MemoryError, match="callback setup"):
+        NativeAudioReader._open_rekordbox_mpg123(reader)
+    source.close.assert_called_once_with()
+    library.mpg123_delete.assert_called_once_with(library.mpg123_new.return_value)
+    library.mpg123_close.assert_not_called()
+
+
 def test_mp3_with_worker_image_uses_standalone_decoder(tmp_path, monkeypatch):
     path = tmp_path / "track.MP3"
     path.touch()

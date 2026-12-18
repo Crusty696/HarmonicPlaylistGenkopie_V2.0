@@ -91,8 +91,7 @@ def frontmatter_value(text: str, key: str) -> str | None:
     # wie in `_frontmatter_teile`: zwei Leser mit zwei Regeln
     # liessen eine doppelt praefixierte Notiz hier durchgehen und erst achtzig
     # Zeilen spaeter mit "ohne lesbares Frontmatter" durchfallen.
-    if text.startswith("﻿"):
-        text = text[1:]
+    text = text.removeprefix("\ufeff")
     if not text.startswith("---\n"):
         return None
     end = text.find("\n---\n", 4)
@@ -149,8 +148,7 @@ def _frontmatter_teile(text: str) -> tuple[list[str], str] | None:
     # Genau EIN BOM abstreifen. `lstrip` entfernte beliebig viele, zurueck
     # geschrieben wird aber nur eines -- eine doppelt praefixierte Datei
     # verloere sonst still ein Zeichen.
-    if text.startswith("﻿"):
-        text = text[1:]
+    text = text.removeprefix("\ufeff")
     if not text.startswith("---\n"):
         return None
     ende = text.find("\n---\n", 4)

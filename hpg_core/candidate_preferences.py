@@ -21,6 +21,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from .caching import file_lock
+from .file_signature import file_signature as _dateisignatur
 from .genres import CANONICAL_GENRES
 
 logger = logging.getLogger(__name__)
@@ -54,17 +55,6 @@ def _lock_pfad(pfad: Path) -> Path:
 
 def _digest(daten: bytes) -> str:
     return sha256(daten).hexdigest()
-
-
-def _dateisignatur(pfad: Path) -> tuple:
-    try:
-        stat = pfad.stat()
-    except FileNotFoundError:
-        return (str(pfad.resolve()), False)
-    return (
-        str(pfad.resolve()), True, stat.st_size, stat.st_mtime_ns,
-        stat.st_ctime_ns, stat.st_ino,
-    )
 
 
 def _quell_signatur() -> tuple:

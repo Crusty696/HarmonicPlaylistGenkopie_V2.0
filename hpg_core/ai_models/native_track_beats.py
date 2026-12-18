@@ -71,6 +71,16 @@ def has_verified_grid(track):
         return False
 
 
+def _valid_coverage_range(interval, duration):
+    """Bound timestamps before converting to sample indices."""
+    return (
+        type(interval) is dict and set(interval) == {'start_s', 'end_s'}
+        and all(_finite_number(x) for x in interval.values())
+        and 0 <= interval['start_s'] < interval['end_s'] <= duration
+        and all(x == round(x * 44100) / 44100 for x in interval.values())
+    )
+
+
 def validate_snapshot(value, *, duration):
     if type(value) is not dict or value.get('status') not in ('ok', 'unavailable', 'disabled'):
         raise ValueError('Invalid native beat snapshot')
@@ -93,14 +103,16 @@ def validate_snapshot(value, *, duration):
                       'model_coverage_segments', 'requested_configuration'} != fields or value['reason'] is not None or value['contract'] != CONTRACT
             or value['executable_sha256'] != SHA256 or value['tensorflow_sha256'] != TF_SHA256
             or value['boundary_contract'] != BOUNDARY_CONTRACT
+            or type(value['model_id']) is not str
             or value['model_id'] not in MODEL_HASHES or value['model_hashes'] != MODEL_HASHES[value['model_id']]
             or value['sample_rate'] != 44100 or type(value['frames']) is not int
             or not 44100 <= value['frames'] <= MAX_NATIVE_BEAT_SECONDS * 44100
-            or abs(value['frames'] / 44100 - duration) >
-                convention_duration_tolerance(value['input_convention'])
             or value['musically_verified'] is not False
             or type(value['input_convention']) is not str
             or value['input_convention'] not in NATIVE_BEAT_INPUT_CONVENTIONS.values()
+            or not _finite_number(duration)
+            or abs(value['frames'] / 44100 - duration) >
+                convention_duration_tolerance(value['input_convention'])
             or type(value['source_identity']) is not list or len(value['source_identity']) != 5
             or any(type(v) is not int or v < 0 for v in value['source_identity'])
             or not _finite_number(value['bpm'])
@@ -127,10 +139,7 @@ def validate_snapshot(value, *, duration):
         raise ValueError('Native verification does not match selected model')
     validate_reader(value['reader'], value['frames'], duration, value['input_convention'])
     coverage = value['model_coverage']
-    if (type(coverage) is not dict or set(coverage) != {'start_s', 'end_s'}
-            or any(not _finite_number(x) for x in coverage.values())
-            or any(x != round(x * 44100) / 44100 for x in coverage.values())
-            or not 0 <= coverage['start_s'] < coverage['end_s'] <= duration
+    if (not _valid_coverage_range(coverage, duration)
             or (not value['selection']['chunked'] and coverage['end_s']-coverage['start_s'] > 60+1e-6)):
         raise ValueError('Invalid native model coverage')
     segments_required = (
@@ -149,11 +158,7 @@ def validate_snapshot(value, *, duration):
             raise ValueError('Invalid segmented model coverage')
         previous_start = -1.
         for segment in segments:
-            if (type(segment) is not dict or set(segment) != {'start_s', 'end_s'}
-                    or any(not _finite_number(x)
-                           for x in segment.values())
-                    or any(x != round(x * 44100) / 44100 for x in segment.values())
-                    or not 0 <= segment['start_s'] < segment['end_s'] <= duration
+            if (not _valid_coverage_range(segment, duration)
                     or segment['end_s'] - segment['start_s'] > 60 + 1e-6
                     or segment['start_s'] <= previous_start):
                 raise ValueError('Invalid segmented model coverage range')

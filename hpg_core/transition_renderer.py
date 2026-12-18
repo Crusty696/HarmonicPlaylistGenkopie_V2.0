@@ -95,9 +95,11 @@ class TransitionSourceError(RuntimeError):
     """Eine Quelldatei konnte für den Übergang nicht gelesen werden."""
 
 
-# ---------------------------------------------------------------------------
-# Daten-Klassen
-# ---------------------------------------------------------------------------
+def _source_grid_b(bar_sec_b, relation, output_grid_sec):
+    """Gemeinsames Taktraster auf der unveränderten Zeitachse von Deck B."""
+    if bar_sec_b <= 0:
+        return output_grid_sec
+    return bar_sec_b * (2.0 if relation == "double" else 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +240,9 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
     # beim Time-Stretch mit 1/rate; das Alignment konsumiert ihn per Cut.
     b_lead_frames = int(round(b_lead_sec / applied_stretch_rate * sr))
     # Ausgabe- und Quellraster getrennt halten: Stretch skaliert Zeiten mit 1/rate.
-    source_grid_b_sec = output_grid_sec * applied_stretch_rate
+    # Auch bei begrenztem oder ausgefallenem Stretch bleibt das Quellraster
+    # unverändert. Erst die ermittelte Phase wird in Ausgabezeit umgerechnet.
+    source_grid_b_sec = _source_grid_b(bar_sec_b, half_double, output_grid_sec)
     reference_phases = None
     if spec.bpm_a > 0 and len(seg_a) > pre_frames:
         try:

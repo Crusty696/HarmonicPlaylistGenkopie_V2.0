@@ -34,6 +34,34 @@ def test_mp3_reader_provenance_accepts_lossy_duration_and_unknown_pcm_depth(cont
     native.validate_snapshot(data, duration=48.2)
 
 
+@pytest.mark.parametrize("field,bad", [
+    ("model_id", []), ("input_convention", {}), ("duration", "48"),
+    ("duration", float("nan")), ("duration", 10 ** 400),
+])
+def test_invalid_identity_rejected_before_native_arithmetic(field, bad):
+    from hpg_core.models import Track
+
+    data = snapshot()
+    duration = bad if field == "duration" else 48.
+    if field != "duration":
+        data[field] = bad
+    record = caching.track_to_dict(Track("sample", "sample", duration=48., bpm=120.,
+                                         analysis_mode="librosa_full_or_tail"))
+    record.update(duration=duration, native_beat_analysis=data)
+    with pytest.raises(caching.CacheValidationError, match="duration|native beat identity"):
+        caching.validate_track_dict(record)
+    with pytest.raises(ValueError):
+        native.validate_snapshot(data, duration=duration)
+
+
+@pytest.mark.parametrize("end", [1e308, 49., 0., 1.000001])
+def test_model_coverage_rejects_invalid_end(end):
+    data = snapshot()
+    data["model_coverage"]["end_s"] = end
+    with pytest.raises(ValueError, match="model coverage"):
+        native.validate_snapshot(data, duration=48.)
+
+
 def snapshot(duration=48.):
     return dict(status='ok', reason=None, contract=native.CONTRACT,
         executable_sha256=native.SHA256, tensorflow_sha256=native.TF_SHA256,

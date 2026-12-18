@@ -1,6 +1,5 @@
 """Read-only workspace inventory: no music, DB, or user-state modifications."""
 import json
-from pathlib import Path
 import shutil
 import subprocess
 

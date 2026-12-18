@@ -3,10 +3,25 @@ import os
 import re
 import math
 from dataclasses import dataclass, field
+from numbers import Real
 
 from .config import METER, BPM_HALF_DOUBLE_ENABLED, MIX_POINT_UNSET
 
 SUPPORTED_PHRASE_UNITS = (8, 16, 32)
+
+
+def is_nonnegative_finite(value: object) -> bool:
+    """Zeit- und Tempowerte ohne Textumwandlung oder bool-als-int prüfen."""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return False
+    try:
+        return math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
+
+
+def is_valid_bpm(value: object) -> bool:
+    return is_nonnegative_finite(value) and value > 0
 
 
 def is_supported_phrase_unit(value: object) -> bool:

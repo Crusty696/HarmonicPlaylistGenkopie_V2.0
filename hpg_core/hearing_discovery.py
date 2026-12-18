@@ -13,6 +13,7 @@ from typing import Callable, Literal
 
 from tools import hoertest_launcher as launcher
 from . import hearing_sources as sources
+from .rating_scale import NOTE_TEXT
 
 
 @dataclass(frozen=True)
@@ -139,7 +140,7 @@ def _source_progress(directory: Path, manifest: dict) -> tuple[int, int, str]:
             raise ValueError("Source rating CSV is empty")
         for row in rows:
             note = (row.get("bewertung") or "").strip()
-            if note and note not in {"1", "2", "3", "4", "5"}:
+            if note and note not in NOTE_TEXT:
                 raise ValueError("Single source rating is outside 1..5")
         return sum(bool((row.get("bewertung") or "").strip()) for row in rows), len(rows), "Standard"
 
@@ -168,7 +169,7 @@ def _source_progress(directory: Path, manifest: dict) -> tuple[int, int, str]:
         if schema == "Standard-Kandidaten" and (row.get("gewaehlt") or "").strip() not in {"", "0", "1"}:
             raise ValueError("Candidate selection must be empty, 0, or 1")
         values = [(row.get(name) or "").strip() for name in notes]
-        if any(value and value not in {"1", "2", "3", "4", "5"} for value in values):
+        if any(value and value not in NOTE_TEXT for value in values):
             raise ValueError("Candidate source rating is outside 1..5")
         if schema == "Standard-Kandidaten" and (row.get("gewaehlt") or "").strip() == "1" and int(values[0] or "0") < 2:
             raise ValueError("A selected candidate must have a rating of at least 2")

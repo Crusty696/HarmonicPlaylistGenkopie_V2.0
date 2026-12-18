@@ -232,6 +232,41 @@ def test_insert_search_stops_at_the_total_time_limit(monkeypatch, tracks, verify
             original, 1, "insert", tracks.values(), verify_audio=verify_audio)
 
 
+def test_insert_cancel_during_result_build(monkeypatch, tracks):
+    original = make_set(*(tracks[name] for name in "ACB"))
+    cancelled = False
+
+    def build(**kwargs):
+        nonlocal cancelled
+        result = _build_generation_result(**kwargs)
+        cancelled = True
+        return result
+
+    monkeypatch.setattr(verified_playlist, "_build_generation_result", build)
+    with pytest.raises(InterruptedError):
+        verified_playlist.propose_transition_repair(
+            original, 1, "insert", tracks.values(), lambda: cancelled)
+
+
+def test_insert_time_limit_includes_bridge_ranking(monkeypatch, tracks):
+    from types import SimpleNamespace
+
+    original = make_set(*(tracks[name] for name in "ACB"))
+    now = 0.
+    score = verified_playlist.calculate_compatibility
+
+    def slow_score(*args, **kwargs):
+        nonlocal now
+        now += 2.
+        return score(*args, **kwargs)
+
+    monkeypatch.setattr(verified_playlist, "MAX_TOTAL_SEARCH_SECONDS", 1.)
+    monkeypatch.setattr(verified_playlist, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(verified_playlist, "calculate_compatibility", slow_score)
+    with pytest.raises(ValueError, match="Zeitlimit"):
+        verified_playlist.propose_transition_repair(original, 1, "insert", tracks.values())
+
+
 def test_insert_search_still_honours_user_cancel(tracks):
     original = make_set(*(tracks[name] for name in "ACB"))
     with pytest.raises(InterruptedError):

@@ -21,13 +21,13 @@ def validate_playlist_security(tracks: List[Track]) -> bool:
     if len(tracks) > SECURITY_MAX_PLAYLIST_SIZE:
         logger.error(f"Playlist too large: {len(tracks)} tracks exceeds limit of {SECURITY_MAX_PLAYLIST_SIZE}")
         return False
-        
+
     # Derselbe Einzeltrack-Vertrag gilt fuer Listen und fuer sanitize_playlist.
     for i, track in enumerate(tracks):
         if not validate_track_security(track):
             logger.warning(f"Track at index {i} failed security validation")
             return False
-                
+
     return True
 
 def sanitize_playlist(tracks: List[Track]) -> List[Track]:
@@ -42,7 +42,7 @@ def sanitize_playlist(tracks: List[Track]) -> List[Track]:
     """
     if not tracks:
         return []
-        
+
     # Filter out None entries, tracks with missing essential data,
     # and tracks that violate security limits (file size / duration)
     sanitized_tracks = []
@@ -55,12 +55,12 @@ def sanitize_playlist(tracks: List[Track]) -> List[Track]:
             continue
 
         sanitized_tracks.append(track)
-        
+
     # Apply size limit
     if len(sanitized_tracks) > SECURITY_MAX_PLAYLIST_SIZE:
         logger.warning(f"Playlist truncated from {len(sanitized_tracks)} to {SECURITY_MAX_PLAYLIST_SIZE} tracks")
         sanitized_tracks = sanitized_tracks[:SECURITY_MAX_PLAYLIST_SIZE]
-        
+
     return sanitized_tracks
 
 def validate_track_security(track: Track) -> bool:
@@ -77,7 +77,7 @@ def validate_track_security(track: Track) -> bool:
     if not hasattr(track, 'filePath') or not track.filePath:
         logger.error("Track missing filePath")
         return False
-        
+
     # Ein fehlender/nicht lesbarer Pfad darf nicht als sicher gelten: Der
     # Aufrufer koennte sonst eine nicht validierte Datei spaeter exportieren.
     try:
@@ -91,7 +91,7 @@ def validate_track_security(track: Track) -> bool:
     except OSError as e:
         logger.warning(f"Could not validate file for track {track.filePath}: {e}")
         return False
-        
+
     # Check duration if available (siehe Begruendung oben: NaN und negative
     # Werte muessen explizit raus, `if track.duration:` genuegt nicht)
     if hasattr(track, 'duration') and track.duration is not None:
@@ -103,5 +103,5 @@ def validate_track_security(track: Track) -> bool:
         if track.duration > SECURITY_MAX_TRACK_DURATION:
             logger.warning(f"Track {track.filePath} exceeds max duration: {track.duration}s")
             return False
-            
+
     return True

@@ -19,6 +19,10 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from hpg_core.rating_scale import NOTE_TEXT
+
 DEFAULT_PORT = 8767
 # Alte und aktuelle Kandidaten-Schemas einschließlich Clusterzuordnung.
 BEWERTUNG_SCHEMAS = {
@@ -112,12 +116,12 @@ def lese_fortschritt(ordner: Path) -> tuple[int, int, str]:
             # Dreinoten gelten erst mit allen drei Noten als abgeschlossen.
             noten = [(z.get(name) or "").strip() for name in
                      ("track_note", "technik_note", "gesamt_note")]
-            if any(note and note not in {"1", "2", "3", "4", "5"} for note in noten):
+            if any(note and note not in NOTE_TEXT for note in noten):
                 return 0, 0, "fehler"
             zeilen_fertig.append(all(noten))
         else:
             note = (z.get("note") or "").strip() or (z.get("bewertung") or "").strip()
-            if note and note not in {"1", "2", "3", "4", "5"}:
+            if note and note not in NOTE_TEXT:
                 return 0, 0, "fehler"
             zeilen_fertig.append(bool(note))
 
@@ -146,7 +150,7 @@ def lese_fortschritt(ordner: Path) -> tuple[int, int, str]:
             for z in zusatz:
                 noten = [(z.get(name) or "").strip() for name in
                          ("dramaturgie_gesamt", "energieverlauf", "peak_platzierung", "kohaerenz")]
-                if any(note and note not in {"1", "2", "3", "4", "5"} for note in noten):
+                if any(note and note not in NOTE_TEXT for note in noten):
                     return 0, 0, "fehler"
                 if all(noten):
                     bewertet += 1

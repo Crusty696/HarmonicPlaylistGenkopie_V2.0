@@ -21,6 +21,7 @@ import numpy as np
 import soundfile as sf
 
 from hpg_core import candidate_choices
+from hpg_core.rating_scale import NOTE_TEXT
 from hpg_core.app_metadata import APP_VERSION
 from hpg_core.caching import CACHE_VERSION
 from hpg_core.config import PAAR_BPM_MAX
@@ -402,6 +403,16 @@ def _load_manifest(path: Path, cache: Path | None = None, *, text: str | None = 
     return manifest
 
 
+def _candidate_index(pair_id: str, clip_id: str) -> int:
+    try:
+        index = int(clip_id.rpartition("_k")[2])
+    except ValueError as exc:
+        raise AuditError(f"Ungueltige clip_id: {clip_id}") from exc
+    if clip_id != f"{pair_id}_k{index}":
+        raise AuditError(f"Nichtkanonische ID-Kombination: {pair_id!r}/{clip_id!r}")
+    return index
+
+
 def _parse_set(set_dir: Path, cache: Path | None = None, *, source_session=None) -> tuple[list[dict], dict[str, dict], dict, dict]:
     root_names = {path.name for path in set_dir.iterdir()}
     if source_session is not None:
@@ -458,12 +469,7 @@ def _parse_set(set_dir: Path, cache: Path | None = None, *, source_session=None)
             raise AuditError(f"IDs duerfen keinen Rand-Leerraum enthalten: {pair_id!r}/{clip_id!r}")
         if pair_id not in pair_ids:
             raise AuditError(f"Ungueltige ID-Kombination: {pair_id!r}/{clip_id!r}")
-        try:
-            index = int(clip_id.rsplit("_k", 1)[1])
-        except ValueError as exc:
-            raise AuditError(f"Ungueltige clip_id: {clip_id}") from exc
-        if clip_id != f"{pair_id}_k{index}":
-            raise AuditError(f"Nichtkanonische ID-Kombination: {pair_id!r}/{clip_id!r}")
+        index = _candidate_index(pair_id, clip_id)
         if clip_id in by_id:
             raise AuditError(f"Doppelte clip_id in merkmale.csv: {clip_id}")
         tracks = (_track_key(row["track_a"]), _track_key(row["track_b"]))
@@ -535,7 +541,7 @@ def _parse_set(set_dir: Path, cache: Path | None = None, *, source_session=None)
         )
         for feld in notenfelder:
             note = str(row.get(feld, "")).strip()
-            if note and note not in {"1", "2", "3", "4", "5"}:
+            if note and note not in NOTE_TEXT:
                 raise AuditError(f"bewertung.csv: {feld} fuer {cid} ist ungueltig")
         if str(row.get("gewaehlt", "")).strip() not in {"", "0", "1"}:
             raise AuditError(f"bewertung.csv: gewaehlt fuer {cid} ist ungueltig")

@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from PyQt6.QtGui import QCloseEvent
-from PyQt6.QtWidgets import QLabel, QMessageBox, QProgressBar
+from PyQt6.QtWidgets import QLabel, QProgressBar
 
 import main
 

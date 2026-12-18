@@ -92,6 +92,22 @@ def test_rate_transitions_transition_ratings_as_candidate_rows_uses_re(tmp_path)
     assert len(rating_rows) == 1
     assert counts["complete_candidate_sets"] == 1
 
+    # Die App bindet ihre Einträge an den gesamten Quellinhalt.
+    from hpg_core.transition_index import rated_candidate_count
+    document = json.loads(ratings_path.read_text(encoding="utf-8"))
+    record = document["ratings"].pop("r1")
+    source = record["source"]
+    canonical = json.dumps(source, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"), allow_nan=False).encode("utf-8")
+    key = "transition:" + hashlib.sha256(canonical).hexdigest()
+    document["ratings"][key] = record
+    for expected in (1, 0):
+        ratings_path.write_text(json.dumps(document), encoding="utf-8")
+        rows, notes, stats = transition_ratings_as_candidate_rows(ratings_path)
+        assert len(rows) == len(notes) == stats["complete_candidate_sets"] == expected
+        assert rated_candidate_count(document["ratings"], set_id, candidates) == expected
+        source["preview_sha256"] = "b" * 64
+
 
 def test_build_bat_does_not_link_rejected_python_3120():
     content = (ROOT / "build.bat").read_text(encoding="utf-8")

@@ -114,9 +114,9 @@ def extract_metadata(file_path: str) -> tuple[str, str, str]:
         parsed_artist, parsed_title = parse_filename_for_metadata(file_path)
 
         if not artist or artist == "Unknown":
-            artist = parsed_artist if parsed_artist else "Unknown"
+            artist = parsed_artist or "Unknown"
         if not title or title == "Unknown":
-            title = parsed_title if parsed_title else os.path.basename(file_path)
+            title = parsed_title or os.path.basename(file_path)
 
     if not genre:
         genre = "Unknown"

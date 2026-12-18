@@ -7,10 +7,11 @@ Aufruf:
 (--json-tracks liest die Track-Dicts aus der Ausgabe von tools/kandidaten_messen.py,
  weil analyze_track dort direkt laeuft und nichts in den Cache schreibt.)
 """
-import argparse, itertools, json, os, sqlite3, statistics, sys
+import argparse, itertools, json, os, statistics, sys
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from tools.measurement_tracks import load_tracks as _lade_tracks
 
 from hpg_core.config import PAAR_BPM_MAX
 from hpg_core.models import effective_bpm_diff
@@ -32,24 +33,6 @@ def zusammenfassung(ergebnisse: list[dict]) -> dict:
         "rang1_score_median": med([e["rang1_score"] for e in mit if e.get("rang1_score") is not None]),
         "blenden": dict(Counter(b for e in mit for b in e.get("blenden", []))),
     }
-
-
-def _lade_tracks() -> list:
-    from hpg_core import caching
-    pfad = caching.CACHE_FILE
-    if not os.path.exists(pfad):
-        print(f"Cache-Datei nicht gefunden: {pfad}", file=sys.stderr)
-        return []
-    tracks = []
-    conn = sqlite3.connect(pfad)
-    try:
-        for (row,) in conn.execute("SELECT data FROM cache WHERE key <> 'version'"):
-            tracks.append(caching.dict_to_track(json.loads(row)))
-    except sqlite3.OperationalError as exc:
-        print(f"Cache nicht lesbar: {exc}", file=sys.stderr)
-    finally:
-        conn.close()
-    return tracks
 
 
 def _lade_tracks_json(pfad: str) -> list:

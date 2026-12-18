@@ -11,13 +11,13 @@ Score-Median. Mit --ohne-kandidaten wird der Kandidatenpfad abgeschaltet
 import argparse
 import json
 import os
-import sqlite3
 import statistics
 import sys
 import time
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from tools.measurement_tracks import load_tracks as _lade_tracks
 
 from hpg_core.models import QUANTIZE_TOLERANCE_SEC
 
@@ -83,24 +83,6 @@ def zusammenfassung(recs: list, tracks: list, dauer: dict) -> dict:
         "score_median": _med([r.compatibility_score for r in recs]),
         "dauer": dict(dauer),
     }
-
-
-def _lade_tracks():
-    from hpg_core import caching
-    pfad = caching.CACHE_FILE
-    if not os.path.exists(pfad):
-        print(f"Cache-Datei nicht gefunden: {pfad}", file=sys.stderr)
-        return []
-    tracks = []
-    conn = sqlite3.connect(pfad)
-    try:
-        for (row,) in conn.execute("SELECT data FROM cache WHERE key <> 'version'"):
-            tracks.append(caching.dict_to_track(json.loads(row)))
-    except sqlite3.OperationalError as exc:
-        print(f"Cache nicht lesbar: {exc}", file=sys.stderr)
-    finally:
-        conn.close()
-    return tracks
 
 
 def messe(tracks: list, strategie: str, bpm: float, ohne_kandidaten: bool = False) -> dict:

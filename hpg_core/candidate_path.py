@@ -1,11 +1,14 @@
 """Konsistente Kandidatenkette ohne Abhängigkeit von GUI oder Strategien."""
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Optional
-from .models import Track, seconds_per_bar, QUANTIZE_TOLERANCE_SEC
+from typing import TYPE_CHECKING, Optional
+from .config import MAX_TRANSITION_OVERLAP_SECONDS
+from .models import Track, seconds_per_bar, QUANTIZE_TOLERANCE_SEC, is_nonnegative_finite, is_valid_bpm
 from .dj_brain import effective_track_phrase_unit
 from .playlist_results import TrackOccurrence
 
+if TYPE_CHECKING:
+    from .pair_candidates import CandidateSnapshot
 
 
 def _check_cancel(cancel_check) -> None:
@@ -39,6 +42,13 @@ def _snapshot_flag(snapshot: "CandidateSnapshot", name: str, default=False):
     return dict(snapshot.flags).get(name, default)
 
 
+def _middle_window_fits(middle, entry, blend_end, exit_time):
+    """Der nächste Ausstieg braucht zwei Phrasen und eine beendete Blende."""
+    grid = seconds_per_bar(middle.bpm) * effective_track_phrase_unit(middle)
+    return (exit_time >= entry + 2.0 * grid - QUANTIZE_TOLERANCE_SEC
+            and exit_time >= blend_end - 1e-9)
+
+
 def _incoming_end(previous, middle, source_bpm):
     """Ende der ersten Blende auf der unveränderten Zeitachse von Deck B."""
     from .pair_candidates import _renderer_source_b_rate
@@ -50,12 +60,14 @@ def _candidate_link_consistent(
     previous: "CandidateSnapshot", current: "CandidateSnapshot", middle: Track,
     source_bpm=None,
 ) -> bool:
-    grid = seconds_per_bar(middle.bpm) * effective_track_phrase_unit(middle)
-    return (
-        current.t_out >= previous.t_in + 2.0 * grid - QUANTIZE_TOLERANCE_SEC
-        and current.t_out >= _incoming_end(
-            previous, middle, middle.bpm if source_bpm is None else source_bpm
-        ) - 1e-9
+    if source_bpm is None:
+        source_bpm = middle.bpm
+    if (not is_valid_bpm(middle.bpm) or not is_valid_bpm(source_bpm)
+            or not all(map(is_nonnegative_finite, (previous.t_in, previous.overlap_sec, current.t_out)))
+            or not 0 < previous.overlap_sec <= MAX_TRANSITION_OVERLAP_SECONDS):
+        return False
+    return _middle_window_fits(
+        middle, previous.t_in, _incoming_end(previous, middle, source_bpm), current.t_out
     )
 
 

@@ -121,6 +121,21 @@ def test_dramaturgie_satz_bindet_manifest_clips_und_beide_bewertungen(tmp_path):
     validiere_dramaturgie_satz(tmp_path)
 
 
+@pytest.mark.parametrize(("field", "value", "message"), [
+  ("format_version", True, "Manifestversion"),
+  ("format_version", 1.0, "Manifestversion"),
+  ("ordered_pool_track_ids", [{}, []], "Pool"),
+  ("ordered_track_ids", ["a", {}], "Permutation"),
+])
+def test_dramaturgie_manifest_meldet_typfehler(tmp_path, field, value, message):
+  manifest = _dramaturgie_satz(tmp_path)
+  target = manifest["variants"][0] if field == "ordered_track_ids" else manifest
+  target[field] = value
+  (tmp_path / "dramaturgie_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+  with pytest.raises(ValueError, match=message):
+    validiere_dramaturgie_satz(tmp_path)
+
+
 def test_dramaturgie_manifest_verwirft_doppelte_json_schluessel(tmp_path):
   _dramaturgie_satz(tmp_path)
   manifest_path = tmp_path / "dramaturgie_manifest.json"

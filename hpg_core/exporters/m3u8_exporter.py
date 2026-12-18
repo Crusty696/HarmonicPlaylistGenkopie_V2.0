@@ -65,7 +65,7 @@ class M3U8Exporter(BaseExporter):
             IOError: If file cannot be written
         """
         # Validate playlist
-        self._validate_playlist(playlist)
+        self._validate_export(playlist, output_path)
 
         errors: List[str] = []
         tracks_written = 0
@@ -128,6 +128,8 @@ class M3U8Exporter(BaseExporter):
                             pass
                         else:
                             normalized_path = normalized_path.replace("\\", "/")
+                        if normalized_path.startswith("#"):
+                            normalized_path = "./" + normalized_path
                         f.write(f"{normalized_path}\n\n")
                         tracks_written += 1
                 if tracks_written == 0:

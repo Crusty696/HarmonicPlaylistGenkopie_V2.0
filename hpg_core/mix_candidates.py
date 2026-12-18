@@ -372,7 +372,7 @@ def collect_candidate_times(*, seite_grid: list[float], sections: list[dict], ph
             if cue_scores:
                 # Kollidierende Phrase-Ursprünge bleiben neutral, auch wenn nur
                 # einer einen Score besitzt. Dieselbe Quantisierung wie oben.
-                score_phrases = phrases if phrases else (native_phrases or [])
+                score_phrases = phrases or native_phrases or []
                 score_schema = 'pssi_phrase' if phrases else 'native_phrase'
                 origins = {}
                 for index, phrase in enumerate(score_phrases):

@@ -9,6 +9,9 @@ from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayo
 from .media_player import release_player_source
 from .hearing_sources import strict_json_bytes
 from tools.hoertest_server import (
+    BEWERTUNG_DREINOTEN_CLUSTER_SPALTEN,
+    BEWERTUNG_DREINOTEN_SPALTEN,
+    BEWERTUNG_KANDIDATEN_CLUSTER_SPALTEN,
     BEWERTUNG_KANDIDATEN_SPALTEN,
     bewertungsschema,
     lies_csv,
@@ -105,7 +108,10 @@ def load_candidate_preview(folder):
     for metadata_path in (ratings_path, features_path, order_path):
         if metadata_path.resolve(strict=True).parent != resolved_root:
             raise ValueError("Metadaten-Datei liegt ausserhalb des Satzes")
-    if bewertungsschema(ratings_path) != BEWERTUNG_KANDIDATEN_SPALTEN:
+    if bewertungsschema(ratings_path) not in (
+        BEWERTUNG_KANDIDATEN_SPALTEN, BEWERTUNG_KANDIDATEN_CLUSTER_SPALTEN,
+        BEWERTUNG_DREINOTEN_SPALTEN, BEWERTUNG_DREINOTEN_CLUSTER_SPALTEN,
+    ):
         raise ValueError("Kein Kandidatensatz mit erwarteter Bewertungsspaltenfolge")
     ratings = lies_csv(ratings_path)
     features = lies_csv(features_path)

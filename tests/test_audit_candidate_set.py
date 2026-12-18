@@ -692,6 +692,16 @@ def test_clip_pfad_darf_nicht_ausbrechen(candidate_set):
         audit._parse_set(set_dir)
 
 
+@pytest.mark.parametrize("clip_id", ["001", "001_k", "001_k01", "002_k1"])
+def test_candidate_index_rejects_invalid_ids(clip_id):
+    with pytest.raises(audit.AuditError):
+        audit._candidate_index("001", clip_id)
+
+
+def test_candidate_index_accepts_multiple_digits():
+    assert audit._candidate_index("001", "001_k12") == 12
+
+
 @pytest.mark.parametrize("bad_id", ["001_k01", "001_k+1", "001_k1 "])
 def test_clip_id_muss_exakt_kanonisch_sein(candidate_set, bad_id):
     set_dir, _, merkmale, _ = candidate_set

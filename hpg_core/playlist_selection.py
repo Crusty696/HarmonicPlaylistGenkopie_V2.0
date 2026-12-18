@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import json
-import math
 import os
 from pathlib import Path
 import random
@@ -17,6 +16,7 @@ import time
 
 from .caching import file_lock
 from .genres import resolve_track_genre
+from .models import is_valid_bpm
 
 HISTORY_VERSION = 1
 MAX_PLAYLIST_LENGTH = 1000
@@ -54,11 +54,7 @@ def _eligible_unique(tracks: Sequence[object]) -> list[object]:
     result = []
     seen = set()
     for track in tracks:
-        try:
-            bpm = float(getattr(track, "bpm", None))
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(bpm) or bpm <= 0:
+        if not is_valid_bpm(getattr(track, "bpm", None)):
             continue
         identity = _track_id(track)
         if identity in seen:

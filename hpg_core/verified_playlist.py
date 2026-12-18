@@ -12,8 +12,11 @@ from types import SimpleNamespace
 import numpy as np
 import soundfile as sf
 
-from .candidate_path import _candidate_link_consistent, _check_cancel
-from .config import SECURITY_MAX_PLAYLIST_SIZE
+from .candidate_path import (
+    _candidate_link_consistent, _check_cancel, _middle_window_fits,
+)
+from .config import MAX_TRANSITION_OVERLAP_SECONDS, SECURITY_MAX_PLAYLIST_SIZE
+from .models import QUANTIZE_TOLERANCE_SEC, is_nonnegative_finite, is_valid_bpm
 from .playlist import _build_generation_result, _rank_fixed_boundaries, calculate_compatibility
 from .playlist_results import TrackOccurrence, TransitionPlan
 from .playlist_selection import _eligible_unique, transition_history_key
@@ -85,22 +88,47 @@ def _latest_usable_exit(track, cancel_check):
     return float('-inf')
 
 
-def weak_transition_count(result):
-    """Zaehlt ungeplante, fehlende oder zu schwache Uebergaenge eines Sets."""
+def _source_b_rate(a, b):
     from .pair_candidates import _renderer_source_b_rate
     from .transition_renderer import _half_double_relation
+    relation = _half_double_relation(a.bpm, b.bpm) or "direct"
+    return _renderer_source_b_rate(a.bpm, b.bpm, relation)
+
+
+def _source_end_b(plan, a, b):
+    """Ende auf B bei gültigen Quellfenstern. Dauer 0 bedeutet unbekannt."""
+    values = (plan.mix_out_a, plan.mix_in_b, plan.overlap, a.duration, b.duration)
+    if not is_valid_bpm(a.bpm) or not is_valid_bpm(b.bpm) or not all(map(is_nonnegative_finite, values)):
+        return None
+    if not 0 < plan.overlap <= MAX_TRANSITION_OVERLAP_SECONDS:
+        return None
+    end_a = plan.mix_out_a + plan.overlap
+    end_b = plan.mix_in_b + plan.overlap * _source_b_rate(a, b)
+    if a.duration and end_a > a.duration + QUANTIZE_TOLERANCE_SEC:
+        return None
+    if b.duration and end_b > b.duration + QUANTIZE_TOLERANCE_SEC:
+        return None
+    return end_b
+
+
+def weak_transition_count(result):
+    """Zaehlt ungeplante, fehlende oder zu schwache Uebergaenge eines Sets."""
     expected = max(0, len(result.tracks) - 1)
     good = 0
+    incoming = None
     for index, rec in enumerate(result.recommendations[:expected]):
+        previous, incoming = incoming, None
+        if isinstance(rec.plan, TransitionPlan):
+            end_b = _source_end_b(rec.plan, result.tracks[index], result.tracks[index + 1])
+            if end_b is None:
+                continue
+            incoming = rec.plan.mix_in_b, end_b
+            if previous is not None and not _middle_window_fits(
+                result.tracks[index], *previous, rec.plan.mix_out_a
+            ):
+                continue
         if rec.plan is None or not rec.compatibility_score >= MIN_PASSEND_PERCENT:
             continue
-        previous = result.recommendations[index - 1].plan if index else None
-        if isinstance(previous, TransitionPlan) and isinstance(rec.plan, TransitionPlan):
-            a, b = result.tracks[index - 1:index + 1]
-            relation = _half_double_relation(a.bpm, b.bpm) or "direct"
-            rate = _renderer_source_b_rate(a.bpm, b.bpm, relation)
-            if rec.plan.mix_out_a < previous.mix_in_b + previous.overlap * rate - 1e-9:
-                continue
         good += 1
     return max(expected, len(result.recommendations)) - good
 
@@ -162,6 +190,8 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
     if action not in {"insert", "reorder", "replace"}:
         raise ValueError("Unbekannte Reparaturaktion.")
     _check_cancel(cancel_check)
+    if action == "insert":
+        deadline = time.monotonic() + MAX_TOTAL_SEARCH_SECONDS
     context = base.scoring_context_dict()
     choices = base.candidate_choice_snapshot_dict()
     prefix = base.occurrences[:index + 1]
@@ -222,19 +252,26 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
                 bpm_tolerance=base.bpm_tolerance, context=context, choice_snapshot=choices,
                 cancel_check=cancel_check, ranked_boundaries=(tuple(snapshots), tuple(maps), saved),
             )
+            _check_cancel(cancel_check)
             if any(proposed.recommendations[i].plan is None
                    or proposed.recommendations[i].compatibility_score < MIN_PASSEND_PERCENT for i in required):
                 return None
             if any(proposed.boundaries[i].selected is None for i, previous in pinned.items()
                    if previous is not None):
                 return None
-            if audible is None:
-                return proposed
-            failed = next((i for i in sorted(required) if not audible(
-                proposed.recommendations[i].plan, sequence[i].track, sequence[i + 1].track)), None)
+            failed = None
+            for i in sorted(required):
+                plan = proposed.recommendations[i].plan
+                first, second = sequence[i].track, sequence[i + 1].track
+                if _source_end_b(plan, first, second) is None or (
+                    audible is not None and not audible(plan, first, second)
+                ):
+                    failed = i
+                    break
             if failed is None:
+                _check_cancel(cancel_check)
                 return proposed
-            # Nicht renderbaren Kandidaten verwerfen und den naechsten desselben Paars versuchen.
+            # Den nächsten Kandidaten desselben Paars versuchen.
             selected = proposed.boundaries[failed].selected
             remaining = tuple(c for c in snapshots[failed] if c.key != selected.key)
             if not remaining or len(remaining) == len(snapshots[failed]):
@@ -248,14 +285,7 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
         pinned.update({i + 1: boundary.selected
                        for i, boundary in enumerate(base.boundaries) if i > index})
         anchor, following = prefix[-1].track, suffix[0].track
-        bridges = sorted(extras, key=lambda item: (
-            -min(calculate_compatibility(anchor, item, base.bpm_tolerance, **context),
-                 calculate_compatibility(item, following, base.bpm_tolerance, **context)),
-            item.track_id,
-        ))
-        # Wie bei der Kettensuche gilt ein Gesamtzeitlimit; build() und Renderer pruefen es mit.
         external_cancel = cancel_check
-        deadline = time.monotonic() + MAX_TOTAL_SEARCH_SECONDS
         checked = 0
 
         def cancel_check():
@@ -263,9 +293,17 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
                 return True
             if time.monotonic() >= deadline:
                 raise ValueError(f"Zeitlimit der Suche nach einem Zusatztitel erreicht: "
-                                 f"{checked} von {len(bridges)} Titeln geprüft.")
+                                 f"{checked} von {len(extras)} Titeln geprüft.")
             return False
 
+        def bridge_priority(item):
+            _check_cancel(cancel_check)
+            score = min(calculate_compatibility(anchor, item, base.bpm_tolerance, **context),
+                        calculate_compatibility(item, following, base.bpm_tolerance, **context))
+            return -score, item.track_id
+
+        bridges = sorted(extras, key=bridge_priority)
+        _check_cancel(cancel_check)
         with TemporaryDirectory(prefix="hpg-repair-") as directory, _render_session(verify_audio, cancel_check) as render_clip:
             clip = Path(directory) / "transition.wav"
 
@@ -303,11 +341,12 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                           *, mode="Harmonic Flow", render_audio=True, preferred=(),
                           start_track=None, incoming_candidate=None, transition_history=None,
                           last_order=(), incoming_bpm=None):
-    pool = _eligible_unique(tracks)
+    _check_cancel(cancel_check)
     if start_track is not None:
         # An anchored repair may start from an existing set with repeated titles.
-        eligible = {track.track_id for track in pool}
-        pool = [track for track in tracks if track.track_id in eligible]
+        pool = [track for track in tracks if is_valid_bpm(getattr(track, "bpm", None))]
+    else:
+        pool = _eligible_unique(tracks)
     if len(pool) < length:
         raise ValueError(f"{len(pool)} analysierte Titel für {length} Plätze verfügbar.")
     run_id = uuid4().hex
@@ -448,6 +487,8 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     recommendation = result([a,b],[c], include_dj_notes=False).recommendations[0]
                     plan = recommendation.plan
                     ok = plan is not None and recommendation.compatibility_score >= MIN_PASSEND_PERCENT
+                    if ok and isinstance(plan, TransitionPlan):
+                        ok = _source_end_b(plan, pool[a], pool[b]) is not None
                     if ok and render_audio and not _renders_audibly(render_once, clip, plan, pool[a], pool[b]):
                         verified[key] = audio_rejected
                     else:
@@ -465,6 +506,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     # Während der Prüfung des Kindpfads ruhte dieser Iterator.
                     slice_start = time.monotonic()
 
+    _check_cancel(cancel_check)
     with TemporaryDirectory(prefix="hpg-verified-") as directory, _render_session(render_audio, cancel_check) as render_clip:
         render_once = _skip_dead_deck_a_windows(render_clip)
         clip = Path(directory)/"transition.wav"
@@ -498,6 +540,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     display.update(pool[i] for i in path)
                 if len(path) == length:
                     final = result(path, edges)
+                    _check_cancel(cancel_check)
                     if final.path_stats.planned != length-1 or not transitions_fit(final):
                         raise RuntimeError("Geprüfte Übergangskette konnte nicht publiziert werden.")
                     logging.getLogger(__name__).info(
@@ -549,5 +592,6 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
     if selected is not None:
         if display:
             display.update(selected.tracks)
+        _check_cancel(cancel_check)
         return selected
     raise ValueError(f"Keine vollständig geprüfte Kette mit {length} Titeln gefunden. Längste Kette: {best}.")

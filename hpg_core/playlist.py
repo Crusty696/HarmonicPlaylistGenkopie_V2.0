@@ -62,6 +62,7 @@ from .dj_brain import (
 
 if TYPE_CHECKING:
     from .dj_brain import DJRecommendation
+    from .pair_candidates import CandidateSnapshot
 from .config import (
     GENRE_WEIGHT_WITH_DJ_BRAIN,
     GENRE_WEIGHT_WITHOUT_DJ_BRAIN,
@@ -2729,7 +2730,7 @@ def _refine_order_with_chain(occurrences, mode, bpm_tolerance, context,
         high = True
         for item in trial[1:]:
             _check_cancel(cancel_check)
-            side = upper if high and upper else (lower if lower else upper)
+            side = upper if high and upper else (lower or upper)
             index = next((i for i, candidate in enumerate(side[:max(1, ENERGY_WAVE_FENSTER)])
                           if candidate.occurrence_id == item.occurrence_id), None)
             if index is None:

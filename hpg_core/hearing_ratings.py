@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from hpg_core.rating_scale import NOTE_TEXT
 
 TRANSITION_RATINGS_FORMAT = "hpg_transition_ratings_v1"
 TRANSITION_RATINGS_KEYS = {"format", "ratings"}
@@ -80,7 +81,7 @@ def _rows(root):
         if not pid or pid != pid.strip() or not cid or cid != cid.strip() or cid in ids:
             raise RatingError("Paar- oder Clip-ID fehlt oder ist doppelt")
         ids.add(cid)
-        if any(row[d] not in ("", "1", "2", "3", "4", "5") for d in dimensions):
+        if any(row[d] != "" and row[d] not in NOTE_TEXT for d in dimensions):
             raise RatingError("Bestehende Note ungueltig")
         if mode != "einzel" and row["gewaehlt"] not in ("", "0", "1"):
             raise RatingError("Gewinnerwert ungueltig")
@@ -108,7 +109,7 @@ def _manifest(root, source_session=None):
         for row in rows:
             if set(row) != set(hs.DRAMATURGIE_BEWERTUNG_SPALTEN) or any(v is None for v in row.values()):
                 raise RatingError("Dramaturgie-Bewertungszeile hat falsche Spalten")
-            if any(row[d] not in ("", "1", "2", "3", "4", "5") for d in hs.DRAMATURGIE_BEWERTUNG_SPALTEN[1:-1]):
+            if any(row[d] != "" and row[d] not in NOTE_TEXT for d in hs.DRAMATURGIE_BEWERTUNG_SPALTEN[1:-1]):
                 raise RatingError("Bestehende Dramaturgienote ungueltig")
         return manifest
     except (ValueError, TypeError, KeyError) as exc:

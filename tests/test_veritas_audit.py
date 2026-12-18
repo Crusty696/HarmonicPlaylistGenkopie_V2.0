@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 import pytest
@@ -96,6 +95,20 @@ def _run_dir(repo: Path, tmp_path: Path, documents: list[dict[str, object]]) -> 
     canonical["verifier_applied_at"] = "2026-09-01T00:00:00+00:00"
     veritas.save_canonical(run_dir, canonical, documents)
     return run_dir
+
+
+@pytest.mark.parametrize("field,value", [
+    ("schema_version", True), ("pass_id", True), ("pass_id", []),
+    ("file_order_seed", False), ("status", []),
+])
+def test_malformed_pass_metadata_returns_errors(tmp_path, field, value):
+    document = _pass(1, [])
+    if field == "status":
+        document["role_results"][0][field] = value
+    else:
+        document[field] = value
+    errors = veritas.validate_pass_document(document, tmp_path)
+    assert any(field in error for error in errors)
 
 
 def test_validate_pass_accepts_exact_source_evidence(tmp_path: Path) -> None:

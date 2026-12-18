@@ -13,6 +13,8 @@ import re
 import tempfile
 from pathlib import Path
 
+from .rating_scale import OPTIONAL_NOTE_TEXT
+
 PROPOSAL_FORMAT = "hpg_calibration_proposal"
 PROPOSAL_VERSION = 2
 PROPOSAL_KEYS = {
@@ -138,7 +140,7 @@ def validate_set(directory):
             raise ValueError("Bewertungs-Paar-ID fehlt oder ist ungueltig")
         if clip != f"clips/{pair_id}.wav":
             raise ValueError("Clip-Referenz passt nicht zur Einzel-Paar-ID")
-        if note not in ("", "1", "2", "3", "4", "5"):
+        if note not in OPTIONAL_NOTE_TEXT:
             raise ValueError("Einzelbewertung liegt nicht in 1..5")
         rating_ids.append(pair_id)
     if len(rating_ids) != len(set(rating_ids)):

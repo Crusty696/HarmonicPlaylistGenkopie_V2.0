@@ -12,6 +12,8 @@ Diese Regeln gelten für dieses Repository und seine Unterordner. Der aktuelle N
 
 ## Zuständigkeiten im Code
 
+David hat Python für das gesamte HPG-Projekt auch für künftige Sitzungen ausdrücklich freigegeben (17.12.2026). Das gilt für bestehende und neue Projektmodule, Werkzeuge und Tests.
+
 | Bereich | Einstieg |
 | --- | --- |
 | Oberfläche und Worker | `main.py`, `hpg_core/app_workers.py`, `hpg_core/ui/` |

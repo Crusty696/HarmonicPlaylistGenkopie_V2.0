@@ -33,6 +33,16 @@ from .base_exporter import BaseExporter, ExportReport
 logger = logging.getLogger(__name__)
 
 
+def _optional_cue_time(value) -> float:
+    """Ungültige Zusatzzeiten bis zur Warnung am jeweiligen Track erhalten."""
+    if isinstance(value, bool):
+        return math.nan
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return math.nan
+
+
 def _to_rekordbox_time(track: Track, seconds: float) -> float:
     """HPG-Zeit (Zeitachse des dekodierten Audios) in Rekordbox-Zeit umrechnen.
 
@@ -160,7 +170,7 @@ class RekordboxXMLExporter(BaseExporter):
             ImportError: If pyrekordbox is not available
         """
         # Validate playlist
-        self._validate_playlist(playlist)
+        self._validate_export(playlist, output_path)
 
         temp_path = ""
         errors = []
@@ -419,7 +429,7 @@ class RekordboxXMLExporter(BaseExporter):
         cues: list = []
         gesehen: list[float] = []
         for k in getattr(rec, "kandidaten", []) or []:
-            t = float(k["t_out"] if seite == "OUT" else k["t_in"])
+            t = _optional_cue_time(k.get("t_out" if seite == "OUT" else "t_in"))
             if any(abs(t - g) <= QUANTIZE_TOLERANCE_SEC for g in gesehen):
                 continue
             gesehen.append(t)
@@ -567,24 +577,24 @@ class RekordboxXMLExporter(BaseExporter):
                 rb_track.add_mark(Name="MIX OUT", Type="cue", Start=start_out, Num=-1)
                 count += 2
 
-            # Kandidaten-Cues (Spec Abschnitt 4): alle Kandidaten als Memory-Cues
-            for name, start in extra or ():
-                rb_track.add_mark(
-                    Name=str(name), Type="cue",
-                    Start=_to_rekordbox_time(track, float(start)), Num=-1)
-                count += 1
-
-            # Sektions-Cues: erkannte Drops/Breakdowns als Memory Cues
+            # Fehlerhafte Zusatzmarken dürfen gültige Planpunkte nicht verwerfen.
+            errors = []
+            optional = list(extra or ())
             for section in (track.sections or []):
                 label = str(section.get("label", "")).lower()
                 start = section.get("start_time")
-                if label in ("drop", "breakdown") and start and start > 0:
-                    rb_track.add_mark(
-                        Name=label.upper(), Type="cue",
-                        Start=_to_rekordbox_time(track, float(start)), Num=-1
-                    )
-                    count += 1
-            return count, []
+                if label in ("drop", "breakdown") and start not in (None, 0):
+                    optional.append((label.upper(), start))
+            for name, start in optional:
+                seconds = _optional_cue_time(start)
+                if not math.isfinite(seconds) or not 0 <= seconds <= track.duration:
+                    errors.append(f"{track.filePath}: Cue {name} ausgelassen (ungültige Zeit)")
+                    continue
+                rb_track.add_mark(
+                    Name=str(name), Type="cue",
+                    Start=_to_rekordbox_time(track, seconds), Num=-1)
+                count += 1
+            return count, errors
         except Exception as e:
             try:
                 self._rollback_cue_points(rb_track, initial_mark_count)

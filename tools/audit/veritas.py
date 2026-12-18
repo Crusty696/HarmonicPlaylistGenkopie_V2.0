@@ -204,22 +204,23 @@ def validate_evidence(
             errors.append(f"{item_prefix}.kind: nur source, command oder test erlaubt")
 
 
-def validate_pass_document(
-    document: dict[str, Any], repo: Path, expected_pass: int | None = None
+def _validate_pass_metadata(
+    document: dict[str, Any], expected_pass: int | None
 ) -> list[str]:
     errors: list[str] = []
-    if document.get("schema_version") not in READABLE_SCHEMA_VERSIONS:
+    schema_version = document.get("schema_version")
+    if type(schema_version) is not int or schema_version not in READABLE_SCHEMA_VERSIONS:
         errors.append(
             "schema_version: erwartet eine von "
             + ", ".join(str(x) for x in READABLE_SCHEMA_VERSIONS)
         )
     pass_id = document.get("pass_id")
-    if pass_id not in {1, 2, 3}:
+    if type(pass_id) is not int or pass_id not in {1, 2, 3}:
         errors.append("pass_id: 1, 2 oder 3 erforderlich")
     if expected_pass is not None and pass_id != expected_pass:
         errors.append(f"pass_id: erwartet {expected_pass}")
     _required_string(document, "agent_context_id", "pass", errors)
-    if not isinstance(document.get("file_order_seed"), int):
+    if type(document.get("file_order_seed")) is not int:
         errors.append("pass.file_order_seed: Integer erforderlich")
     rolle = _required_string(document, "role", "pass", errors)
     if rolle and rolle not in AUDIT_ROLES:
@@ -241,7 +242,7 @@ def validate_pass_document(
                 errors.append(f"{prefix}.role: doppelte Fachrolle")
             else:
                 seen_roles.add(role)
-            if result.get("status") not in {"completed", "not_applicable"}:
+            if result.get("status") not in ("completed", "not_applicable"):
                 errors.append(f"{prefix}.status: completed oder not_applicable erforderlich")
             _required_string(result, "note", prefix, errors)
             checked_scope = result.get("checked_scope")
@@ -254,6 +255,14 @@ def validate_pass_document(
         missing_roles = sorted(set(AUDIT_ROLES) - seen_roles)
         if missing_roles:
             errors.append("role_results: Rollen fehlen: " + ", ".join(missing_roles))
+    return errors
+
+
+def validate_pass_document(
+    document: dict[str, Any], repo: Path, expected_pass: int | None = None
+) -> list[str]:
+    errors = _validate_pass_metadata(document, expected_pass)
+    pass_id = document.get("pass_id")
     findings = document.get("findings")
     if not isinstance(findings, list):
         errors.append("findings: Liste erforderlich")

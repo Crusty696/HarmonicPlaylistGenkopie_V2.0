@@ -2,6 +2,7 @@
 Base Exporter - Abstract Base Class for all playlist exporters
 """
 
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import List
@@ -77,6 +78,20 @@ class BaseExporter(ABC):
 
         if not all(isinstance(track, Track) for track in playlist):
             raise ValueError("Playlist contains invalid track objects.")
+
+    def _validate_export(self, playlist: List[Track], output_path: str) -> None:
+        """Prüft das Ziel vor dem ersten Schreibzugriff, auch bei relativen Pfaden."""
+        self._validate_playlist(playlist)
+        target = os.path.normcase(os.path.realpath(output_path))
+        exists = os.path.exists(output_path)
+        for track in playlist:
+            if not track.filePath:
+                continue
+            # Nur ein bestehendes Ziel kann über eine Junction oder einen
+            # Windows-Kurznamen eine vorhandene Quelle überschreiben.
+            source = os.path.realpath(track.filePath) if exists else os.path.abspath(track.filePath)
+            if os.path.normcase(source) == target:
+                raise ValueError("Exportziel ist eine Quelldatei der Playlist.")
 
     def _sanitize_filename(self, filename: str) -> str:
         """

@@ -252,6 +252,38 @@ def _reader_image():
     return _READER_IMAGE
 
 
+def _mpg123_callbacks(file_reader):
+    read_type = ct.CFUNCTYPE(ct.c_ssize_t, ct.c_void_p, ct.c_void_p, ct.c_size_t)
+    seek_type = ct.CFUNCTYPE(ct.c_longlong, ct.c_void_p, ct.c_longlong, ct.c_int)
+    cleanup_type = ct.CFUNCTYPE(None, ct.c_void_p)
+
+    def read_callback(handle, buffer, size):
+        try:
+            amount = min(int(size), 0x7fffffff)
+            count = ct.c_uint32()
+            if not file_reader.kernel.ReadFile(handle, buffer, amount, ct.byref(count), None):
+                return -1
+            return count.value
+        except Exception:
+            return -1
+
+    def seek_callback(handle, offset, origin):
+        try:
+            position = ct.c_longlong()
+            if origin not in (0, 1, 2) or not file_reader.kernel.SetFilePointerEx(
+                    handle, offset, ct.byref(position), origin):
+                return -1
+            return position.value
+        except Exception:
+            return -1
+
+    def cleanup_callback(handle):
+        file_reader.close()
+
+    return (
+        read_type(read_callback), seek_type(seek_callback), cleanup_type(cleanup_callback))
+
+
 class NativeAudioReader:
     """Gepinnte Rekordbox-Reader; nur nicht unterstützte Quellen fallen zurück."""
     def __init__(self, image, path, *, max_seconds=MAX_SECONDS, start_seconds=0.0,
@@ -398,38 +430,10 @@ class NativeAudioReader:
         except Exception:
             library.mpg123_delete(decoder)
             raise
-        read_type = ct.CFUNCTYPE(ct.c_ssize_t, ct.c_void_p, ct.c_void_p, ct.c_size_t)
-        seek_type = ct.CFUNCTYPE(ct.c_longlong, ct.c_void_p, ct.c_longlong, ct.c_int)
-        cleanup_type = ct.CFUNCTYPE(None, ct.c_void_p)
-
-        def read_callback(handle, buffer, size):
-            try:
-                amount = min(int(size), 0x7fffffff)
-                count = ct.c_uint32()
-                if not file_reader.kernel.ReadFile(handle, buffer, amount, ct.byref(count), None):
-                    return -1
-                return count.value
-            except Exception:
-                return -1
-
-        def seek_callback(handle, offset, origin):
-            try:
-                position = ct.c_longlong()
-                if origin not in (0, 1, 2) or not file_reader.kernel.SetFilePointerEx(
-                        handle, offset, ct.byref(position), origin):
-                    return -1
-                return position.value
-            except Exception:
-                return -1
-
-        def cleanup_callback(handle):
-            file_reader.close()
-
-        read_hook, seek_hook, cleanup_hook = (
-            read_type(read_callback), seek_type(seek_callback), cleanup_type(cleanup_callback))
         opened = False
         streaming = False
         try:
+            read_hook, seek_hook, cleanup_hook = _mpg123_callbacks(file_reader)
             # Rekordbox 7.2.19 initializes its decoder with these exact calls
             # before selecting the output formats (FUN_142d0c5e0).
             for parameter, value in ((0, 0), (1, 0x300), (15, -1)):

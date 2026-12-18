@@ -196,7 +196,11 @@ from hpg_core.ui.track_filter_row import TrackFilterRow, parse_bpm_values
 from hpg_core.caching import cached_folder_tracks
 from hpg_core.track_filter import filter_tracks
 from hpg_core.ui.transition_list import TransitionList
-from hpg_core.transition_index import recommendations_by_index
+from hpg_core.rating_scale import NOTES
+from hpg_core.transition_index import (
+    preview_candidates, rated_candidate_count, rating_source_matches, recommendations_by_index,
+    transition_rating_id,
+)
 from hpg_core.ui.transition_display import (
     _TEILWERT_KUERZEL as _TEILWERT_KUERZEL,
     empfehlung_fuer_paar,
@@ -915,7 +919,7 @@ class AdvancedParametersWidget(QWidget):
             m = re.search(r":(\d+)/", self.detected_base_url)
             if m:
                 port = f" :{m.group(1)}"
-        
+
         num_models = self.model_combo.count()
         self.ai_status_label.setText(
             f"KI-Auswahl — {provider}{port} · {num_models} Modelle · "
@@ -1279,20 +1283,20 @@ global_log_emitter = QtLogSignalEmitter()
 
 class AnalysisProgressWidget(QWidget):
     """Widget showing a 5-step status indicator, progress bar, and a live terminal log view."""
-    
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.init_ui()
-        
+
     def init_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(10)
-        
+
         # 1. 5 Steps Horizontal QFrames
         steps_layout = QHBoxLayout()
         steps_layout.setSpacing(4)
-        
+
         self.steps = []
         self._step_states = ["inactive"] * 5
         step_labels = [
@@ -1302,30 +1306,30 @@ class AnalysisProgressWidget(QWidget):
             "📊 QUALITÄT",
             "🤖 KI-METADATEN"
         ]
-        
+
         for i, text in enumerate(step_labels):
             frame = QFrame()
             frame.setFrameShape(QFrame.Shape.StyledPanel)
             frame_layout = QVBoxLayout(frame)
             frame_layout.setContentsMargins(4, 6, 4, 6)
-            
+
             lbl = QLabel(text)
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl.setStyleSheet("font-size: 12px; font-weight: bold; color: #FFFFFF;")
             frame_layout.addWidget(lbl)
-            
+
             # Default state: inactive (gray)
             frame.setStyleSheet(self._get_step_style("inactive"))
-            
+
             steps_layout.addWidget(frame, 1)
             self.steps.append(frame)
-            
+
         self.log_details = QDialog(self)
         self.log_details.setWindowTitle("Fortschrittsterminal")
         self.log_details.resize(620, 300)
         details = QVBoxLayout(self.log_details)
         details.addLayout(steps_layout)
-        
+
         # 2. Progress Bar
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
@@ -1343,7 +1347,7 @@ class AnalysisProgressWidget(QWidget):
         self.log_toggle.clicked.connect(self.log_details.show)
         progress_row.addWidget(self.log_toggle)
         layout.addLayout(progress_row)
-        
+
         # 3. Live Terminal
         self.terminal = QPlainTextEdit()
         self.terminal.setReadOnly(True)
@@ -1391,7 +1395,7 @@ class AnalysisProgressWidget(QWidget):
         self.progress_bar.setValue(int(bounded))
         self.progress_bar.setFormat(f"{bounded:.2f}".replace(".", ",") + " %")
         self.percent_label.setText(self.progress_bar.format())
-                
+
     def reset_steps(self):
         for i in range(len(self.steps)):
             self.set_step_status(i, "inactive")
@@ -2233,7 +2237,7 @@ class PlaylistPanel(QWidget):
             bass_val = getattr(track, 'avg_bass', 0)
             bass_item = QTableWidgetItem(f"{bass_val:.0f}%")
             self.table.setItem(i, PlaylistColumn.BASS, bass_item)
-            
+
             texture_item = self._make_texture_item(
                 self.playlist[i - 1] if i > 0 else None, track
             )
@@ -2450,7 +2454,7 @@ class PlaylistPanel(QWidget):
                 rec = empfehlung_fuer_paar(self.transition_recommendations, i - 1)
                 if rec is not None:
                     transition_score = int(rec.compatibility_score)
-                
+
             texture_item = self._make_texture_item(
                 self.playlist[i - 1] if i > 0 else None, self.playlist[i]
             )
@@ -3330,7 +3334,7 @@ class MixTipsPanel(QWidget):
             self._render_worker = None
             if not old_worker.isRunning():
                 self._on_preview_worker_finished(old_worker)
-            
+
         # AUDIT-FIX N2: laufende Waveform-Peak-Worker sauber stoppen, BEVOR
         # die Preview-Widgets (und damit die WaveformWidgets) entsorgt werden.
         stop_peaks()
@@ -5160,47 +5164,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         scoring_context = deepcopy(
             getattr(self.playlist_panel, "scoring_context", {}) or {}
         )
-        active_rank = getattr(transition, "kandidat_aktiv", 0)
-        candidate_snapshot = None
-        candidates = getattr(transition, "kandidaten", ()) or ()
-        candidate_set_snapshot = []
-        for candidate in candidates:
-            if type(candidate) is not dict:
-                continue
-            candidate_flags = candidate.get("flags")
-            out_candidate = candidate.get("out_a")
-            in_candidate = candidate.get("in_b")
-            candidate_set_snapshot.append({
-                "rank": candidate.get("rang"),
-                "t_out": candidate.get("t_out"),
-                "t_in": candidate.get("t_in"),
-                "blend_bars": candidate.get("blend_bars"),
-                "score": candidate.get("score"),
-                "components": candidate.get("teilwerte"),
-                "out_schemas": (out_candidate.get("schema")
-                                if type(out_candidate) is dict else []),
-                "in_schemas": (in_candidate.get("schema")
-                               if type(in_candidate) is dict else []),
-                "deep_features": (candidate_flags.get("deep_features")
-                                  if type(candidate_flags) is dict else None),
-            })
-        if type(active_rank) is int and active_rank > 0:
-            active_candidate = next((candidate for candidate in candidates
-                                     if type(candidate) is dict
-                                     and candidate.get("rang") == active_rank), None)
-            if active_candidate is not None:
-                candidate_flags = active_candidate.get("flags")
-                candidate_snapshot = {
-                    "rank": active_rank,
-                    "t_out": active_candidate.get("t_out"),
-                    "t_in": active_candidate.get("t_in"),
-                    "blend_bars": active_candidate.get("blend_bars"),
-                    "score": active_candidate.get("score"),
-                    "components": active_candidate.get("teilwerte"),
-                    "deep_features": (candidate_flags.get("deep_features")
-                                      if type(candidate_flags) is dict else None),
-                }
         try:
+            candidate_set_snapshot, candidate_snapshot, position = preview_candidates(transition)
             candidate_set_id = hashlib.sha256(
                 json.dumps({
                     "from_file_identity": from_file_identity,
@@ -5245,13 +5210,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             QMessageBox.warning(self, "Übergang bewerten", "Quelldatei eines Tracks ist nicht mehr verfügbar.")
             return
         try:
-            source_bytes = json.dumps(source, ensure_ascii=False, sort_keys=True,
-                                      separators=(",", ":"), allow_nan=False).encode("utf-8")
+            pair_id = transition_rating_id(source)
         except (TypeError, ValueError):
             QMessageBox.warning(self, "Übergang bewerten", "Bewertungsquelle enthält ungültige Werte.")
             return
-        identity = hashlib.sha256(source_bytes).hexdigest()
-        pair_id = f"transition:{identity}"
         data_path = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)) / "transition_ratings.json"
         from hpg_core.hearing_ratings import TRANSITION_RATINGS_FORMAT, TRANSITION_RATINGS_KEYS
 
@@ -5273,7 +5235,13 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                     or stored.get("format") != TRANSITION_RATINGS_FORMAT
                     or not isinstance(stored.get("ratings"), dict)):
                 raise ValueError("Bewertungsdatei hat unbekanntes Format")
-            return stored["ratings"]
+            records = stored["ratings"]
+            if pair_id in records:
+                record = records[pair_id]
+                saved = record.get("source") if isinstance(record, dict) else None
+                if not rating_source_matches(pair_id, saved):
+                    raise ValueError("Gespeicherte Bewertungsquelle passt nicht zur Vorschau.")
+            return records
 
         def save(route, payload):
             if route != "/note" or set(payload) != {"pair_id", "note"} or payload["pair_id"] != pair_id:
@@ -5284,7 +5252,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                                        or file_sha256(path) != source["preview_sha256"]))):
                 raise ValueError("Track oder Vorschau wurde seit dem Öffnen der Bewertung geändert")
             note = payload["note"]
-            if note is not None and (type(note) is not int or note not in range(1, 6)):
+            if note is not None and (type(note) is not int or note not in NOTES):
                 raise ValueError("Note muss 1 bis 5 sein")
             data_path.parent.mkdir(parents=True, exist_ok=True)
             records = load_records()
@@ -5312,24 +5280,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             if type(prior) is not dict:
                 prior = {}
             prior_note = prior.get("note")
-            if type(prior_note) is not int or not 1 <= prior_note <= 5:
+            if type(prior_note) is not int or prior_note not in NOTES:
                 prior_note = ""
             candidate_count = len(candidate_set_snapshot)
-            available_ranks = {item.get("rank") for item in candidate_set_snapshot
-                               if type(item.get("rank")) is int and item["rank"] > 0}
-            rated_ranks = set()
-            for entry in records.values():
-                if type(entry) is not dict or type(entry.get("source")) is not dict:
-                    continue
-                saved_source = entry["source"]
-                saved_candidate = saved_source.get("candidate_snapshot")
-                rank = saved_candidate.get("rank") if type(saved_candidate) is dict else None
-                note = entry.get("note")
-                if (saved_source.get("candidate_set_id") == candidate_set_id
-                        and rank in available_ranks
-                        and type(note) is int and 1 <= note <= 5):
-                    rated_ranks.add(rank)
-            rated_count = len(rated_ranks)
+            rated_count = rated_candidate_count(records, candidate_set_id, candidate_set_snapshot)
             session = {"mode": "einzel", "groups": [{"id": pair_id, "ratings": {}, "clips": [{
                 "pair_id": pair_id, "clip_id": pair_id,
                 "path": Path(path) if path and not audio else None, "audio_bytes": audio,
@@ -5337,11 +5291,11 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             }]}]}
             from hpg_core.hearing_panel import HearingRatingDialog
             dialog = HearingRatingDialog(session, save=save, parent=self)
-            position = f"Alternative {active_rank}/{candidate_count}" if candidate_count else "Übergang"
-            dialog.setWindowTitle(
-                f"{position} bewerten ({rated_count}/{candidate_count} Alternativen bewertet): "
-                f"{source['from_name']} → {source['to_name']}"
-            )
+            title = "Übergang bewerten"
+            if candidate_count:
+                title = (f"Alternative {position}/{candidate_count} bewerten "
+                         f"({rated_count}/{candidate_count} Alternativen bewertet)")
+            dialog.setWindowTitle(f"{title}: {source['from_name']} → {source['to_name']}")
             self._hearing_native_active = True
             self._update_hearing_buttons()
             dialog.exec()
@@ -6229,7 +6183,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         for track in self.analyzed_raw_tracks:
             if track.filePath == track_path:
                 track.ai_metadata = ai_data
-                
+
     def on_ai_worker_finished(
         self, source_worker=None, ai_completed=True, finalize=True
     ):
@@ -6478,7 +6432,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self.status_bar.set_status(
             f"Fertig — {len(self.playlist)} Titel, Qualität {overall:.0%}"
         )
-        
+
         self.sidebar.set_active(0)
 
         finalize = bool(getattr(source_worker, "finalize_run", True))
@@ -6726,7 +6680,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         )
         model = run_settings["ai_model"]
         base_url = run_settings["ai_base_url"]
-        
+
         # Der AI-Worker analysiert alle rohen, importierten Tracks, um deren Moods/Subgenres einzusammeln!
         self.ai_worker = AIAnalysisWorker(
             self.analyzed_raw_tracks, provider=provider, model=model, base_url=base_url,

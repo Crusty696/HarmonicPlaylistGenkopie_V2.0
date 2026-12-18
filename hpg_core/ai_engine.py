@@ -299,11 +299,7 @@ def validate_ai_completion(response, track, provider, model, *, request_model=No
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
             raise ValueError("Leere oder nicht textuelle KI-Antwort")
-        content = content.strip()
-        if content.startswith("```json"):
-            content = content[7:]
-        if content.endswith("```"):
-            content = content[:-3]
+        content = content.strip().removeprefix("```json").removesuffix("```")
         selected_model = model if request_model else str(response.get("model") or model or config.AI_MODEL)
         result = validate_ai_analysis(json.loads(content.strip()), track, provider, selected_model)
     except (TypeError, ValueError) as exc:
@@ -334,10 +330,10 @@ def fetch_ai_analysis(
          Config-Defaults — noetig weil LM Studio einen dynamischen Port nutzen
          kann (vom ai_launcher erkannt).
     """
-    if not track: 
+    if not track:
         logger.warning("fetch_ai_analysis called with None track")
         return {}
-    
+
     # Sicherheitsprüfung der Track-Daten
     if not hasattr(track, 'filePath') or not track.filePath:
         logger.error("Invalid track object - missing filePath")
@@ -399,12 +395,12 @@ def fetch_ai_analysis(
         # zwei Zahlen); 400 Tokens sind grosszuegig bemessen.
         "max_tokens": config.AI_MAX_TOKENS,
     }
-    
+
     payload["response_format"] = {
         "type": "json_schema",
         "json_schema": AI_JSON_SCHEMA,
     }
-    
+
     qualification_key = None
     if current_provider == "LM Studio" and request_model:
         from .lmstudio_runtime import instance_qualification_key
@@ -416,7 +412,7 @@ def fetch_ai_analysis(
             resp = requests.post(url, json=payload, timeout=request_timeout)
         else:
             resp = _cancelable_post(url, payload, request_timeout, cancel_check)
-        
+
         # Überprüfe den Statuscode
         if resp.status_code != 200:
             logger.error(f"AI API returned status code {resp.status_code}: {resp.text}")

@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import FrozenInstanceError, asdict
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -16,11 +17,14 @@ def _controlled_estimator(monkeypatch):
   onset = Mock(return_value=np.arange(34, dtype=float))
   chroma = Mock(return_value=np.ones((12, 34)))
   fold = Mock(return_value=(0.1, 0.8))
-  monkeypatch.setattr(downbeat.librosa.beat, "beat_track", tracker)
-  monkeypatch.setattr(downbeat.librosa, "frames_to_time", lambda frames, **kw: frames * 0.5)
-  monkeypatch.setattr(downbeat.librosa, "time_to_frames", lambda times, **kw: np.floor(np.asarray(times) / 0.5).astype(int))
-  monkeypatch.setattr(downbeat.librosa.onset, "onset_strength", onset)
-  monkeypatch.setattr(downbeat.librosa.feature, "chroma_stft", chroma)
+  # Keine verzögerten DSP-Importe beim Einrichten der Testattrappen.
+  monkeypatch.setattr(downbeat, "librosa", SimpleNamespace(
+    beat=SimpleNamespace(beat_track=tracker),
+    onset=SimpleNamespace(onset_strength=onset),
+    feature=SimpleNamespace(chroma_stft=chroma),
+    frames_to_time=lambda frames, **kw: frames * 0.5,
+    time_to_frames=lambda times, **kw: np.floor(np.asarray(times) / 0.5).astype(int),
+  ))
   monkeypatch.setattr(downbeat, "_beat_phase_from_fold", fold)
   monkeypatch.setattr(downbeat, "_bar_phase_confidence", lambda votes: 0.8)
   return tracker, onset, chroma, fold
@@ -115,6 +119,33 @@ def test_signed_offset_persists_in_v3_and_legacy_v1_v2_still_validate(monkeypatc
   legacy_v3["anchor"] = deepcopy(snapshot["anchor"])
   legacy_v3["anchor"].pop("bar_position_comparison")
   validate_measurement_diagnostics(legacy_v3)
+
+
+@pytest.mark.parametrize("status,reason,valid", [
+  ("disabled", "disabled", True),
+  ("unavailable", "native_unavailable", True),
+  ("rejected", "grid_unverified", True),
+  ("accepted", "verified", False),  # Das gemessene Raster widerspricht dem Status.
+  ("rejected", "verified", False),
+  ("disabled", "unknown", False),
+])
+def test_v8_native_status_matches_reason_and_grid(status, reason, valid):
+  from hpg_core.measurement_contract import measurement_snapshot
+
+  def snapshot():
+    return measurement_snapshot(
+      {"reason": "fewbeats", "stage": "trim"},
+      downbeat.BeatgridValidation("mismatch", 3, 16.3, "phasemismatch", phase_pattern="variable_phase"),
+      phrase_unit_diagnostic=dict(unit=None, source="unknown", candidate=None,
+                                  raw_score=None, ranking_margin=None),
+      native_grid_diagnostic=dict(status=status, reason=reason),
+    )
+
+  if valid:
+    assert snapshot()["version"] == 8
+  else:
+    with pytest.raises(ValueError, match="Diagnosevertrag"):
+      snapshot()
 
 
 def test_schema_v5_records_rekordbox_path_match_and_rejects_unknown_value():

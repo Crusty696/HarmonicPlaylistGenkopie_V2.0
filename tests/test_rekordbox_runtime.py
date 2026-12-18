@@ -1,6 +1,5 @@
 """Tests fuer update-sichere Rekordbox-Pfaderkennung und gepinnte EXE-Pruefung."""
 import hashlib
-from pathlib import Path
 
 from hpg_core.ai_models import native_phrase_adapter, native_track_beats, rekordbox_runtime
 

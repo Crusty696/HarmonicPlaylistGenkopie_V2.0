@@ -64,6 +64,8 @@ from hpg_core import (
     tolerances,
 )
 from hpg_core.hearing_ratings import TRANSITION_RATINGS_FORMAT, TRANSITION_RATINGS_KEYS
+from hpg_core.transition_index import rating_source_matches
+from hpg_core.rating_scale import NOTES, NOTE_TEXT as NOTEN_TEXT, WEIGHTS, bounded_prediction, weighted_grade
 from hpg_core.caching import (
     CACHE_FILE,
     CACHE_VERSION,
@@ -74,10 +76,7 @@ from hpg_core.config import (
     MAX_TRANSITION_OVERLAP_SECONDS, PAAR_BPM_MAX, PAAR_MIN_LOCAL_GROOVE,
     PAAR_MIN_LOCAL_SCORE, SECURITY_MAX_PLAYLIST_SIZE,
 )
-from hpg_core.downbeat import (
-    DOWNBEAT_RELIABLE_MIN,
-    REFERENCE_BEATGRID_CONFIDENCE,
-)
+from hpg_core.downbeat import DOWNBEAT_RELIABLE_MIN
 from hpg_core.genres import CANONICAL_GENRES, GENRE_TRANSITION_TOLERANCES
 from hpg_core.models import QUANTIZE_TOLERANCE_SEC, Track, effective_bpm_diff
 from hpg_core.tolerances import (
@@ -105,6 +104,7 @@ from hpg_core.transition_renderer import (
     TransitionClipSpec,
     render_transition_clip,
 )
+from hpg_core.transition_spec import track_phase_fields
 
 logger = logging.getLogger("rate_transitions")
 
@@ -286,8 +286,7 @@ MIN_EREIGNISSE_JE_MERKMAL = 10
 # sich kein Beitrag schaetzen.
 MIN_KONTROLL_STREUUNG = 0.05
 
-BEWERTUNG_MIN = 1
-BEWERTUNG_MAX = 5
+BEWERTUNG_MIN, BEWERTUNG_MAX = NOTES[0], NOTES[-1]
 # Ab dieser Note gilt ein Uebergang als "gut" (Zielgroesse der Regression).
 GUT_AB = 4
 
@@ -434,14 +433,10 @@ def verbinde_bewertungen(
         if not eintrag:
             ohne += 1
             continue
-        try:
-            note = int(round(float(eintrag)))
-        except (TypeError, ValueError):
+        if eintrag not in NOTEN_TEXT:
             ungueltig += 1
             continue
-        if not BEWERTUNG_MIN <= note <= BEWERTUNG_MAX:
-            ungueltig += 1
-            continue
+        note = int(eintrag)
         try:
             merkmale = {name: float(roh[name]) for name in ALLE_FAKTOREN}
         except (KeyError, TypeError, ValueError):
@@ -1300,10 +1295,9 @@ def wende_auswahlprofil_an(kandidaten: list[dict], profil_pfad: Path) -> tuple[l
                 float(modell["coefficients"][name]) * z[name] for name in merkmale
             )
         kandidat = dict(kandidat)
-        kandidat["historische_prognose"] = (
-            0.25 * vorhersagen["track_note"]
-            + 0.35 * vorhersagen["technik_note"]
-            + 0.40 * vorhersagen["gesamt_note"]
+        # Jede Dimension einzeln auf die Notenskala begrenzen, erst dann gewichten.
+        kandidat["historische_prognose"] = weighted_grade(
+            {ziel: bounded_prediction(vorhersagen[ziel]) for ziel in WEIGHTS}
         )
         kandidat["historische_tracks"] = sum(
             track_pfad_schluessel(track) in alte_tracks
@@ -1317,6 +1311,18 @@ def wende_auswahlprofil_an(kandidaten: list[dict], profil_pfad: Path) -> tuple[l
         key=lambda i: (-gefiltert[i]["historische_tracks"], gefiltert[i]["historische_prognose"]),
     )
     return gefiltert, bester
+
+
+def tracks_fuer_genre(tracks: list[Track], genre: str | None) -> list[Track]:
+    """Grenzt die Kandidatensuche vorab auf ein Genre ein.
+
+    ``filtere_nach_genre`` verlangt BEIDE Tracks im Genre, und jedes Paar wird
+    nur aus seinen zwei Tracks bewertet. Der Vorfilter liefert deshalb genau
+    dieselben Paare, prueft aber nicht mehr jeden Cache-Track gegen jeden.
+    """
+    if not genre:
+        return tracks
+    return [track for track in tracks if loese_genre_auf(track) == genre]
 
 
 def filtere_nach_genre(kandidaten: list[dict], genre: str) -> list[dict]:
@@ -1341,29 +1347,13 @@ def filtere_nach_genre(kandidaten: list[dict], genre: str) -> list[dict]:
 
 
 def _strict_render_fields(a: Track, b: Track) -> dict:
-    """Dieselbe Phasen-Verlaesslichkeit wie die App; der Hoertest aktiviert
-    zusaetzlich bewusst ``strict_beat_sync`` fuer seine Vergleichsclips."""
-    def phase_reliability(track: Track) -> tuple[bool, bool]:
-        confidence = float(getattr(track, "downbeat_confidence", 0.0) or 0.0)
-        reference_grid = (
-            getattr(track, "beatgrid_source", "unknown") == "rekordbox"
-            and getattr(track, "beatgrid_status", "unknown") == "verified"
-            and confidence == REFERENCE_BEATGRID_CONFIDENCE
-        )
-        measured_audio = (
-            DOWNBEAT_RELIABLE_MIN <= confidence < REFERENCE_BEATGRID_CONFIDENCE
-        )
-        return reference_grid or measured_audio, reference_grid
-
-    downbeat_a, bar_a = phase_reliability(a)
-    downbeat_b, bar_b = phase_reliability(b)
+    """Dieselben Phasenfelder wie die App (``track_phase_fields`` aus
+    ``transition_spec``, auch von ``from_plan`` genutzt); der Hoertest
+    aktiviert zusaetzlich bewusst ``strict_beat_sync`` fuer seine
+    Vergleichsclips."""
     return {
-        "first_downbeat_a": float(getattr(a, "first_downbeat", 0.0) or 0.0),
-        "first_downbeat_b": float(getattr(b, "first_downbeat", 0.0) or 0.0),
-        "downbeat_reliable_a": downbeat_a,
-        "downbeat_reliable_b": downbeat_b,
-        "bar_phase_reliable_a": bar_a,
-        "bar_phase_reliable_b": bar_b,
+        **track_phase_fields(a, "a"),
+        **track_phase_fields(b, "b"),
         "beatgrid_status_a": getattr(a, "beatgrid_status", "unknown"),
         "beatgrid_status_b": getattr(b, "beatgrid_status", "unknown"),
         "analysis_mode_a": getattr(a, "analysis_mode", "unknown"),
@@ -2285,7 +2275,7 @@ def transition_ratings_as_candidate_rows(path):
         if type(rating_id) is not str or type(entry) is not dict:
             continue
         source = entry.get("source")
-        if type(source) is not dict:
+        if not rating_source_matches(rating_id, source):
             continue
         set_id = source.get("candidate_set_id")
         candidates = source.get("candidate_set")
@@ -2295,7 +2285,7 @@ def transition_ratings_as_candidate_rows(path):
         if (type(set_id) is not str or re.fullmatch(r"[0-9a-f]{64}", set_id) is None
                 or type(candidates) is not list or not candidates
                 or type(rank) is not int or rank <= 0
-                or type(note) is not int or note not in range(1, 6)):
+                or type(note) is not int or note not in NOTES):
             continue
         try:
             expected_set_id = hashlib.sha256(json.dumps({
@@ -2456,7 +2446,7 @@ def _deep_feature_calibration_report(feature_rows, rating_rows, *, seed=STANDARD
         key = (str(rating.get("pair_id", "")).strip(),
                str(rating.get("clip_id", "")).strip())
         valid_label = (
-            any(str(rating.get(field, "")).strip() in {"1", "2", "3", "4", "5"}
+            any(str(rating.get(field, "")).strip() in NOTEN_TEXT
                 for field in ("note", "track_note", "technik_note", "gesamt_note"))
             or str(rating.get("gewaehlt", "")).strip() in {"0", "1"}
         )
@@ -2563,7 +2553,7 @@ def _deep_feature_holdout_ablation(feature_rows, rating_rows, *, seed):
         if not rating:
             continue
         raw_note = str(rating.get("note", "") or rating.get("gesamt_note", "")).strip()
-        if not raw_note.isdecimal() or not BEWERTUNG_MIN <= int(raw_note) <= BEWERTUNG_MAX:
+        if raw_note not in NOTEN_TEXT:
             continue
         tracks = (str(row.get("track_a", "")).strip(), str(row.get("track_b", "")).strip())
         if not all(tracks) or tracks[0] == tracks[1]:
@@ -2855,6 +2845,9 @@ def _befehl_prepare_kandidaten_intern(args: argparse.Namespace) -> int:
     algorithm_build = _algorithm_build_fingerprint()
     tracks = lade_tracks_aus_cache(str(cache))
     print(f"Analysierte Tracks im Cache: {len(tracks)}")
+    if getattr(args, "nur_genre", None):
+        tracks = tracks_fuer_genre(tracks, args.nur_genre)
+        print(f"davon {args.nur_genre}: {len(tracks)}")
     energy_direction = getattr(args, "energy_direction", None)
     scoring_snapshot = _baue_scoring_snapshot(args)
     kandidaten = sammle_kandidaten_parallel(
@@ -3176,6 +3169,8 @@ def _befehl_prepare_intern(args: argparse.Namespace) -> int:
 
     tracks = lade_tracks_aus_cache(args.cache)
     print(f"Analysierte Tracks im Cache: {len(tracks)}")
+    if getattr(args, "nur_genre", None):
+        tracks = tracks_fuer_genre(tracks, args.nur_genre)
 
     energy_direction = getattr(args, "energy_direction", None)
     kandidaten = sammle_kandidaten(tracks, args.bpm_toleranz, energy_direction)
@@ -3473,13 +3468,10 @@ def verbinde_bewertungen_kandidaten(merkmale_zeilen, bewertung_zeilen, merkmale=
             continue
         note = None
         if eintrag:
-            if not eintrag.isdecimal():
+            if eintrag not in NOTEN_TEXT:
                 verworfen += 1
                 continue
             note = int(eintrag)
-            if not BEWERTUNG_MIN <= note <= BEWERTUNG_MAX:
-                verworfen += 1
-                continue
         else:
             ohne += 1                 # ohne Note: bleibt fuer den Paarvergleich erhalten
         tracks = (str(roh.get("track_a", "")), str(roh.get("track_b", "")))
@@ -3497,7 +3489,7 @@ def verbinde_bewertungen_kandidaten(merkmale_zeilen, bewertung_zeilen, merkmale=
             **{
                 feld: (
                     int(str(b.get(feld, "")).strip())
-                    if str(b.get(feld, "")).strip() in {"1", "2", "3", "4", "5"}
+                    if str(b.get(feld, "")).strip() in NOTEN_TEXT
                     else None
                 )
                 for feld in ("track_note", "technik_note", "gesamt_note")
@@ -3757,7 +3749,7 @@ def validiere_kandidaten_csvs(
         )
         for notenfeld in notenfelder:
             note = str(zeile.get(notenfeld, "")).strip()
-            if note and (not note.isdecimal() or not BEWERTUNG_MIN <= int(note) <= BEWERTUNG_MAX):
+            if note and note not in NOTEN_TEXT:
                 raise ValueError(
                     f"bewertung.csv: {notenfeld} fuer {schluessel[1]} muss eine Ganzzahl 1..5 sein"
                 )
@@ -3808,7 +3800,7 @@ def validiere_vollstaendige_kandidatenbewertung(
         pair_id = str(zeile.get("pair_id", "")).strip()
         clip_id = str(zeile.get("clip_id", "")).strip()
         note = str(zeile.get("note", "")).strip()
-        if note not in {"1", "2", "3", "4", "5"}:
+        if note not in NOTEN_TEXT:
             raise ValueError(
                 f"bewertung.csv: vollstaendige Ganzzahl-Note 1..5 fehlt fuer {clip_id}"
             )
@@ -3842,7 +3834,7 @@ def validiere_vollstaendige_dreinotenbewertung(
     for zeile in bewertung_zeilen:
         clip_id = str(zeile.get("clip_id", "")).strip()
         for feld in ("track_note", "technik_note", "gesamt_note"):
-            if str(zeile.get(feld, "")).strip() not in {"1", "2", "3", "4", "5"}:
+            if str(zeile.get(feld, "")).strip() not in NOTEN_TEXT:
                 raise ValueError(
                     f"bewertung.csv: vollstaendige {feld} 1..5 fehlt fuer {clip_id}"
                 )

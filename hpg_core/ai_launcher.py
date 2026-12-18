@@ -293,7 +293,7 @@ def _prepare_ollama(preferred_model, cancel_check=None):
                                 [], "", running=False)
     models = ollama_models()
     _check_cancel(cancel_check)
-    
+
     # Pruefen, was Ollama wirklich gerade im Speicher geladen hat
     active = ollama_active_model()
     _check_cancel(cancel_check)

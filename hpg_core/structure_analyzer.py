@@ -733,11 +733,11 @@ def _calculate_rms_and_phrase_boundaries(
   und musikalischem BPM-Taktgitter (Phrase-Einheiten).
   """
   bar_length = seconds_per_bar or ((60.0 / bpm) * METER)
-  
+
   # Standard-Phrasen-Laengen in Sekunden (z. B. 16 Bars)
   intro_len_sec = bar_length * phrase_unit * 2.0
   outro_len_sec = bar_length * phrase_unit * 2.0
-  
+
   try:
     # 1. RMS-Pegel ueber Zeit extrahieren
     if feature_cache is not None:
@@ -745,25 +745,25 @@ def _calculate_rms_and_phrase_boundaries(
     else:
       rms = librosa.feature.rms(y=y, hop_length=HOP_LENGTH)[0]
     times = librosa.frames_to_time(np.arange(len(rms)), sr=sr, hop_length=HOP_LENGTH)
-    
+
     mean_rms = np.mean(rms)
     # Erster Punkt mit >40% RMS-Durchschnitt (Beat-Einstieg)
     intro_idx = np.where(rms > mean_rms * 0.40)[0]
     # Letzter Punkt mit >40% RMS-Durchschnitt (Outro-Start)
     outro_idx = np.where(rms > mean_rms * 0.40)[0]
-    
+
     rms_intro_end = times[intro_idx[0]] if intro_idx.size > 0 else intro_len_sec
     rms_outro_start = times[outro_idx[-1]] if outro_idx.size > 0 else (duration - outro_len_sec)
-    
+
     # Plausibilitaetssicherung
     if rms_intro_end > duration * 0.35:
       rms_intro_end = intro_len_sec
     if rms_outro_start < duration * 0.65:
       rms_outro_start = duration - outro_len_sec
-      
+
     boundaries = [0.0, rms_intro_end, rms_outro_start]
     logger.info(f"Struktur-Fallback: RMS-basierte Grenzen gefunden (intro={rms_intro_end:.2f}s, outro={rms_outro_start:.2f}s)")
-    
+
   except Exception as rms_err:
     logger.warning(f"Fallback-RMS-Analyse fehlgeschlagen: {rms_err}")
     # Musiktheoretisches BPM-Taktgitter-Fallback (kein starrer Dummy!)

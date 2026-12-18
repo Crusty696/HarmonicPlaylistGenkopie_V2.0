@@ -305,12 +305,14 @@ class ParallelAnalyzer:
             progress_callback: Optional callback(current, total, status_message)
 
         Returns:
-            List of Track objects (None entries for failed analyses)
+            Successful tracks in input order, omitting failed analyses.
         """
         if type(cache_policy) is not str or cache_policy not in {"reuse", "fresh", "only"}:
             raise ValueError("cache_policy muss 'reuse', 'fresh' oder 'only' sein")
         if not file_paths:
             return []
+        if cancel_callback and cancel_callback():
+            raise InterruptedError("Analysis cancelled by user")
 
         total_files = len(file_paths)
         analyzed_tracks = [None] * total_files  # Pre-allocate result list
@@ -358,6 +360,8 @@ class ParallelAnalyzer:
                 for start in range(0, total_files, BATCH_SIZE)
             )
             while batches:
+                if cancel_callback and cancel_callback():
+                    raise InterruptedError("Analysis cancelled by user")
                 batch_indices = batches.popleft()
                 batch_paths = [file_paths[idx] for idx in batch_indices]
 
@@ -715,6 +719,8 @@ class ParallelAnalyzer:
             if _is_successful_analysis_result(track)
         ]
 
+        if cancel_callback and cancel_callback():
+            raise InterruptedError("Analysis cancelled by user")
         logger.info(f"Analyse fertig: {len(successful_tracks)}/{total_files} erfolgreich")
 
         return successful_tracks

@@ -71,6 +71,14 @@ def test_all_preserves_existing_track_input_exactly():
     assert report.selected == 3
 
 
+@pytest.mark.parametrize("bad", [True, "120", 10 ** 400, None, float("nan")])
+def test_invalid_tempo_does_not_displace_valid_duplicate(bad):
+    valid = _track("same")
+    selected, report = select_tracks([_track("same", bad), valid], 1)
+    assert report.eligible == 1
+    assert selected[0] is valid
+
+
 def test_bounded_selection_uses_valid_unique_tracks_without_replacement():
     first = _track("first")
     selected, report = select_tracks(

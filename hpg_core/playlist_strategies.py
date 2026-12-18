@@ -355,11 +355,7 @@ class PlaylistStrategies:
 
         while nach_unten or nach_oben:
             self.services._check_cancel(cancel_check)
-            seite = nach_oben if (take_high and nach_oben) else (
-                nach_unten if nach_unten else nach_oben
-            )
-            if not seite:
-                break
+            seite = nach_oben if take_high and nach_oben else (nach_unten or nach_oben)
             aktuell = result[-1]
             grenze = min(len(seite), max(1, self.services.ENERGY_WAVE_FENSTER))
             # Ueber den INDEX waehlen, nicht ueber den Wert: Track vergleicht
@@ -572,15 +568,11 @@ class PlaylistStrategies:
             if best_next_genre:
                 current_genre = best_next_genre
             else:
-                # If no compatible genre found, pick any remaining genre.
-                # sorted() statt list(set(...)): Set-Iteration haengt vom
-                # PYTHONHASHSEED ab -> sonst nichtdeterministische Playlist-Reihenfolge
-                # ueber Programmlaeufe hinweg bei identischem Track-Pool.
-                remaining_genres = set(genre_groups.keys()) - processed_genres
-                if remaining_genres:
-                    current_genre = sorted(remaining_genres)[0]
-                else:
-                    break  # All genres processed
+                # Alphabetisch erster Restwert, unabhängig vom Hash-Seed.
+                remaining_genres = set(genre_groups) - processed_genres
+                if not remaining_genres:
+                    break
+                current_genre = min(remaining_genres)
 
         return result
 

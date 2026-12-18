@@ -83,11 +83,12 @@ MIX_CANDIDATE_BOOL_FIELDS = {"traegt_allein", "kick_aktiv", "vocal_aktiv_lokal"}
 
 
 def _is_finite_number(value) -> bool:
-    return (
-        not isinstance(value, bool)
-        and isinstance(value, (int, float))
-        and math.isfinite(value)
-    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _validate_optional_number(value, path: str, minimum=None, maximum=None) -> None:
@@ -327,7 +328,7 @@ def _validate_mix_candidate(candidate, path: str, duration: float) -> dict:
         raise CacheValidationError(f"{path} muss ein Dictionary sein")
     missing = MIX_CANDIDATE_FIELDS.difference(candidate)
     if missing:
-        field_name = sorted(missing)[0]
+        field_name = min(missing)
         raise CacheValidationError(f"{path}.{field_name} fehlt")
 
     t = candidate["t"]
@@ -496,14 +497,14 @@ def _validate_top_level_physics(filtered: dict) -> tuple[float, float, float]:
     return duration, first_downbeat, float(first_phrase)
 
 
-def validate_track_dict(data: dict) -> dict:
-    """Validiert Typen und Kerninvarianten eines flachen Track-Records."""
+def _validated_track_fields(data: dict) -> dict:
+    """Prüft die Struktur vor dem Zugriff auf verschachtelte Messdaten."""
     if not isinstance(data, dict):
         raise CacheValidationError("Track-Record ist kein Dictionary")
 
-    missing = sorted(TRACK_REQUIRED_FIELDS.difference(data))
+    missing = TRACK_REQUIRED_FIELDS.difference(data)
     if missing:
-        raise CacheValidationError(f"Pflichtfeld {missing[0]} fehlt")
+        raise CacheValidationError(f"Pflichtfeld {min(missing)} fehlt")
 
     filtered = {key: value for key, value in data.items() if key in TRACK_REQUIRED_FIELDS}
     # Containertypen zuerst: die Pruefungen darunter greifen mit .get() hinein.
@@ -521,8 +522,16 @@ def validate_track_dict(data: dict) -> dict:
             raise CacheValidationError(f"{name} muss ein Dictionary sein")
 
     # Bereichsfehler benennen, bevor Herkunftsprüfungen diese Werte vergleichen.
+    if not _is_finite_number(filtered["duration"]):
+        raise CacheValidationError("duration muss eine endliche reelle Zahl sein")
     for name in TRACK_CONFIDENCE_FIELDS:
         _require_real_in_range(filtered, name, 0.0, 1.0)
+    return filtered
+
+
+def validate_track_dict(data: dict) -> dict:
+    """Validiert Typen und Kerninvarianten eines flachen Track-Records."""
+    filtered = _validated_track_fields(data)
     from .measurement_contract import validate_measurement_diagnostics
     from .ai_models.cue_service import validate_neural_analysis
     from .models import bar_position_usage_blocked

@@ -89,6 +89,28 @@ def _validate_downbeat(downbeat, *, external=False):
         _error()
 
 
+def _validate_reference(reference, schema_version):
+    expected_reference_fields = {'anchor_s', 'bpm', 'target_bpm', 'measurement'}
+    if schema_version in {4, 5, 6, 7, 8}:
+        expected_reference_fields.add('path_match')
+    if type(reference) is not dict or set(reference) != expected_reference_fields:
+        _error()
+    if schema_version in {4, 5, 6, 7, 8}:
+        path_match = reference['path_match']
+        if type(path_match) is not str or path_match not in {
+                'unknown', 'exact_path', 'volume_rebind'}:
+            _error()
+    _number(reference['anchor_s'], nullable=False)
+    for key in ('bpm', 'target_bpm'):
+        _number(reference[key], nullable=key == 'bpm')
+        if reference[key] is not None and reference[key] <= 0:
+            _error()
+    if (type(reference['measurement']) is not dict
+            or reference['measurement'].get('version') not in {1, 2, 3, 4, 5, 6, 7, 8}):
+        _error()
+    validate_measurement_diagnostics(reference['measurement'])
+
+
 def _validate_anchor(value, *, schema_version=None):
     expected_anchor_fields = {'source', 'method', 'anchor_s', 'confidence', 'reference', 'neural'}
     if schema_version in {5, 6, 7, 8}:
@@ -109,25 +131,7 @@ def _validate_anchor(value, *, schema_version=None):
         _error()
     reference = value['reference']
     if reference is not None:
-        expected_reference_fields = {'anchor_s', 'bpm', 'target_bpm', 'measurement'}
-        if schema_version in {4, 5, 6, 7, 8}:
-            expected_reference_fields.add('path_match')
-        if type(reference) is not dict or set(reference) != expected_reference_fields:
-            _error()
-        if schema_version in {4, 5, 6, 7, 8}:
-            path_match = reference['path_match']
-            if type(path_match) is not str or path_match not in {
-                    'unknown', 'exact_path', 'volume_rebind'}:
-                _error()
-        _number(reference['anchor_s'], nullable=False)
-        for key in ('bpm', 'target_bpm'):
-            _number(reference[key], nullable=key == 'bpm')
-            if reference[key] is not None and reference[key] <= 0:
-                _error()
-        if (type(reference['measurement']) is not dict
-                or reference['measurement'].get('version') not in {1, 2, 3, 4, 5, 6, 7, 8}):
-            _error()
-        validate_measurement_diagnostics(reference['measurement'])
+        _validate_reference(reference, schema_version)
     if value['method'] == 'rekordbox' and (reference is None or reference['measurement']['grid']['status'] != 'verified'
             or reference['anchor_s'] != value['anchor_s']):
         _error()
@@ -499,6 +503,78 @@ def _validate_tempo_diagnostic(value):
         _error()
 
 
+def _validate_native_grid(native, grid):
+    if (type(native) is not dict or set(native) != {'status', 'reason'}
+            or type(native['status']) is not str
+            or native['status'] not in {'accepted', 'rejected', 'unavailable', 'disabled'}
+            or type(native['reason']) is not str
+            or native['reason'] not in {
+                'verified', 'audio_offset_confirmed', 'grid_unverified',
+                'reference_preferred', 'reference_offset_unresolved',
+                'variable_grid_unsupported', 'offset_out_of_range',
+                'offset_confirmation_windows_missing',
+                'offset_audio_confirmation_failed', 'offset_audio_decode_failed',
+                'native_unavailable', 'unsupported_duration', 'disabled'}
+            or (native['status'], native['reason']) not in {
+                ('accepted', 'verified'), ('accepted', 'audio_offset_confirmed'),
+                ('rejected', 'reference_preferred'), ('rejected', 'reference_offset_unresolved'),
+                ('rejected', 'grid_unverified'), ('rejected', 'variable_grid_unsupported'),
+                ('rejected', 'offset_out_of_range'),
+                ('rejected', 'offset_confirmation_windows_missing'),
+                ('rejected', 'offset_audio_confirmation_failed'),
+                ('rejected', 'offset_audio_decode_failed'),
+                ('unavailable', 'native_unavailable'),
+                ('unavailable', 'unsupported_duration'), ('disabled', 'disabled')}
+            or (native['status'] == 'accepted'
+                and (type(grid) is not dict
+                     or grid.get('status') != 'verified'))):
+        _error()
+
+
+def _validate_phase_pattern(grid, windows):
+    measured_residuals = sum(
+        window['reason'] == 'measured' and window['signed_phase_error_ms'] is not None
+        for window in windows
+    )
+    if type(grid['phase_pattern']) is not str or grid['phase_pattern'] not in {
+            'unknown', 'aligned', 'consistent_offset', 'variable_phase'}:
+        _error()
+    _number(grid['phase_center_ms'], minimum=-600.0, maximum=600.0)
+    if (grid['status'] == 'verified'
+            and grid['phase_pattern'] not in {'aligned', 'unknown'}):
+        _error()
+    if (grid['phase_center_ms'] is not None
+            and grid['phase_pattern'] not in {'aligned', 'consistent_offset', 'variable_phase'}):
+        _error()
+    if grid['phase_pattern'] == 'aligned' and grid['phase_center_ms'] is not None:
+        from .downbeat import EXACT_BEAT_SYNC_TOLERANCE_SECONDS
+        # Auch ein bestätigtes Grid hat einen gemessenen Median. Er darf
+        # gespeichert werden, muss aber innerhalb derselben Sync-Grenze liegen.
+        if abs(grid['phase_center_ms']) > EXACT_BEAT_SYNC_TOLERANCE_SECONDS * 1000.0:
+            _error()
+    if grid['phase_pattern'] == 'consistent_offset':
+        from .downbeat import EXACT_BEAT_SYNC_TOLERANCE_SECONDS
+
+        if (grid['status'] != 'mismatch'
+                or grid['phase_center_ms'] is None
+                or abs(grid['phase_center_ms'])
+                   <= EXACT_BEAT_SYNC_TOLERANCE_SECONDS * 1000.0
+                or measured_residuals < 3):
+            _error()
+    if grid['status'] == 'mismatch':
+        if grid['phase_pattern'] in {'consistent_offset', 'variable_phase'}:
+            pass
+        elif not (grid['phase_pattern'] == 'unknown'
+                  and grid['windows_checked'] == 0
+                  and measured_residuals == 0
+                  and grid['phase_center_ms'] is None):
+            _error()
+    if grid['status'] in {'unknown', 'unverifiable', 'unsupported'} and grid['phase_pattern'] != 'unknown':
+        _error()
+    if measured_residuals >= 3 and grid['phase_center_ms'] is None:
+        _error()
+
+
 def validate_measurement_diagnostics(value):
     """Gespeicherte Fremdschluessel ablehnen; {} bleibt ausdruecklich unbekannt."""
     if type(value) is not dict:
@@ -532,32 +608,7 @@ def validate_measurement_diagnostics(value):
     if 'tempo' in value:
         _validate_tempo_diagnostic(value['tempo'])
     if value['version'] == 8:
-        native = value['native_grid']
-        if (type(native) is not dict or set(native) != {'status', 'reason'}
-                or type(native['status']) is not str
-                or native['status'] not in {'accepted', 'rejected', 'unavailable', 'disabled'}
-                or type(native['reason']) is not str
-                or native['reason'] not in {
-                    'verified', 'audio_offset_confirmed', 'grid_unverified',
-                    'reference_preferred', 'reference_offset_unresolved',
-                    'variable_grid_unsupported', 'offset_out_of_range',
-                    'offset_confirmation_windows_missing',
-                    'offset_audio_confirmation_failed', 'offset_audio_decode_failed',
-                    'native_unavailable', 'unsupported_duration', 'disabled'}
-                or (native['status'], native['reason']) not in {
-                    ('accepted', 'verified'), ('accepted', 'audio_offset_confirmed'),
-                    ('rejected', 'reference_preferred'), ('rejected', 'reference_offset_unresolved'),
-                    ('rejected', 'grid_unverified'), ('rejected', 'variable_grid_unsupported'),
-                    ('rejected', 'offset_out_of_range'),
-                    ('rejected', 'offset_confirmation_windows_missing'),
-                    ('rejected', 'offset_audio_confirmation_failed'),
-                    ('rejected', 'offset_audio_decode_failed'),
-                    ('unavailable', 'native_unavailable'),
-                    ('unavailable', 'unsupported_duration'), ('disabled', 'disabled')}
-                or (native['status'] == 'accepted'
-                    and (type(value['grid']) is not dict
-                         or value['grid'].get('status') != 'verified'))):
-            _error()
+        _validate_native_grid(value['native_grid'], grid)
     grid_fields = GRID_FIELDS if current_schema else LEGACY_GRID_FIELDS
     window_fields = WINDOW_FIELDS if current_schema else LEGACY_WINDOW_FIELDS
     if type(grid) is not dict or set(grid) != grid_fields:
@@ -587,47 +638,7 @@ def validate_measurement_diagnostics(value):
         if window["reason"] == "measured" and any(window[k] is None for k in window_fields - {"reason"}):
             _error()
     if current_schema:
-        measured_residuals = sum(
-            window['reason'] == 'measured' and window['signed_phase_error_ms'] is not None
-            for window in windows
-        )
-        if type(grid['phase_pattern']) is not str or grid['phase_pattern'] not in {
-                'unknown', 'aligned', 'consistent_offset', 'variable_phase'}:
-            _error()
-        _number(grid['phase_center_ms'], minimum=-600.0, maximum=600.0)
-        if (grid['status'] == 'verified'
-                and grid['phase_pattern'] not in {'aligned', 'unknown'}):
-            _error()
-        if (grid['phase_center_ms'] is not None
-                and grid['phase_pattern'] not in {'aligned', 'consistent_offset', 'variable_phase'}):
-            _error()
-        if grid['phase_pattern'] == 'aligned' and grid['phase_center_ms'] is not None:
-            from .downbeat import EXACT_BEAT_SYNC_TOLERANCE_SECONDS
-            # Auch ein bestätigtes Grid hat einen gemessenen Median. Er darf
-            # gespeichert werden, muss aber innerhalb derselben Sync-Grenze liegen.
-            if abs(grid['phase_center_ms']) > EXACT_BEAT_SYNC_TOLERANCE_SECONDS * 1000.0:
-                _error()
-        if grid['phase_pattern'] == 'consistent_offset':
-            from .downbeat import EXACT_BEAT_SYNC_TOLERANCE_SECONDS
-
-            if (grid['status'] != 'mismatch'
-                    or grid['phase_center_ms'] is None
-                    or abs(grid['phase_center_ms'])
-                       <= EXACT_BEAT_SYNC_TOLERANCE_SECONDS * 1000.0
-                    or measured_residuals < 3):
-                _error()
-        if grid['status'] == 'mismatch':
-            if grid['phase_pattern'] in {'consistent_offset', 'variable_phase'}:
-                pass
-            elif not (grid['phase_pattern'] == 'unknown'
-                      and grid['windows_checked'] == 0
-                      and measured_residuals == 0
-                      and grid['phase_center_ms'] is None):
-                _error()
-        if grid['status'] in {'unknown', 'unverifiable', 'unsupported'} and grid['phase_pattern'] != 'unknown':
-            _error()
-        if measured_residuals >= 3 and grid['phase_center_ms'] is None:
-            _error()
+        _validate_phase_pattern(grid, windows)
     if (value['version'] in {6, 7, 8}
             and value['phrase_unit']['source'] == 'audio_novelty'):
         from .downbeat import DOWNBEAT_RELIABLE_MIN
