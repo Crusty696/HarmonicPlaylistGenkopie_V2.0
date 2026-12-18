@@ -7,7 +7,7 @@ pytest-xdist==3.8.0
 pytest-benchmark==4.0.0
 
 # Code profiling for bottleneck detection
-py-spy==0.3.14
+py-spy==0.4.4
 
 # Optional: Memory profiling
 memory-profiler==0.61.0
