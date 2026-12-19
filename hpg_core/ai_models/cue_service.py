@@ -4,7 +4,7 @@ Ein serieller Broker nimmt Audio erst nach READY an. Das begrenzt aktive
 Übertragungen, nicht den gesamten RAM-Verbrauch der Analyseworker.
 """
 from contextlib import contextmanager
-from functools import wraps
+from functools import lru_cache, wraps
 import hashlib
 from importlib import metadata
 import hmac
@@ -90,6 +90,37 @@ def core_fingerprint(config=None):
 _CONFIG_KEYS = ('samplecnn_path', 'cue_model_path', 'prefer_directml', 'beat_model7_path', 'beat_model8_path')
 
 
+def _model_identity(path):
+    stat = os.stat(path)
+    changed = stat.st_ctime_ns
+    if os.name == 'nt':
+        # st_ctime ist unter Windows die Erstellzeit. NTFS ChangeTime erkennt
+        # auch gleich lange Ersetzungen mit wiederhergestellter mtime.
+        import ctypes
+        import msvcrt
+        with open(path, 'rb') as stream:
+            handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
+            basic = (ctypes.c_int64 * 5)()  # FILE_BASIC_INFO, vier Zeiten + Attribute
+            if not ctypes.windll.kernel32.GetFileInformationByHandleEx(
+                    handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)) or not basic[3]:
+                return None
+            changed = basic[3]
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, changed
+
+
+def _read_digest(path):
+    with open(path, 'rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+@lru_cache(maxsize=64)
+def _model_digest(path, identity):
+    digest = _read_digest(path)
+    if _model_identity(path) != identity:
+        raise OSError("Model changed during fingerprinting")
+    return digest
+
+
 def _fingerprint_components(config=None, *, include_deep_features=True):
     from ..config import MODEL_PROCESS_MEMORY_LIMIT_BYTES
     from .deep_features import config_fingerprint as deep_feature_fingerprint
@@ -105,8 +136,10 @@ def _fingerprint_components(config=None, *, include_deep_features=True):
             paths[f'{model_id}/{name}'] = str(Path(config[f'beat_{model_id}_path']) / name)
     for key, path in paths.items():
         try:
-            with open(path, 'rb') as stream:
-                identities[key] = hashlib.file_digest(stream, 'sha256').hexdigest()
+            absolute = os.path.abspath(path)
+            identity = _model_identity(absolute)
+            identities[key] = (_model_digest(absolute, identity) if identity is not None
+                               else _read_digest(absolute))
         except (OSError, ValueError):
             identities[key] = None
     # Pfade enthalten die Rekordbox-Versionsnummer; den Inhalt decken die

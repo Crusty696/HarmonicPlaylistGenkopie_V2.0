@@ -300,6 +300,7 @@ class HearingRatingDialog(QDialog):
         self._closing_result = None
         self._current_render_ready = False
         self._rendered_clips = set()
+        self._failed_file_clips = set()
         self.rating_boxes = {}
         self.sequence_boxes = {}
         self.variant_cards = []
@@ -485,6 +486,12 @@ class HearingRatingDialog(QDialog):
         if not self.variant_cards:
             return
         card = self.variant_cards[self.clip_index]
+        if (self._clip_key() in self._failed_file_clips and position > 0
+                and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+                and self.player.error() == QMediaPlayer.Error.NoError):
+            self._failed_file_clips.remove(self._clip_key())
+            self._refresh_ratings()
+            self.status_label.setText("Wiedergabe fortgesetzt.")
         if not card.position_slider.isSliderDown():
             card.position_slider.setValue(int(position))
         card.position_label.setText(f"{self._time_label(position)} / {self._time_label(self._player_duration)}")
@@ -496,19 +503,22 @@ class HearingRatingDialog(QDialog):
             card.play_button.setText("Pause" if index == self.clip_index and state == QMediaPlayer.PlaybackState.PlayingState else "Abspielen")
 
     def _playback_error(self, _error, message):
+        # Ein positives Ergebnis der laufenden Quellenprüfung darf eine
+        # inzwischen nicht mehr beurteilbare Variante nicht nachträglich bewerten.
+        self._pending_source_action = None
+        self._sequence_playing = False
+        self._current_render_ready = False
+        self._rendered_clips.discard(self._clip_key())
+        self._player_duration = 0
         if self._clip().get("spec") or self._clip().get("audio_bytes"):
-            self._sequence_playing = False
-            self._current_render_ready = False
-            self._rendered_clips.discard(self._clip_key())
-            self._player_duration = 0
             release_player_source(self.player)
             self._release_audio_buffer()
-            self._refresh_ratings()
-            self.status_label.setText(
-                f"Audio nicht abspielbar: {message}. Keine neue Bewertung möglich; vorhandene Noten bleiben unverändert."
-            )
-            return
-        self.status_label.setText(f"Audiofehler: {message}")
+        else:
+            self._failed_file_clips.add(self._clip_key())
+        self._refresh_ratings()
+        self.status_label.setText(
+            f"Audio nicht abspielbar: {message}. Keine neue Bewertung möglich; vorhandene Noten bleiben unverändert."
+        )
 
     def _release_audio_buffer(self):
         buffer, self._audio_buffer = self._audio_buffer, None
@@ -527,6 +537,7 @@ class HearingRatingDialog(QDialog):
 
     def _rating_allowed(self):
         return (self._source_check_worker is None
+                and self._clip_key() not in self._failed_file_clips
                 and (not (self._clip().get("spec") or self._clip().get("audio_bytes"))
                      or self._current_render_ready))
 
@@ -571,7 +582,9 @@ class HearingRatingDialog(QDialog):
                 f"{result.get('output', 'Prüfung fehlgeschlagen')}"
             )
             return
-        if pending is None or pending[0] != self._clip_key():
+        if pending is None:
+            return
+        if pending[0] != self._clip_key():
             self.status_label.setText("Auswahl während der Quellenprüfung geändert; Bewertung nicht gespeichert.")
             return
         pending[1]()
@@ -588,8 +601,9 @@ class HearingRatingDialog(QDialog):
 
     def _group_rendered(self):
         return all(
-            not (clip.get("spec") or clip.get("audio_bytes"))
-            or (self.pair_index, index) in self._rendered_clips
+            (self.pair_index, index) not in self._failed_file_clips
+            and (not (clip.get("spec") or clip.get("audio_bytes"))
+                 or (self.pair_index, index) in self._rendered_clips)
             for index, clip in enumerate(self._group()["clips"])
         )
 

@@ -1403,7 +1403,10 @@ class AnalysisProgressWidget(QWidget):
 
     def append_log(self, text, color=None):
         if color:
-            self.terminal.appendHtml(f'<span style="color: {color};">{text}</span>')
+            escaped = html_mod.escape(str(text))
+            self.terminal.appendHtml(
+                f'<span style="color: {color}; white-space: pre-wrap;">{escaped}</span>'
+            )
         else:
             self.terminal.appendPlainText(text)
         self.terminal.moveCursor(QTextCursor.MoveOperation.End)
@@ -6351,11 +6354,14 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             return
         if getattr(source_worker, "selection_report", None) is not None:
             self._playlist_selection_report = source_worker.selection_report
+        # Auswahl und Neuplanung koennen dieselben BPM-Ausschluesse
+        # verdecken oder nochmals melden. Jeden Titel nur einmal zaehlen.
         invalid_bpm_excluded = getattr(
-            getattr(neues_result, "graph_stats", None),
-            "invalid_bpm_excluded",
-            0,
+            getattr(neues_result, "graph_stats", None), "invalid_bpm_excluded", 0,
         )
+        worker_excluded = getattr(source_worker, "invalid_bpm_excluded", None)
+        if type(worker_excluded) is int:
+            invalid_bpm_excluded = max(invalid_bpm_excluded, worker_excluded)
         if not neues_result.tracks:
             if invalid_bpm_excluded:
                 self._finish_run(
@@ -7149,6 +7155,17 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             )
             return
 
+    def _confirm_derived_export(self, path):
+        """Der Speicherdialog bestaetigt nur den dort gewaehlten Dateinamen."""
+        if not os.path.lexists(path):
+            return True
+        return QMessageBox.question(
+            self, "Datei ersetzen?",
+            f"Die Datei existiert bereits:\n{path}\n\nDatei ersetzen?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes
+
     def export_playlist(self):
         """Playlist exportieren — M3U8 oder Rekordbox XML."""
         if not self.playlist:
@@ -7176,10 +7193,14 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 # ohne Endung ist die Datei fuer Rekordbox' XML-Import unsichtbar.
                 if not file_lower.endswith(".xml"):
                     file_path += ".xml"
+                    if not self._confirm_derived_export(file_path):
+                        return
                 self._export_rekordbox_xml(file_path)
             else:
                 if not file_lower.endswith(".m3u8"):
                     file_path += ".m3u8"
+                    if not self._confirm_derived_export(file_path):
+                        return
                 self._export_m3u8(file_path)
         except Exception as e:
             QMessageBox.critical(
@@ -7225,7 +7246,11 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             if report.status == "success" and self.current_generation_result is not None:
                 from hpg_core.saved_set import save_result
                 try:
-                    save_result(Path(file_path).with_suffix(".hpgset"), self.current_generation_result)
+                    set_path = Path(file_path).with_suffix(".hpgset")
+                    if self._confirm_derived_export(set_path):
+                        save_result(set_path, self.current_generation_result)
+                    else:
+                        set_warning = f"Vorhandenes HPG-Set beibehalten: {set_path}"
                 except (OSError, TypeError, ValueError) as exc:
                     # Die M3U8 liegt bereits auf der Platte; nur das Zusatzset fehlt.
                     logging.getLogger(__name__).warning("HPG-Set nicht gespeichert: %s", exc)
@@ -7284,7 +7309,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             )
             # L2-Fix: nur die Endung ersetzen, nicht jedes ".xml" im Pfad
             m3u8_path = os.path.splitext(file_path)[0] + ".m3u8"
-            self._export_m3u8(m3u8_path)
+            if self._confirm_derived_export(m3u8_path):
+                self._export_m3u8(m3u8_path)
         except Exception as e:
             raise Exception(f"Rekordbox-XML-Export fehlgeschlagen: {e}")
 

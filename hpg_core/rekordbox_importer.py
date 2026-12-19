@@ -14,6 +14,7 @@ Features:
 """
 
 import logging
+from functools import lru_cache
 import math
 import os
 import ntpath
@@ -32,6 +33,44 @@ from .rekordbox_readonly import ReadOnlyRekordboxError
 
 logger = logging.getLogger(__name__)
 _detail_uncertain = ContextVar("rekordbox_detail_uncertain", default=False)
+
+
+# Rekordbox speichert ganze Sekunden. Reserve fuer Rundung und Encoder-Padding.
+_DURATION_TOLERANCE = 2.0
+
+
+@lru_cache(maxsize=4096)
+def _header_duration(path, size, mtime_ns, ctime_ns, inode):
+    """Nur Metadaten lesen. Ein defekter Xing-Header kann die Dauer verdoppeln."""
+    info = mutagen.File(path).info
+    length = float(info.length)
+    if not math.isfinite(length) or length <= 0:
+        return None
+    if os.path.splitext(path)[1].lower() == ".mp3":
+        bitrate = getattr(info, "bitrate", 0)
+        if not bitrate or getattr(info, "sketchy", False):
+            return None
+        # Die Bitrate dient nur als Plausibilitaetsveto. Taggroessen oder
+        # eine andere Dateigroesse in Rekordbox sind kein Ablehnungsgrund.
+        if abs(size * 8 / bitrate - length) > max(5.0, length * 0.05):
+            return None
+    return length
+
+
+def _duration_conflicts(path, recorded):
+    if not recorded:
+        return False
+    try:
+        stat = os.stat(path)
+        actual = _header_duration(os.path.abspath(path), stat.st_size, stat.st_mtime_ns,
+                                  stat.st_ctime_ns, stat.st_ino)
+    except (OSError, mutagen.MutagenError, AttributeError, TypeError, ValueError, OverflowError):
+        return False
+    if actual is None or abs(actual - recorded) <= _DURATION_TOLERANCE:
+        return False
+    logger.warning("Rekordbox-Pfad verworfen: Dauer %.3f s statt %.3f s (%s)",
+                   actual, recorded, path)
+    return True
 
 
 def _tag_evidence(files, keys):
@@ -966,7 +1005,10 @@ class RekordboxImporter:
             )
             return None
         if normalized_path in self.track_cache:
-            return self.track_cache[normalized_path]
+            record = self.track_cache[normalized_path]
+            if _duration_conflicts(file_path, record.duration):
+                return None
+            return record
 
         # Ein gleicher Dateiname belegt keine identischen Audiobytes. Auch
         # eindeutige Basenames duerfen BPM, Key, Cues und ANLZ nicht freigeben.

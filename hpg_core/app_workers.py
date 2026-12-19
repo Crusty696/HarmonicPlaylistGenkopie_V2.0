@@ -749,6 +749,7 @@ class PlaylistGenerationWorker(QThread):
         self.transition_history_path = transition_history_path
         self.transition_repeats = (0, 0)
         self.selection_report = None
+        self.invalid_bpm_excluded = 0
 
     def request_cancel(self):
         self.requestInterruption()
@@ -758,6 +759,7 @@ class PlaylistGenerationWorker(QThread):
             return
         try:
             from hpg_core.playlist import _complete_run_scoring_context, generate_playlist_result
+            from .models import is_valid_bpm
             from .playlist_results import OrderProgress
             from .playlist_selection import load_transition_rotation, transition_history_key
 
@@ -775,6 +777,28 @@ class PlaylistGenerationWorker(QThread):
             library = tracks_snapshot
             if self.isInterruptionRequested():
                 return
+            # Vorauswahl und Audio-Pruefung bauen den Graphen mit einer
+            # Teilmenge neu auf. BPM-Ausschluesse am Eingang sichern.
+            valid = [track for track in tracks_snapshot if is_valid_bpm(getattr(track, "bpm", None))]
+            self.invalid_bpm_excluded = len(tracks_snapshot) - len(valid)
+            if not self.selection_length:
+                from .pair_candidates import _phrase_points_usable
+
+                # Bei „Alle“ muss jeder Titel mindestens einen Nachbarn haben.
+                # Nur abgeschlossene Messungen vorab beurteilen. Das gleiche
+                # Paar-Gate berücksichtigt auch separate Audio- und PSSI-Anker.
+                if len(valid) > 1:
+                    blocked = [track.fileName or track.filePath for track in valid
+                               if track.beatgrid_status != "unknown" and not _phrase_points_usable(track)]
+                    if blocked:
+                        names = ", ".join(blocked[:3])
+                        if len(blocked) > 3:
+                            names += f" und {len(blocked) - 3} weitere"
+                        raise ValueError(
+                            f"Keine vollständige Kette für alle {len(valid)} Titel möglich. "
+                            f"Taktanfang unsicher ({len(blocked)} Titel): {names}. "
+                            "Wähle eine kürzere Playlist oder passe den Filter an."
+                        )
             if self.selection_length:
                 from .playlist import calculate_compatibility, calculate_transition_objective
                 from .playlist_selection import select_tracks

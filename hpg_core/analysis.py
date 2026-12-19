@@ -1663,6 +1663,19 @@ def _section_audio_slice(section, audio_windows, sr, fallback_cache=None):
     return np.empty(0, dtype=np.float32), fallback_cache, (0, 0)
 
 
+def _section_features(audio, sr, cache, sample_range):
+    """Lokale Messungen mit dem HPSS-Kontext des zugehoerigen Audiofensters."""
+    if len(audio) <= sr:
+        return {}
+    bass, mids, highs = analyze_frequency_bands(audio, sr)
+    ratio, flatness = analyze_rhythm_complexity(audio, sr, cache, sample_range=sample_range)
+    fields = dict(avg_bass=bass, avg_mids=mids, avg_highs=highs,
+                  percussive_ratio=ratio, spectral_flatness=flatness)
+    if len(audio) >= BASS_KENNWERTE_MIN_SEC * sr:
+        fields['sub_energy'], fields['bass_punch'] = bass_kennwerte(audio, sr)
+    return fields
+
+
 def _kandidaten_berechnen(
     file_path: str, *, pfad: str, bpm: float, duration: float, first_downbeat: float,
     downbeat_confidence: float, phrase_confidence: float, phrase_anchor: float | None,
@@ -1895,6 +1908,7 @@ def analyze_structure_windows(
             phrase_unit_margin=head.phrase_unit_margin,
             cue_diagnostics=head.cue_diagnostics + tail.cue_diagnostics,
         )
+        merged._section_audio_windows = head._section_audio_windows
         return merged, coverage, tail_end >= duration - 1.0
 
 
@@ -3468,7 +3482,8 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
         if file_size > SECURITY_MAX_FILE_SIZE:
             logger.warning("Datei wegen Groessenlimit uebersprungen: %s", file_path)
             return None
-        if cache_policy != "only":
+        defer_mp3 = cache_policy == "reuse" and os.path.splitext(file_path)[1].lower() == ".mp3"
+        if cache_policy != "only" and not defer_mp3:
             file_duration = _get_file_duration(file_path)
             if not np.isfinite(file_duration) or file_duration <= 0.0:
                 logger.warning("Datei hat keine gueltige Audiodauer: %s", file_path)
@@ -3574,6 +3589,9 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
     if cached_track:
         cached_mode = getattr(cached_track, "analysis_mode", None)
         if cached_mode in VALID_ANALYSIS_MODES:
+            if defer_mp3 and not 0 < cached_track.duration <= SECURITY_MAX_TRACK_DURATION:
+                logger.warning("Cache-Dauer ausserhalb des Limits: %s", file_path)
+                return None
             from .ai_models.deep_features import attach as attach_deep_features
             from .ai_models.deep_features import needs_refresh as deep_features_need_refresh
             if refresh_cached_features and deep_features_need_refresh(cached_track):
@@ -3596,6 +3614,17 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
             cached_mode,
             os.path.basename(file_path),
         )
+
+    if defer_mp3:
+        # Der Reader zaehlt MP3-Frames linear. Erst bei einem echten Miss lesen.
+        try:
+            file_duration = _get_file_duration(file_path)
+        except OSError as error:
+            logger.warning("MP3-Dauer nicht lesbar: %s", error)
+            return None
+        if not 0 < file_duration <= SECURITY_MAX_TRACK_DURATION:
+            logger.warning("MP3-Dauer ausserhalb des Limits: %s", file_path)
+            return None
 
     logger.info(f"Analysiere: {os.path.basename(file_path)}")
 
@@ -3979,31 +4008,9 @@ def _analyze_rekordbox_path(
                 sec_dict, section_audio_windows, sr, feature_cache,
             )
 
-            if len(y_seg) > sr: # At least 1 second
-                # Frequency Bands
-                b, m, h = analyze_frequency_bands(y_seg, sr)
-                sec_dict['avg_bass'] = b
-                sec_dict['avg_mids'] = m
-                sec_dict['avg_highs'] = h
-
-                # Rhythm & Texture
-                percussive_ratio, spectral_flatness = analyze_rhythm_complexity(
-                    y_seg, sr, section_cache,
-                    sample_range=sample_range,
-                )
-                sec_dict['percussive_ratio'] = percussive_ratio
-                sec_dict['spectral_flatness'] = spectral_flatness
-
-                # Bassdruck der Sektion fuer den Nahtstellen-Vergleich
-                # (Spec 5.3). Zu kurze Sektionen bekommen die Schluessel
-                # NICHT — transition_features faellt dann auf das
-                # Trackmittel zurueck, statt einen aus wenigen Frames
-                # geschaetzten Wert vorzutaeuschen.
-                if len(y_seg) >= BASS_KENNWERTE_MIN_SEC * sr:
-                    sec_sub, sec_punch = bass_kennwerte(y_seg, sr)
-                    sec_dict['sub_energy'] = sec_sub
-                    sec_dict['bass_punch'] = sec_punch
-            else:
+            if len(y_seg) > sr:
+                sec_dict.update(_section_features(y_seg, sr, section_cache, sample_range))
+            elif sec_dict.get("label") != "unanalysed":
                 # Audit-Fix 2026-07-21: Sektion liegt ausserhalb des geladenen
                 # Audiofensters (Fast-Path 360s / Full 600s) oder ist zu kurz.
                 # Vorher wurden hier harte 0.0-Platzhalter geschrieben, die den
@@ -4611,26 +4618,7 @@ def _analyze_audio_path(
                     sec_dict, section_audio_windows, sr, feature_cache,
                 )
 
-                if len(y_seg) > sr:
-                    b, m, h = analyze_frequency_bands(y_seg, sr)
-                    percussive_ratio, spectral_flatness = analyze_rhythm_complexity(
-                        y_seg, sr, section_cache,
-                        sample_range=sample_range,
-                    )
-                    sec_dict.update({
-                        'avg_bass': b,
-                        'avg_mids': m,
-                        'avg_highs': h,
-                        'percussive_ratio': percussive_ratio,
-                        'spectral_flatness': spectral_flatness,
-                    })
-
-                    # Bassdruck der Sektion fuer den Nahtstellen-Vergleich
-                    # (Spec 5.3), gleiche Regel wie im Rekordbox-Fast-Path.
-                    if len(y_seg) >= BASS_KENNWERTE_MIN_SEC * sr:
-                        sec_sub, sec_punch = bass_kennwerte(y_seg, sr)
-                        sec_dict['sub_energy'] = sec_sub
-                        sec_dict['bass_punch'] = sec_punch
+                sec_dict.update(_section_features(y_seg, sr, section_cache, sample_range))
                 updated_sections.append(sec_dict)
             section_dicts = updated_sections
 

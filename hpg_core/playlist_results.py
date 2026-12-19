@@ -300,6 +300,12 @@ class PlaylistGenerationResult:
     path_stats: PathStats
     bpm_tolerance: float
 
+    @property
+    def all_transitions_planned(self) -> bool:
+        """Vollständigkeit der Pläne, unabhängig von einer späteren Audioprüfung."""
+        return (bool(self.tracks) and len(self.recommendations) == len(self.tracks) - 1
+                and all(item.plan is not None for item in self.recommendations))
+
     def quality_dict(self) -> dict[str, float]:
         return dict(self.quality)
 

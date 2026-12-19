@@ -46,6 +46,7 @@ from .set_timeline import (
 )
 
 from .models import (
+    is_valid_bpm,
     Track,
     key_to_camelot,
     effective_bpm_diff,
@@ -3028,17 +3029,11 @@ def generate_playlist_result(
     for ordinal, candidate in enumerate(tracks):
         _check_cancel(cancel_check)
         bpm_value = getattr(candidate, "bpm", None)
-        try:
-            bpm_numeric = float(bpm_value)
-        except (TypeError, ValueError):
-            logger.warning("Track ohne gueltige BPM ausgeschlossen: %s", candidate.filePath)
+        if not is_valid_bpm(bpm_value):
+            logger.warning("Track ohne gueltige positive BPM ausgeschlossen: %s", candidate.filePath)
             continue
 
-        if not math.isfinite(bpm_numeric) or bpm_numeric <= 0:
-            logger.warning("Track ohne positive BPM ausgeschlossen: %s", candidate.filePath)
-            continue
-
-        candidate.bpm = bpm_numeric
+        candidate.bpm = float(bpm_value)
         valid_tracks.append(candidate)
         valid_ordinals.append(ordinal)
         if not getattr(candidate, "camelotCode", ""):
@@ -3135,6 +3130,12 @@ def generate_playlist_result(
         cancel_check=cancel_check,
         ranked_boundaries=ranked_boundaries,
     )
+    if not generation_result.all_transitions_planned:
+        logger.warning("Playlist unvollständig: %d Übergänge ohne Plan.",
+                       generation_result.path_stats.unplanned)
+        for rec in generation_result.recommendations:
+            if rec.plan is None:
+                logger.info("Übergang %d → %d: %s", rec.index + 1, rec.index + 2, rec.notes)
     quality = generation_result.quality_dict()
     logger.info(
         f"Playlist-Qualitaet ({mode}): "

@@ -761,3 +761,76 @@ def test_group_best_choice_requires_all_rendered_and_error_revokes_it(qtbot):
     assert len(saved) == 1
     assert session["groups"][0]["clips"][1]["ratings"]["note"] == "3"
     dialog._audio_worker = None
+
+
+def test_failed_wav_blocks_only_affected_clip_until_playback_resumes(qtbot, monkeypatch, tmp_path):
+    from hpg_core.hearing_panel import HearingRatingDialog, QMediaPlayer
+
+    monkeypatch.setattr(QMediaPlayer, "setSource", lambda self, url: None)
+    session = {"mode": "kandidaten", "groups": [{"id": "p1", "ratings": {},
+        "clips": [{"pair_id": "p1", "clip_id": f"c{i}", "path": tmp_path / f"{i}.wav",
+                   "ratings": {"note": "3"}, "gewaehlt": ""} for i in (1, 2)]}]}
+    saved = []
+    dialog = HearingRatingDialog(session, save=lambda route, data: saved.append((route, data)))
+    qtbot.addWidget(dialog)
+    dialog._playback_error(QMediaPlayer.Error.FormatError, "WAV fehlerhaft")
+    assert not dialog.rating_boxes["note"].isEnabled()
+    dialog._rate("note", 4)
+    dialog._choose(True)
+    assert saved == [] and dialog._clip()["ratings"]["note"] == "3"
+    dialog.next_clip_button.click()
+    assert dialog.rating_boxes["note"].isEnabled()
+    assert not dialog.best_button.isEnabled()
+    dialog.rating_boxes["note"].setCurrentIndex(5)
+    assert saved == [("/note", {"pair_id": "p1", "clip_id": "c2", "dimension": "note", "note": 5})]
+    dialog.previous_clip_button.click()
+    assert not dialog.rating_boxes["note"].isEnabled()
+    dialog._update_player_position(0)
+    assert not dialog.rating_boxes["note"].isEnabled()
+    monkeypatch.setattr(dialog.player, "playbackState", lambda: QMediaPlayer.PlaybackState.PlayingState)
+    monkeypatch.setattr(dialog.player, "error", lambda: QMediaPlayer.Error.NoError)
+    dialog._update_player_position(100)
+    assert dialog.rating_boxes["note"].isEnabled()
+    assert dialog.best_button.isEnabled()
+    assert dialog._clip()["ratings"]["note"] == "3"
+
+
+def test_playback_error_revokes_pending_source_checked_rating(qtbot, monkeypatch):
+    from hpg_core.hearing_panel import HearingRatingDialog, QMediaPlayer
+
+    clip = {"pair_id": "001", "path": None, "spec": {"mock": True}, "ratings": {"bewertung": "2"}}
+    saved = []
+    dialog = HearingRatingDialog(
+        {"mode": "einzel", "groups": [{"id": "001", "clips": [clip], "ratings": {}}]},
+        save=lambda route, payload: saved.append((route, payload)))
+    qtbot.addWidget(dialog)
+    worker = object()
+
+    def defer(_clips, action):
+        dialog._source_check_worker = worker
+        dialog._pending_source_action = (dialog._clip_key(), action)
+
+    monkeypatch.setattr(dialog, "_check_sources_before_rating", defer)
+    dialog._current_render_ready = True
+    dialog._rate("bewertung", 4)
+    assert dialog._pending_source_action is not None
+    dialog._playback_error(QMediaPlayer.Error.FormatError, "Fehler")
+    dialog._source_check_done(worker, {"ok": True})
+    dialog._source_check_worker = None
+    assert saved == [] and clip["ratings"]["bewertung"] == "2"
+
+
+def test_file_disappears_after_session_load_new_rating_blocked(qtbot, tmp_path):
+    from hpg_core.hearing_panel import HearingRatingDialog
+
+    clip = {"pair_id": "001", "path": tmp_path / "missing.wav", "ratings": {"bewertung": "5"}}
+    saved = []
+    dialog = HearingRatingDialog(
+        {"mode": "einzel", "groups": [{"id": "001", "clips": [clip], "ratings": {}}]},
+        save=lambda route, data: saved.append((route, data)))
+    qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: "nicht abspielbar" in dialog.status_label.text(), timeout=5000)
+    assert "vorhandene Noten bleiben unverändert" in dialog.status_label.text()
+    assert not dialog.rating_boxes["bewertung"].isEnabled()
+    dialog._rate("bewertung", 1)
+    assert not saved and clip["ratings"]["bewertung"] == "5"

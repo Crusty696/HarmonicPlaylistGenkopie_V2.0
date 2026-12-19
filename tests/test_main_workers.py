@@ -5260,3 +5260,70 @@ def test_windll_bootstrap_survives_any_oserror(monkeypatch):
     monkeypatch.setitem(sys.modules, "ctypes", fake_ctypes)
     monkeypatch.setattr(sys, "platform", "win32")
     exec(compile(block, "main_bootstrap", "exec"), {"sys": sys})
+
+@pytest.mark.parametrize("suffix,selected", [
+    (".xml", "Rekordbox XML (*.xml)"), (".m3u8", "M3U8 Playlist (*.m3u8)"),
+])
+@pytest.mark.parametrize("agree", [False, True])
+def test_export_checks_final_path_after_adding_suffix(qtbot, tmp_path, monkeypatch, suffix, selected, agree):
+  window = _window(qtbot, monkeypatch)
+  window.playlist = [Track(filePath="source.wav", fileName="source.wav")]
+  path = tmp_path / ("set" + suffix)
+  path.write_text("vorhanden", encoding="utf8")
+  monkeypatch.setattr(main.QFileDialog, "getSaveFileName", lambda *args: (str(tmp_path / "set"), selected))
+  buttons = main.QMessageBox.StandardButton
+  question = Mock(return_value=buttons.Yes if agree else buttons.No)
+  monkeypatch.setattr(main.QMessageBox, "question", question)
+  export = Mock()
+  monkeypatch.setattr(window, "_export_rekordbox_xml" if suffix == ".xml" else "_export_m3u8", export)
+  window.export_playlist()
+  question.assert_called_once()
+  assert str(path) in question.call_args.args[2]
+  assert question.call_args.args[-1] == buttons.No
+  if agree:
+    export.assert_called_once_with(str(path))
+  else:
+    export.assert_not_called()
+  assert path.read_text(encoding="utf8") == "vorhanden"
+
+
+def test_declined_xml_fallback_keeps_existing_playlist(qtbot, tmp_path, monkeypatch):
+  window = _window(qtbot, monkeypatch)
+  target = tmp_path / "set.m3u8"
+  target.write_text("original", encoding="utf8")
+  monkeypatch.setattr(main, "RekordboxXMLExporter", Mock(side_effect=ImportError()))
+  monkeypatch.setattr(main.QMessageBox, "critical", Mock())
+  monkeypatch.setattr(main.QMessageBox, "question", Mock(return_value=main.QMessageBox.StandardButton.No))
+  export = Mock()
+  monkeypatch.setattr(window, "_export_m3u8", export)
+  window._export_rekordbox_xml(str(tmp_path / "set.xml"))
+  export.assert_not_called()
+  assert target.read_text(encoding="utf8") == "original"
+
+
+def test_declined_sidecar_keeps_set_and_export_history(qtbot, tmp_path, monkeypatch):
+  window = _window(qtbot, monkeypatch)
+  target = tmp_path / "set.hpgset"
+  target.write_text("original", encoding="utf8")
+  window.current_generation_result = SimpleNamespace(mode="Warm-Up")
+  report = ExportReport(status="success", output_path=str(tmp_path / "set.m3u8"),
+                        tracks_written=1, cues_written=0, beatgrids_written=0)
+  monkeypatch.setattr(main, "M3U8Exporter", lambda: SimpleNamespace(export=Mock(return_value=report)))
+  monkeypatch.setattr(main.QMessageBox, "question", Mock(return_value=main.QMessageBox.StandardButton.No))
+  warning = Mock()
+  monkeypatch.setattr(main.QMessageBox, "warning", warning)
+  history = Mock(return_value="")
+  monkeypatch.setattr(window, "_record_successful_playlist_export", history)
+  window._export_m3u8(str(tmp_path / "set.m3u8"))
+  history.assert_called_once_with(report)
+  assert "beibehalten" in warning.call_args.args[2]
+  assert target.read_text(encoding="utf8") == "original"
+
+
+def test_progress_log_preserves_colored_traceback_as_text(qtbot):
+  widget = main.AnalysisProgressWidget()
+  qtbot.addWidget(widget)
+  message = "Traceback <module> & <b>name</b>\n    line 7"
+  widget.append_log(message, "#ff1122")
+  widget.append_log("weiter")
+  assert widget.terminal.toPlainText() == message + "\nweiter"
