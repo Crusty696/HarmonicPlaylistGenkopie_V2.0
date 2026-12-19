@@ -39,9 +39,9 @@ requests==2.34.2   # HTTP-Client fuer ai_engine/ai_launcher
 lmstudio==1.5.0    # Explizite GPU-Konfiguration eigener lokaler Modellinstanzen
 
 # Test-Toolchain - von pytest.ini vorausgesetzt (-n auto, --cov, qtbot)
-pytest==9.1.1
+pytest==9.2.0
 pytest-cov==7.1.0
-pytest-xdist==3.8.0
+pytest-xdist==3.9.0
 pytest-qt==4.5.0
 
 # Reproduzierbarer Frozen-Build
