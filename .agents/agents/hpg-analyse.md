@@ -39,8 +39,8 @@ Kandidatenvertrag nachweisen. Konsumenten im Audio-Analysis-Skill nachlesen.
 
 ## Native Analyse
 
-Beide Analysepfade verwenden native Beats und Phrasen aus `hpg_core/ai_models/`.
-Die DSP-Head-/Tail-Fenster beschreiben nicht die gesamte native Abdeckung.
+Der Rekordbox-EXE-Weg ist seit 19.12.2026 entfernt; `hpg_core/ai_models/` enthaelt
+die Beatmodelle und validiert nur noch alte native Snapshots.
 Quellgebundene Snapshots wiederverwenden; Konfiguration und Audioausrichtung
 pruefen. `native_candidate` bleibt von unabhaengiger musikalischer Bestaetigung
 getrennt. Aktueller Verbraucher- und Cachevertrag steht im Code.

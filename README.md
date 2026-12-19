@@ -55,7 +55,8 @@ eingerichtet; Installationen benötigen im Agentenauftrag eine ausdrückliche Fr
 ## Analyse und Vorschau
 
 - Tempo, Tonart/Camelot, Energie, Lautheit, Groove, Bass und Klangmerkmale.
-- Native Beat-/Takt-/Phrasenanalyse mit geprüfter Herkunft und Audio-Rasterprüfung;
+- Beat-, Takt- und Phrasenanalyse mit geprüfter Herkunft und Audio-Rasterprüfung,
+  unabhängig von der installierten Rekordbox-Version;
   DSP-Merkmalsfenster und optionale Rekordbox-Metadaten ergänzen den Ablauf.
 - Lokale Mixpunkt-Kandidaten und gemeinsame Kettenwahl für benachbarte Tracks.
 - Ein gemeinsames `PlaylistGenerationResult` mit `TransitionPlan`-Daten für

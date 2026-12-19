@@ -33,10 +33,10 @@ main.AnalysisWorker.run              [hpg_core/app_workers.py; Dienstbindung mai
         b Rekordbox-Signatur -> Cache-Key -> SQLite-Lookup   << CACHE HIER
         c Miss -> Fast-Path (Rekordbox-BPM/Key, librosa 360 s)
                   oder Voll-Path (librosa 600 s + 180 s Tail)
-        d Native Beats + Audio-Rasterpruefung in beiden Pfaden
-          -> Anker -> native Phrasen/PSSI -> Struktur -> Mixpoints
+        d Beatmodelle + Audio-Rasterpruefung in beiden Pfaden
+          -> Anker -> PSSI-Phrasen -> Struktur -> Mixpoints
         e Cue-Override (nur benannte Cues, Rekordbox)
-        f Mixpunkt-Kandidaten (native Phrasen, PSSI, Cues, Sektionen, Analyzer)
+        f Mixpunkt-Kandidaten (PSSI, Cues, Sektionen, Analyzer)
           -> gemaess Cachepolitik persistieren
   3 apply_resource_limits (Ressourcenfilter)
   4 analysis_done -> MainWindow.analysis_finished  [main.py]

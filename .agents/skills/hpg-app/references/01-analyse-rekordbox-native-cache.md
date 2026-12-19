@@ -45,14 +45,15 @@
 - **PSSI-Phrasen:** Werden in beiden Pfaden nur bei `beatgrid_source == "rekordbox"` und verifiziertem Grid uebernommen. Unbekannte neuere pyrekordbox-Tags (wie `PVDI`) liefern eine Warnung, blockieren PQTZ/PSSI aber nicht.
 
 ### Native Rekordbox-Modelle & Laufzeit (`hpg_core/ai_models/`)
-- **Gepinnter Binary-Vertrag (`rekordbox_runtime.py`):**
-  - Standardpfad `DEFAULT_REKORDBOX_ROOT = C:\Program Files\rekordbox\rekordbox 7.2.19` (Override via `HPG_REKORDBOX_ROOT`).
-  - `pinned_native_exe_available` prueft den exakten SHA-256 der `rekordbox.exe`! Ist lokal z. B. nur Rekordbox `7.3.0` installiert, lehnt HPG die EXE ohne expliziten verifizierten Adapter-Abgleich mit `unsupported_rekordbox_executable` ab -> `native_beat_analysis` und `native_phrase_analysis` gehen sauber auf `disabled` / `model_unavailable`. Niemals Hash-Checks blind aushebeln!
-- **Native Audio Reader (`native_audio_reader.py`, `reader_contract.py`):**
-  - Unterstuetzt im Factory-Vertrag WAV, AIFF, MP3, FLAC, AAC und M4A/MP4 (mit gesonderter ALAC-Erkennung). **OGG und WMA gehoeren NICHT zur nativen Factoryliste.**
+- **Unabhaengig von der Rekordbox-Version (seit 19.12.2026):** HPG laedt keine Rekordbox-EXE oder -DLL mehr. Aus der Installation kommen nur Modelldateien.
+  - `model_store.py` kopiert sie hash-geprueft nach `%LOCALAPPDATA%\HPG\rekordbox_models` (Override `HPG_MODEL_STORE_DIR`, `off` schaltet ab). Nach einem Rekordbox-Update arbeitet HPG mit dieser Kopie weiter.
+  - `rekordbox_runtime.py` waehlt die numerisch hoechste installierte Version; `HPG_REKORDBOX_ROOT` hat Vorrang. `log_runtime_status` meldet den Modellstand beim Start.
+  - `native_beat_analysis` und `native_phrase_analysis` stehen bei neuen Analysen immer auf `disabled`. Alte `HPG_NATIVE_*`-Schalter erzeugen nur einen Loghinweis. Alte `ok`-Snapshots gelten nur mit vollstaendiger Herkunft (`native_provenance.py`).
+- **Audio Reader (`native_audio_reader.py`, `reader_contract.py`):**
+  - Dekodiert nur mit SoundFile, SoXR und audioread. Manche MP3-Metadaten nennen mehr Frames, als der Decoder liefert: Frames durch Lesen bis zum leeren Block zaehlen, nicht per `info.frames` oder `sf.blocks`.
 - **Prozessisolation & Zusatzmodelle (`process_runtime.py`, `deep_feature_runtime.py`, `directml_device.py`):**
   - Gemeinsamer Modellprozess ist per Windows-Job-Limit auf `MODEL_PROCESS_MEMORY_LIMIT_BYTES = 4 GiB` gedeckelt.
-  - `native_track_beats.py` + `native_beat_pipeline_worker.py`: Snapshot-Wiederverwendung prueft Quelle und Konfiguration.
+  - `native_track_beats.py`: prueft nur noch gespeicherte Snapshots (`validate_snapshot`, `has_verified_grid`).
   - `deep_feature_runtime.attach`: An beiden Analyse-/Refresh-Stellen verdrahtet. Aktivierung ueber Umgebungsvariablen `HPG_EMBEDDINGS=1` (180 s Budget, laeuft vor Stems) und `HPG_STEMS=1` (`MAX_STEM_TIMEOUT_SECONDS`). Standardmaessig aus!
 
 ---

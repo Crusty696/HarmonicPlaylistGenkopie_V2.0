@@ -1,5 +1,8 @@
 # Rekordbox Deep Analysis und Taktzuverlaessigkeit – integrierter Implementierungsplan
 
+> **Stand 19.12.2026:** Der native Weg über `rekordbox.exe`, `tensorflow_cc.dll` und
+> `libmpg123.dll` ist vollständig entfernt. Alle Abschnitte dazu sind Historie.
+
 > **Aktueller Abgleich 07.11.2026:** Die historische Tabelle unter
 > „Read-only Bestandsabgleich“ beschreibt den damaligen Stand und ist keine
 > heutige Aufgabenliste. `Track` enthält inzwischen `stem_analysis` und

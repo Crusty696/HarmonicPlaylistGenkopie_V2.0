@@ -21,6 +21,15 @@ seinen echten nativen Diagnoseanker; fehlende Diagnosen nicht durch erfundene
 Werte oder gelockerte Validierung ersetzen. Vorhandene Deep-Sky-Ergebnisse
 aus der Übergabe vom 20.10. nicht erneut berechnen.
 
+## Kennungswechsel ohne Ergebnisaenderung
+
+`cue_service.core_fingerprint()` steckt in jedem Cache-Key. Aendert ein Umbau
+diese Kennung (Reader-Vertrag, Laufzeitversionen, Modellhashes), gilt die ganze
+Bibliothek als veraltet. Vor einem Volllauf deshalb Alt und Neu an einer
+Stichprobe Feld fuer Feld vergleichen. Sind die Ergebnisse gleich, nach Davids OK und
+einer Sicherung nur Titel mit gleicher Datei- und Rekordbox-Signatur uebernehmen
+(19.12.2026: 1782 Titel uebernommen statt neu gerechnet).
+
 ## CACHE_VERSION — wo und wann
 
 Den aktuellen Wert von `CACHE_VERSION` in **`hpg_core/caching.py`** lesen — nicht in `config.py`. Die folgenden Versionsangaben erklären historische Vertragsänderungen; sie sind keine Zielversion. Cache 85 umfasst die bestätigte reine Rekordbox-Phasenoffset-Korrektur ohne Bar-Rotation. Cache 86 verwirft Rotation-0-Korrekturen, die den Anker über eine Bar-Grenze wickeln würden. Cache 87 berücksichtigt die wirksame Phrase-Unit bereits in der internen Mix-In/Out-Kandidatensuche und deren Guards. Cache 88 verwendet den Median aller sechs konsistenten Tempoausgaben statt des ersten Werts. Cache 89 persistiert strukturierte Tempoentscheidungsdiagnosen im Messschema v7. Cache 90 erhält alle sechs Modell-BPM-Werte samt Modell-ID und Fensterstart; die v7-Validierung leitet bei sechs Werten Median und Spread daraus neu ab, verwirft widersprüchliche Payloads und bindet akzeptierte Tempi an die bestehende 2%-Grenze.

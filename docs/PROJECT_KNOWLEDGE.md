@@ -44,16 +44,15 @@ Weg zum aktuellen Code. Sie ist keine Produktabnahme.
 - App-Version und Python-Mindestversion: `hpg_core/app_metadata.py`.
 - Cache-Version und genaue Validierung: `hpg_core/caching.py`; keine alte
   Versionszahl aus einem Bericht als Sollwert übernehmen. Alte Datenbanken erhalten.
-- `analysis.analyze_track` verbindet Cachepolitik, DSP-Merkmale, native Beats,
-  Audio-Rasterprüfung, native Phrasen und lokale Mixpunkt-Kandidaten in beiden
+- `analysis.analyze_track` verbindet Cachepolitik, DSP-Merkmale, Beatmodelle,
+  Audio-Rasterprüfung, Phrasen und lokale Mixpunkt-Kandidaten in beiden
   Analysepfaden. `cache_policy='fresh'` ist von Wiederverwendung zu unterscheiden.
-- Native Beatpipeline: `hpg_core/ai_models/native_track_beats.py` und
-  `native_beat_pipeline_worker.py`. Snapshot-Wiederverwendung prüft Quelle und
-  Konfiguration; alte Audioausrichtung wird nicht ungeprüft übernommen.
-- Native Reader: `hpg_core/ai_models/native_audio_reader.py`. Die alte Aussage
-  „nur WAV/AIFF“ ist überholt: Der Factory-Vertrag enthält außerdem MP3, FLAC,
-  AAC und M4A/MP4, mit gesonderter ALAC-Auswahl. Eine vorhandene Factory ist
-  kein Laufzeitnachweis für jede Datei, Bitbreite oder Codecvariante.
+- Der Aufruf der Rekordbox-EXE wurde am 19.12.2026 entfernt. `native_track_beats.py`
+  und `native_phrase_adapter.py` prüfen nur noch alte Snapshots; neue Analysen
+  melden `disabled`. Modelle liegen als hash-geprüfte Kopie unter
+  `%LOCALAPPDATA%\HPG\rekordbox_models` (`model_store.py`).
+- Audio Reader: `hpg_core/ai_models/native_audio_reader.py`, nur mit SoundFile,
+  SoXR und audioread, ohne Rekordbox-Dateien.
 - Native Taktposition darf nach Nutzerfreigabe bei verifiziertem nativen Grid
   für Playlist und Hörproben verwendet werden. `native_candidate` bleibt ein
   sichtbarer, nicht unabhängig musikalisch bestätigter Status. Verbraucher:

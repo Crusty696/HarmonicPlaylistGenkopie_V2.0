@@ -54,18 +54,9 @@ Ein erfolgreicher Nulltensor-Smoke-Test beweist keine Audioqualität.
 
 
 
-## Nativer Phrasenpfad (15.10.2026)
-`hpg_core/ai_models/native_phrase_adapter.py` bindet einen hashgepinnten
-Rekordbox-EXE-Ausschnitt über einen separaten Einmalprozess ein. Der bestehende
-serielle Cue-Broker beendet vorher seine ONNX/TF-Lane; keine gleichzeitigen
-4-GiB-Modellbudgets. Fast-/Vollpfad teilen diesen Aufruf. `native_phrase_analysis`
-bleibt getrennt von importiertem PSSI; der aktuelle Cachevalidator prueft Herkunft und aktive
-`phrase_grid`-Quelle. Native Kandidaten heißen `native_phrase`, erhalten keinen
-PSSI-Konfidenzbonus. PSSI hat Vorrang. Nur technisch bestätigte und nicht
-Takt-gesperrte Grids; bestehende Synchron-/Coverage-Gates bleiben erforderlich.
-`HPG_NATIVE_PHRASE=0` deaktiviert den nativen Weg. Bekannte Tonarten verwenden die ausgelesene native Tabelle; unbekannte Tonarten
-verwenden ausdrücklich den belegten Unknown-Fallback 0. Der Cache bindet diese
-Herkunft an die Track-Tonart. Das letzte Ende stammt aus Header[6] des nativen
-Generators, auf das bestätigte einsbasierte Beatraster abgebildet. Der einzelne native Original-WAV-Lauf ist kein Nachweis der
-musikalischen Qualität oder des vollständigen App-Ablaufs. Aktueller Belegstand
-steht im Auftrag, nicht in einer duplizierten Statusliste hier.
+## Nativer Phrasenpfad: entfernt (19.12.2026)
+Der Aufruf der Rekordbox-EXE fuer Phrasen und Beats ist ausgebaut, damit HPG
+nicht von einer Rekordbox-Version abhaengt. Nicht wieder einfuehren.
+`native_phrase_adapter.py` und `native_track_beats.py` validieren nur noch alte
+Snapshots. Phrasen kommen aus importiertem PSSI oder der eigenen Audioanalyse.
+Modelle liefert `model_store.py` als hash-gepruefte Kopie.
