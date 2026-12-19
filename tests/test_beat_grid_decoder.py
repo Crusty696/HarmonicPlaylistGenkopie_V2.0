@@ -67,15 +67,14 @@ def test_decoder_result_passes_the_pipeline_contract():
     assert result["algorithm_version"].startswith("hpg-beat-grid-")
 
 
-def test_models_run_without_a_pinned_rekordbox_program(monkeypatch, tmp_path):
-    from hpg_core.ai_models import beat_predictor as bp, rekordbox_runtime
+def test_models_run_without_a_rekordbox_program(monkeypatch, tmp_path):
+    from hpg_core.ai_models import beat_predictor as bp
 
     def infer(audio, sample_rate, *, model_directory, model_id):
         values, _ = _activations(140.0, seconds=len(audio) / sample_rate)
         return dict(activations=values, metadata=dict(model_hashes=bp.MODEL_HASHES[model_id]))
 
     monkeypatch.setattr(bp, "infer_beat_activations", infer)
-    monkeypatch.setattr(rekordbox_runtime, "pinned_native_exe_available", lambda *_: False)
     for name in ("model7", "model8"):
         (tmp_path / name).mkdir()
     payload = cs.encode_beat_audio(np.zeros(44100 * 16, np.float32), 44100,

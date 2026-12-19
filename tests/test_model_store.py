@@ -51,7 +51,7 @@ def _no_staging_left(store):
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch, tmp_path):
     ms.reset_state()
-    for name in ('HPG_CUE_MODEL_DIR', 'HPG_BEAT_MODEL_DIR', ms.STORE_ENV):
+    for name in ('HPG_CUE_MODEL_DIR', 'HPG_BEAT_MODEL_DIR', 'HPG_EMBEDDING_MODEL', ms.STORE_ENV):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'no-real-appdata'))
     yield
@@ -222,6 +222,66 @@ def test_default_expected_matches_predictor_hashes():
     assert expected['cue']['cue_prediction_model_no_abs_position.onnx'] == cue_predictor.MODEL_HASHES['cue']
     assert expected['model7'] == beat_predictor.MODEL_HASHES['model7']
     assert len(expected['model8']) == 4
+    assert expected['embed_model'] == ms.EMBED_MODEL_HASHES
+
+
+@pytest.fixture
+def embedding_source(tmp_path):
+    root = tmp_path / 'rekordbox 7.3.0'
+    source = root / 'models' / 'embed_model'
+    source.mkdir(parents=True)
+    expected = {}
+    for name in ms.EMBED_MODEL_HASHES:
+        data = name.encode('ascii')
+        (source / name).write_bytes(data)
+        expected[name] = _sha(data)
+    return root, {ms.STORE_ENV: str(tmp_path / 'store')}, expected
+
+
+def test_embedding_ingest_and_reuse_without_installation(embedding_source, tmp_path, monkeypatch):
+    root, env, expected = embedding_source
+    path = ms.resolve_embedding_model(root, env, expected)
+    assert path == tmp_path / 'store' / 'embed_model' / ms.manifest_id(expected) / 'cnn_embedding.onnx'
+    assert ms.check_unit(path.parent, expected)[0]
+    monkeypatch.setattr(ms, '_ingest', lambda *args: pytest.fail('duplicate ingest'))
+    ms.reset_state()
+    assert ms.resolve_embedding_model(tmp_path / 'missing', env, expected) == path
+    (root / 'models' / 'embed_model' / 'model_energy.onnx').write_bytes(b'update')
+    assert ms.resolve_embedding_model(root, env, expected) == path
+    assert ms.check_unit(path.parent, expected)[0]
+    override = tmp_path / 'custom' / 'embedding.onnx'
+    env['HPG_EMBEDDING_MODEL'] = str(override)
+    assert ms.resolve_embedding_model(root, env, expected) == override
+
+
+def test_deep_config_keeps_all_five_paths_after_update(embedding_source, tmp_path, monkeypatch):
+    from hpg_core.ai_models import deep_features
+    root, env, expected = embedding_source
+    monkeypatch.setattr(ms, 'EMBED_MODEL_HASHES', expected)
+    monkeypatch.setenv(ms.STORE_ENV, env[ms.STORE_ENV])
+    monkeypatch.setenv('HPG_REKORDBOX_ROOT', str(root))
+    monkeypatch.setenv('HPG_EMBEDDINGS', '1')
+    settings = deep_features.config()
+    directory = tmp_path / 'store' / 'embed_model' / ms.manifest_id(expected)
+    assert {settings[key] for key in ('embedding_model', 'energy_model', *deep_features.UMAP_HASHES)} == {
+        str(directory / name) for name in expected}
+    before = deep_features.config_fingerprint(settings)
+    ms.reset_state()
+    monkeypatch.setenv('HPG_REKORDBOX_ROOT', str(tmp_path / 'missing'))
+    assert deep_features.config() == settings
+    assert deep_features.config_fingerprint() == before
+
+
+@pytest.mark.parametrize('filename', list(ms.EMBED_MODEL_HASHES))
+def test_embedding_wrong_hash_never_published(embedding_source, tmp_path, caplog, filename):
+    root, env, expected = embedding_source
+    source = root / 'models' / 'embed_model'
+    (source / filename).write_bytes(b'changed')
+    for _ in range(2):
+        path = ms.resolve_embedding_model(root, env, expected)
+        assert not ms.check_unit(path.parent, expected)[0]
+    assert not (tmp_path / 'store' / 'embed_model').exists()
+    assert len([r for r in caplog.records if filename in r.message]) == 1
 
 
 def test_model_config_uses_store_and_survives_store_errors(tmp_path, monkeypatch):

@@ -224,15 +224,9 @@ def analysis_timeout_seconds(worker_count: int = 1) -> float:
         raise ValueError("HPG_ANALYSIS_TIMEOUT muss eine endliche positive Zahl sein") from error
     if not math.isfinite(base) or base <= 0.0:
         raise ValueError("HPG_ANALYSIS_TIMEOUT muss eine endliche positive Zahl sein")
-    # Native Beat-/Phrasenjobs skalieren separat bis 420 s; hier ist Reservierung.
-    # Bis zu worker_count
-    # aktive Tracks teilen denselben Broker; Wartezeit zählt zum Gesamtbudget.
-    from .ai_models.native_track_beats import enabled as native_beat_enabled
-    from .ai_models.native_phrase_adapter import enabled as native_phrase_enabled
-    # Embeddings bleiben auf 180 s begrenzt.
+    # Bis zu worker_count aktive Tracks teilen denselben Broker; Wartezeit zählt
+    # zum Gesamtbudget. Embeddings bleiben auf 180 s begrenzt.
     extra = 180. if os.environ.get("HPG_EMBEDDINGS", "0") == "1" else 0.
-    extra += 420. if native_beat_enabled() else 0.
-    extra += 420. if native_phrase_enabled() else 0.
     # Mehr Prozesse als Kerne verlaengern die Zeit je Track; per Umgebung, damit
     # Hauptprozess und Worker dieselbe Frist sehen.
     if not extra:

@@ -830,10 +830,12 @@ def calculate_file_lufs(file_path: str) -> tuple[float, str, float, int, int]:
             if source_rate <= 0 or source_channels <= 0 or source_frames <= 0:
                 raise ValueError("Ungueltige SoundFile-Audiodimensionen")
             source_meter = pyln.Meter(source_rate, filter_class="DeMan")
+            decoded = {}
             source_value = _integrated_loudness_from_blocks(
-                file_path, source_info, source_meter,
+                file_path, source_info, source_meter, decoded=decoded,
             )
-            source_coverage = source_frames / source_rate
+            # Abdeckung = real dekodierte Frames, nicht die Metadaten (MP3).
+            source_coverage = decoded.get("frames", 0) / source_rate
             if (not np.isfinite(source_value) or source_value >= 0.0
                     or source_value < -70.0):
                 return (0.0, "invalid", source_coverage,
@@ -883,9 +885,10 @@ def calculate_file_lufs(file_path: str) -> tuple[float, str, float, int, int]:
         sample_rate = int(info.samplerate)
         channels = int(info.channels)
         frames = int(info.frames)
-        coverage = float(frames / sample_rate) if sample_rate > 0 else 0.0
         meter = pyln.Meter(sample_rate, filter_class="DeMan")
-        value = _integrated_loudness_from_blocks(file_path, info, meter)
+        decoded = {}
+        value = _integrated_loudness_from_blocks(file_path, info, meter, decoded=decoded)
+        coverage = decoded.get("frames", 0) / sample_rate if sample_rate > 0 else 0.0
         if not np.isfinite(value) or value >= 0.0 or value < -70.0:
             return 0.0, "invalid", coverage, channels, int(sample_rate)
         return round(value, 2), "complete", coverage, channels, int(sample_rate)
@@ -894,7 +897,22 @@ def calculate_file_lufs(file_path: str) -> tuple[float, str, float, int, int]:
         return 0.0, "error", 0.0, 0, 0
 
 
-def _integrated_loudness_from_blocks(file_path: str, info, meter, *, blocks=None) -> float:
+def _read_source_blocks(file_path: str, block_frames: int):
+    """Liest bis zum echten Dekodierende (leerer Block), nicht bis info.frames.
+
+    sf.blocks fuellt bei verlustbehafteten Formaten das Ende bis zur Metadaten-
+    Framezahl auf; hier zaehlt nur, was der Decoder tatsaechlich liefert.
+    """
+    with sf.SoundFile(file_path) as source:
+        while True:
+            block = source.read(block_frames, dtype="float32", always_2d=True)
+            if not len(block):
+                return
+            yield block
+
+
+def _integrated_loudness_from_blocks(file_path: str, info, meter, *, blocks=None,
+                                     decoded=None) -> float:
     """Berechnet BS.1770-Gating mit begrenztem Decode-Speicher.
 
     Die Filterzustände laufen über Chunk-Grenzen weiter. Für das Gating bleiben
@@ -938,9 +956,8 @@ def _integrated_loudness_from_blocks(file_path: str, info, meter, *, blocks=None
     read_frames = 0
     stream_block_frames = max(block_frames, int(sample_rate * 10.0))
 
-    source_blocks = blocks if blocks is not None else sf.blocks(
-        file_path, blocksize=stream_block_frames, dtype="float32", always_2d=True
-    )
+    source_blocks = blocks if blocks is not None else _read_source_blocks(
+        file_path, stream_block_frames)
     for chunk in source_blocks:
         filtered = np.asarray(chunk, dtype=np.float64)
         for stage_index, stage in enumerate(filter_stages):
@@ -970,6 +987,18 @@ def _integrated_loudness_from_blocks(file_path: str, info, meter, *, blocks=None
                 pending = pending[discard:]
                 pending_start = next_start
 
+    # Die Framezahl aus den Metadaten (info.frames) kann bei verlustbehafteten
+    # Formaten (MP3) groesser sein als die dekodierte. Massgeblich ist, was
+    # wirklich gelesen wurde: Blockzahl und Abdeckung folgen read_frames.
+    if decoded is not None:
+        decoded['frames'] = read_frames
+    if read_frames < total_frames:
+        if total_frames - read_frames > 0.1 * sample_rate:  # echte Kuerzung, nicht Metadatenabweichung
+            return float("nan")
+        if read_frames < block_frames:
+            return float("nan")
+        num_blocks = int((read_frames - block_frames) // step_frames) + 1
+        z = z[:, :num_blocks]
     if next_block != num_blocks:
         return float("nan")
 
@@ -3294,141 +3323,13 @@ def _offset_confirmation_starts(duration, span, reference_grid, candidate_window
 
 
 def _prepare_native_beats(file_path, duration, y, sr, *, snapshot=None):
-    """Native Gesamtanalyse vor alten Modellfenstern; Audio-Synchronsperre bleibt."""
-    from .ai_models import native_track_beats
-    if not native_track_beats.enabled():
-        return dict(analysis=dict(status='disabled', reason='disabled'), accepted=False,
-                    transient=False, decision=dict(status='disabled', reason='disabled'))
-    # Der Native-Reader und Snapshotvertrag begrenzen lange Quellen auf zwei
-    # Stunden; oberhalb davon früh zum bestehenden HPG-Pfad zurückfallen.
-    from .ai_models.native_beat_selection import MAX_NATIVE_BEAT_SECONDS
-    if duration < 1.0 or duration > MAX_NATIVE_BEAT_SECONDS:
-        return dict(analysis=dict(status='unavailable', reason='unsupported_native_duration'),
-                    accepted=False, transient=False,
-                    decision=dict(status='unavailable', reason='unsupported_duration'))
-    try:
-        with cue_service.session() as client:
-            from .ai_models.native_beat_selection import native_track_job_timeout_seconds
-            native = native_track_beats.analyze(
-                file_path, timeout_s=native_track_job_timeout_seconds(duration),
-                **({'snapshot': snapshot} if snapshot is not None else {}),
-                transport=getattr(client, 'native_beats', None))
-        if type(native) is not dict:
-            raise ValueError('invalid_native_result_type')
-        if native.get('status') == 'ok':
-            try:
-                native_track_beats.validate_snapshot(native, duration=duration)
-            except Exception as error:
-                # Ein formal unpassender nativer Snapshot ist dauerhaft fuer
-                # diesen Lauf unbrauchbar, aber kein transienter Workerfehler.
-                # Die bestehende HPG-Analyse muss mit ihrem Audiofallback
-                # weiterlaufen und darf den Track danach normal cachen.
-                reason = f'invalid_native_snapshot:{type(error).__name__}'
-                return dict(analysis=dict(status='unavailable', reason=reason),
-                            accepted=False, transient=False,
-                            decision=dict(status='unavailable', reason=reason))
-    except Exception as error:
-        # Start-, Transport- und Vertragsfehler des nativen Pfads dürfen die
-        # normale HPG-Analyse nicht abbrechen.
-        reason = f'native_path_unavailable:{type(error).__name__}'
-        return dict(analysis=dict(status='unavailable', reason=reason),
-                    accepted=False, transient=True,
-                    decision=dict(status='unavailable', reason=reason))
-    # Der Worker hat hier bereits Gesamtfolge und stabiles Ersatzfenster
-    # verglichen. Ihr bleibender Tempowiderspruch ist eine fachliche Ablehnung,
-    # kein durch denselben Lauf zu heilender Transport-/Prozessfehler. Exakt
-    # den bekannten Worker-/Adaptergrund behandeln; unbekannte Fehler bleiben
-    # transient. Das native Raster wird weiterhin nicht freigegeben.
-    permanent_native_reasons = (
-        'unsupported_source_format',
-        'ValueError: NativeContractError: Stable model window still contradicts full sequence',
-    )
-    context = dict(analysis=native, accepted=False,
-                   transient=(native.get('status') == 'unavailable'
-                              and native.get('reason') not in permanent_native_reasons),
-                   decision=dict(status=(native.get('status') if native.get('status') in
-                       ('disabled', 'unavailable') else 'rejected'),
-                       reason=('native_unavailable' if native.get('status') == 'unavailable'
-                               else 'disabled' if native.get('status') == 'disabled'
-                               else 'grid_unverified')))
-    if native.get('status') != 'ok':
-        return context
-    native['phase_method'] = 'native_attack_v1'
-    period = 60. / native['bpm']
-    first = native['grid'][0]['pos'] / 44100
-    if any(abs(row['pos']/44100 - (first + index*period)) > EXACT_BEAT_SYNC_TOLERANCE_SECONDS
-           for index, row in enumerate(native['grid'])):
-        # HPGs aktueller Renderer verwendet ein konstantes Raster. Ein natives
-        # variables Grid bleibt erhalten, wird aber nicht still begradigt.
-        context['decision']['reason'] = 'variable_grid_unsupported'
-        return context
-    from .ai_models.native_beat_alignment import single_window_evidence_plan
-    from .ai_models.native_evidence_energy import source_energy, eligible_starts
-    eligible = None
-    if duration >= 6 * _BEATGRID_WINDOW_SECONDS:
-        try:
-            energy = source_energy(file_path, duration, y, sr, _load_analysis_audio)
-            eligible = eligible_starts(energy, _BEATGRID_WINDOW_SECONDS)
-        except (OSError, RuntimeError, ValueError, sf.LibsndfileError):
-            # Ohne vollständige Energiebeobachtung bleibt der bisherige
-            # strikte Prüfpfad erhalten; keine Freigabe aus fehlenden Daten.
-            pass
-    evidence_plan = single_window_evidence_plan(
-        native, duration, _BEATGRID_WINDOW_SECONDS,
-        **({'eligible_starts': eligible} if eligible is not None else {}))
-    details = {}
-    validation = _validate_track_beatgrid(file_path, duration, native['bpm'],
-        native['first_downbeat'], head_audio=y, head_sr=sr, diagnostics=details,
-        phase_method=native['phase_method'],
-        **({'window_starts': evidence_plan[0]} if evidence_plan else {}),
-        grid_points=[dict(time=row['pos']/44100, beat=row['numBar']) for row in native['grid']])
-    context.update(accepted=validation.status == 'verified', validation=validation, diagnostics=details)
-    if validation.status == 'verified':
-        context['decision'] = dict(status='accepted', reason='verified')
-    if (validation.status == 'mismatch' and validation.phase_pattern == 'consistent_offset'
-            and validation.phase_center_ms is not None):
-        from dataclasses import asdict
-        from .ai_models.native_beat_alignment import validate_alignment, stable_model_window
-        shift = validation.phase_center_ms / 1000.
-        if not EXACT_BEAT_SYNC_TOLERANCE_SECONDS < abs(shift) < period / 4:
-            context['decision'] = dict(status='rejected', reason='offset_out_of_range')
-            return context
-        records = [asdict(row) for row in validation.window_diagnostics]
-        span = _BEATGRID_WINDOW_SECONDS
-        starts = evidence_plan[1] if evidence_plan else _offset_confirmation_starts(duration, span,
-            {'window_diagnostics': records},
-            [dict(start_s=r['offset_seconds'], duration_s=r['duration_seconds']) for r in records],
-            eligible=lambda start, width: stable_model_window(native, start, width))
-        if len(starts) != BEATGRID_MIN_WINDOWS:
-            context['decision'] = dict(status='rejected', reason='offset_confirmation_windows_missing')
-            return context
-        windows = []
-        try:
-            for start in starts:
-                audio, loaded_sr = _load_analysis_audio(
-                    file_path, sr=sr, offset=start, duration=span
-                )
-                if loaded_sr != sr:
-                    context['decision'] = dict(status='rejected', reason='offset_audio_decode_failed')
-                    return context
-                windows.append((start, audio))
-            confirmation = validate_beatgrid_windows(windows, sr, native['bpm'],
-                anchor=native['first_downbeat'] + shift,
-                grid_times=[r['pos']/44100 + shift for r in native['grid']],
-                collect_diagnostics=True, phase_method=native['phase_method'])
-            alignment = dict(offset_seconds=shift, calibration=records,
-                confirmation=[asdict(r) for r in confirmation.window_diagnostics])
-            if confirmation.status != 'verified':
-                context['decision'] = dict(status='rejected', reason='offset_audio_confirmation_failed')
-                return context
-            validate_alignment(native, alignment)
-        except (OSError, RuntimeError, ValueError, sf.LibsndfileError):
-            context['decision'] = dict(status='rejected', reason='offset_audio_decode_failed')
-            return context
-        native['audio_alignment'] = alignment
-        context.update(accepted=True, validation=confirmation)
-        context['decision'] = dict(status='accepted', reason='audio_offset_confirmed')
-    return context
+    """Der native Rekordbox-Beatweg ist entfernt: immer 'disabled'.
+
+    Der Kontext behaelt seine Form, damit beide Analysepfade unveraendert den
+    HPG-Audiopfad (Python-Decoder, Rasterpruefung, DSP) verwenden.
+    """
+    return dict(analysis=dict(status='disabled', reason='disabled'), accepted=False,
+                transient=False, decision=dict(status='disabled', reason='disabled'))
 
 
 def _collect_beat_windows(

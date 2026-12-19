@@ -1,9 +1,7 @@
-"""Nativer Adaptervertrag; keine Musik-, Modell- oder EXE-Wiederholung."""
-import ctypes
+"""Python-Decoder der Modellaktivierungen; keine Musik-, Modell- oder Binärdatei-Nutzung."""
 import numpy as np
 import pytest
 from hpg_core.ai_models import native_beat_decoder as bd
-from hpg_core.ai_models.native_beat_worker import FloatMatrix, IntVector
 
 
 @pytest.fixture
@@ -57,11 +55,3 @@ def test_rejects_false_native_provenance(native, field, value):
     with pytest.raises(ValueError):
         bd.validate_decoder(result, {'start_s': 0., 'duration_s': 10.})
 
-
-def test_native_matrix_abi_matches_callsite():
-    assert ctypes.sizeof(FloatMatrix) == 40
-    assert FloatMatrix.rows.offset == 4
-    assert FloatMatrix.columns.offset == 8
-    assert FloatMatrix.data.offset == 24
-    assert FloatMatrix.owns_data.offset == 32
-    assert ctypes.sizeof(IntVector) == 24

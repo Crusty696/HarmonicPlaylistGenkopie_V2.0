@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from hpg_core import analysis, caching
-from hpg_core.ai_models import native_beat_grid as grid, native_track_beats as native
+from hpg_core.ai_models import native_track_beats as native
 from hpg_core.ai_models.native_beat_alignment import active_anchor, stable_model_window
 from tests.test_native_track_beats import snapshot
 from tests.test_cue_pipeline_integration import pipeline
@@ -28,19 +28,6 @@ def aligned():
         calibration=[row(t, False) for t in (0, 16, 32)],
         confirmation=[row(t, True) for t in (8, 24, 40)])
     return data
-
-
-def test_raw_duplicate_reaches_refinement_without_changing_rows(monkeypatch):
-    rows = [dict(index=i, bpm=bpm, pos=pos, msec=pos//44, numBar=i%4+1)
-            for i, (pos, bpm) in enumerate([(100, -2147483648), (100, 13800), (19274, 13800)])]
-    monkeypatch.setattr(grid, '_read_json', lambda _: rows)
-    class Image:
-        def function(self, address, *args):
-            return (lambda *a: 13800.) if address == 0x1296a80 else (lambda *a: None)
-    result, bpm = grid.convert(Image(), [[.01, 1], [.5, 2]], 100, refinement_input=True)
-    assert result == rows and bpm == 138.
-    with pytest.raises(grid.NativeContractError):
-        grid.convert(Image(), [[.01, 1], [.5, 2]], 100)
 
 
 @pytest.mark.parametrize('damage', ['overlap', 'shift', 'residual', 'model_gap', 'nan'])
@@ -164,25 +151,3 @@ def test_native_reference_renderer_keeps_six_ms_gate(damage):
         np.testing.assert_allclose(_synchronize_and_verify_kicks(a,b,sr,bpm,len(a),
             reference_phases=(.25,.25)), b)
 
-
-def test_native_beat_worker_reports_python_contract_failure_without_native_crash(monkeypatch):
-    import importlib, json
-    worker = importlib.import_module('hpg_core.ai_models.native_beat_pipeline_worker')
-    def invalid(payload):
-        raise ValueError('invalid contract')
-    monkeypatch.setattr(worker, '_handle', invalid)
-    assert json.loads(worker.handle(b'{}')) == dict(status='unavailable', reason='ValueError: invalid contract')
-
-
-def test_native_segment_average_tempo_accepts_variable_grid_periods():
-    from hpg_core.ai_models.native_beat_pipeline_worker import _average_grid_bpm
-
-    grid = []
-    position = 0
-    for index in range(120):
-        grid.append(dict(pos=position, numBar=index % 4 + 1))
-        position += round((.60 - .00035 * index) * 44100)
-
-    bpm = _average_grid_bpm(grid)
-
-    assert 95.0 < bpm < 115.0

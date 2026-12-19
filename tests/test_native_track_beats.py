@@ -8,7 +8,8 @@ from hpg_core import analysis, caching
 from hpg_core.ai_models.native_beat_selection import (
     native_track_job_timeout_seconds, select_model,
 )
-from hpg_core.ai_models import native_track_beats as native
+from hpg_core.ai_models import native_provenance as provenance, native_track_beats as native
+from hpg_core.ai_models.native_audio_reader import CONTRACT as READER_CONTRACT
 from tests.test_cue_pipeline_integration import pipeline
 from tests.test_neural_anchor_integration import setup_adoption
 
@@ -26,7 +27,7 @@ def test_native_job_timeout_rejects_invalid_duration(duration):
         native_track_job_timeout_seconds(duration)
 
 
-@pytest.mark.parametrize("contract", [native.READER_CONTRACT, "rb-7.2.19-file-reader-v33"])
+@pytest.mark.parametrize("contract", [READER_CONTRACT, "rb-7.2.19-file-reader-v33"])
 def test_mp3_reader_provenance_accepts_lossy_duration_and_unknown_pcm_depth(contract):
     data = snapshot(48.2)
     data['input_convention'] = 'rekordbox-builtin-mp3-planar-float32'
@@ -63,17 +64,17 @@ def test_model_coverage_rejects_invalid_end(end):
 
 
 def snapshot(duration=48.):
-    return dict(status='ok', reason=None, contract=native.CONTRACT,
-        executable_sha256=native.SHA256, tensorflow_sha256=native.TF_SHA256,
+    return dict(status='ok', reason=None, contract=provenance.BEAT_CONTRACT,
+        executable_sha256=provenance.EXECUTABLE_SHA256, tensorflow_sha256=provenance.TENSORFLOW_SHA256,
         model_id='model7', model_hashes=deepcopy(native.MODEL_HASHES['model7']),
         source_identity=[100, 200, 1, 2, 3], sample_rate=44100, frames=int(duration*44100),
         bpm=120., grid=[dict(pos=round((.005+i*.5)*44100), numBar=i%4+1, bpm=12000)
                        for i in range(int(duration*2))],
         first_downbeat=round(.005*44100)/44100, musically_verified=False,
         input_convention='rekordbox-builtin-planar-float32',
-        selection=select_model(4), boundary_contract=native.BOUNDARY_CONTRACT,
+        selection=select_model(4), boundary_contract=provenance.BOUNDARY_CONTRACT,
         model_coverage=dict(start_s=0., end_s=duration-1/44100),
-        reader=dict(contract=native.READER_CONTRACT, source_sample_rate=44100,
+        reader=dict(contract=READER_CONTRACT, source_sample_rate=44100,
             source_channels=2, output_channels=2, source_bit_depth=16, source_frames=int(duration*44100),
             output_sample_rate=44100, output_frames=int(duration*44100),
             backend='rekordbox-builtin'))
@@ -152,62 +153,38 @@ def test_native_position_keeps_unconfirmed_status_despite_model_disagreement(mon
     assert result[6]['neural']['windows'] == []
 
 
-@pytest.mark.parametrize('status,accepted', [('verified', True), ('mismatch', False)])
-def test_native_grid_does_not_bypass_audio_gate(monkeypatch, status, accepted):
-    monkeypatch.setenv('HPG_NATIVE_BEAT', '1')
-    monkeypatch.setattr(native, 'analyze', lambda *a, **k: snapshot())
-    monkeypatch.setattr(analysis, '_validate_track_beatgrid', lambda *a, **k:
-        analysis.BeatgridValidation(status, 3, 1. if accepted else 10.6))
-    result = analysis._prepare_native_beats('unused.wav', 48., np.ones(32), 44100)
-    assert result['accepted'] is accepted
-    assert result['analysis']['musically_verified'] is False
-
-
-def test_native_variable_grid_is_not_silently_straightened(monkeypatch):
-    monkeypatch.setenv('HPG_NATIVE_BEAT', '1')
-    data = snapshot()
-    data['grid'][20]['pos'] += 4410
-    monkeypatch.setattr(native, 'analyze', lambda *a, **k: data)
-    monkeypatch.setattr(analysis, '_validate_track_beatgrid', lambda *a, **k: pytest.fail('Unsupported geometry'))
-    assert not analysis._prepare_native_beats('unused.wav', 48., np.ones(32), 44100)['accepted']
-
-
-def test_native_snapshot_duration_mismatch_uses_analysis_fallback(monkeypatch):
-    from contextlib import nullcontext
-    monkeypatch.setenv('HPG_NATIVE_BEAT', '1')
-    monkeypatch.setattr(analysis.cue_service, 'session', lambda: nullcontext(None))
-    monkeypatch.setattr(native, 'analyze', lambda *a, **k: snapshot(48.2))
-
-    context = analysis._prepare_native_beats('unused.wav', 48., np.ones(32), 44100)
-
-    assert context['accepted'] is False
-    assert context['transient'] is False
-    assert context['analysis'] == dict(
-        status='unavailable', reason='invalid_native_snapshot:ValueError')
-    assert context['decision']['reason'] == 'invalid_native_snapshot:ValueError'
-
-
-def test_native_service_start_failure_uses_analysis_fallback(monkeypatch):
+@pytest.mark.parametrize('env', [None, '0', '1'])
+def test_native_beat_path_is_removed_and_old_switch_has_no_effect(monkeypatch, env):
     from contextlib import contextmanager
 
     @contextmanager
-    def broken_session():
-        raise RuntimeError('service unavailable')
+    def forbidden_session():
+        pytest.fail('Der entfernte native Beatweg darf keinen Modelldienst starten')
         yield None
 
-    monkeypatch.setenv('HPG_NATIVE_BEAT', '1')
-    monkeypatch.setattr(analysis.cue_service, 'session', broken_session)
+    if env is None:
+        monkeypatch.delenv('HPG_NATIVE_BEAT', raising=False)
+    else:
+        monkeypatch.setenv('HPG_NATIVE_BEAT', env)
+    monkeypatch.setattr(analysis.cue_service, 'session', forbidden_session)
+    monkeypatch.setattr(analysis, '_validate_track_beatgrid',
+                        lambda *a, **k: pytest.fail('Kein natives Raster zu prüfen'))
 
-    context = analysis._prepare_native_beats('unused.wav', 48., np.ones(32), 44100)
+    context = analysis._prepare_native_beats('unused.wav', 48., np.ones(32), 44100, snapshot=snapshot())
 
-    assert context['accepted'] is False
-    assert context['transient'] is True
-    assert context['analysis'] == dict(
-        status='unavailable', reason='native_path_unavailable:RuntimeError')
+    assert context == dict(analysis=dict(status='disabled', reason='disabled'), accepted=False,
+                           transient=False, decision=dict(status='disabled', reason='disabled'))
 
 
-@pytest.mark.parametrize('field,value', [('executable_sha256', '0'*64),
-    ('tensorflow_sha256', '0'*64), ('frames', 44100), ('musically_verified', True),
+def test_native_beat_module_has_no_producer_or_pins():
+    assert not hasattr(native, 'analyze')
+    assert not hasattr(native, 'enabled')
+    for name in ('SHA256', 'TF_SHA256', 'CONTRACT', 'BOUNDARY_CONTRACT'):
+        assert not hasattr(native, name)
+
+
+@pytest.mark.parametrize('field,value', [('executable_sha256', None), ('contract', 7),
+    ('tensorflow_sha256', 0), ('boundary_contract', None), ('frames', 44100), ('musically_verified', True),
     ('first_downbeat', True), ('bpm', float('nan'))])
 def test_rejects_corrupt_native_provenance(field, value):
     data = snapshot()
@@ -252,3 +229,36 @@ def test_native_render_bar_permission_preserves_strict_sync(verified):
     assert (track.phrase_anchor is not None) is verified
     assert not track.reference_bar_position_verified
     assert not track.native_beat_analysis['musically_verified']
+
+
+@pytest.mark.parametrize('field', ['contract', 'executable_sha256', 'tensorflow_sha256', 'boundary_contract'])
+@pytest.mark.parametrize('bad', [None, '', 'ein-anderer-text', '0' * 64])
+def test_ok_beats_need_the_complete_historical_provenance(field, bad):
+    data = snapshot()
+    native.validate_snapshot(data, duration=48.)
+    data[field] = bad
+    with pytest.raises(ValueError):
+        native.validate_snapshot(data, duration=48.)
+
+
+def test_ok_beats_without_provenance_are_never_a_verified_grid():
+    from types import SimpleNamespace
+    data = snapshot()
+    track = SimpleNamespace(native_beat_analysis=data, duration=48., bpm=data['bpm'],
+                            first_downbeat=data['first_downbeat'], beatgrid_status='verified')
+    assert native.has_verified_grid(track)
+    for key in ('contract', 'executable_sha256', 'tensorflow_sha256', 'boundary_contract'):
+        data[key] = ''
+    assert not native.has_verified_grid(track)
+
+
+def test_ok_beats_without_provenance_make_the_cache_row_invalid():
+    from hpg_core.models import Track
+    data = snapshot()
+    for key in ('contract', 'executable_sha256', 'tensorflow_sha256', 'boundary_contract'):
+        data[key] = ''
+    record = caching.track_to_dict(Track("sample", "sample", duration=48., bpm=120.,
+                                         analysis_mode="librosa_full_or_tail"))
+    record.update(native_beat_analysis=data)
+    with pytest.raises(caching.CacheValidationError):
+        caching.validate_track_dict(record)

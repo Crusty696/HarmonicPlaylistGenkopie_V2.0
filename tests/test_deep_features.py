@@ -10,20 +10,51 @@ from hpg_core.ai_models.feature_audio import EnergyBins
 from hpg_core.models import Track
 
 
-def test_rekordbox_artifacts_follow_shared_install_root(monkeypatch, tmp_path):
-    monkeypatch.setattr(features, 'REKORDBOX_ROOT', tmp_path / 'Rekordbox')
+@pytest.mark.parametrize('store', ['off', 'store'])
+def test_embedding_missing_warns_once_without_starting_inference(monkeypatch, tmp_path, caplog, store):
+    from hpg_core.ai_models import cue_service, feature_reuse, model_store
+    model_store.reset_state()
+    monkeypatch.setenv('HPG_MODEL_STORE_DIR', 'off' if store == 'off' else str(tmp_path / store))
+    monkeypatch.setenv('HPG_REKORDBOX_ROOT', str(tmp_path / 'missing'))
+    monkeypatch.setenv('HPG_EMBEDDINGS', '1')
+    monkeypatch.delenv('HPG_EMBEDDING_MODEL', raising=False)
+    monkeypatch.setattr(feature_reuse, 'load', lambda *args: None)
+    monkeypatch.setattr(cue_service, 'session', lambda: pytest.fail('no model session expected'))
+    track = Track(filePath='track.wav', fileName='track.wav', duration=58., bpm=120.)
+    for _ in range(2):
+        features._attach(track)
+        assert track.embedding_analysis['status'] == 'unsupported'
+        assert track.embedding_analysis['reason'] == 'missing_or_changed_model'
+    warnings = [r for r in caplog.records if r.levelname == 'WARNING' and 'embed_model' in r.message]
+    assert len(warnings) == 1
 
+
+def test_embedding_artifacts_follow_explicit_model(monkeypatch, tmp_path):
+    monkeypatch.setenv('HPG_MODEL_STORE_DIR', str(tmp_path / 'store'))
+    monkeypatch.setenv('HPG_REKORDBOX_ROOT', str(tmp_path / 'unused'))
+    custom = tmp_path / 'custom' / 'model.onnx'
+    monkeypatch.setenv('HPG_EMBEDDING_MODEL', str(custom))
     paths = features.config()
+    assert paths['embedding_model'] == str(custom)
+    assert all(Path(paths[key]).parent == custom.parent
+               for key in ('energy_model', *features.UMAP_HASHES))
 
-    assert Path(paths['embedding_model']) == (
-        tmp_path / 'Rekordbox' / 'models' / 'embed_model' / 'cnn_embedding.onnx'
-    )
+
+def test_reader_contract_changes_embedding_fingerprint(monkeypatch):
+    from hpg_core.ai_models import native_audio_reader
+    settings = dict(features.config(), embedding_enabled=False)
+    current = features.config_fingerprint(settings, 'embedding')
+    monkeypatch.setattr(native_audio_reader, 'CONTRACT', 'rb-7.2.19-file-reader-v34')
+    assert features.config_fingerprint(settings, 'embedding') != current
 
 
-def test_deep_features_default_to_opt_in_when_env_unset(monkeypatch):
+def test_deep_features_default_to_opt_in_when_env_unset(monkeypatch, caplog, tmp_path):
     from hpg_core import config
 
     monkeypatch.delenv('HPG_EMBEDDINGS', raising=False)
+    monkeypatch.setenv('HPG_MODEL_STORE_DIR', str(tmp_path / 'store'))
+    monkeypatch.setattr(features, 'resolve_embedding_model',
+                        lambda: pytest.fail('Disabled embeddings must not access the store'))
     monkeypatch.setenv('HPG_NATIVE_BEAT', '0')
     monkeypatch.setenv('HPG_NATIVE_PHRASE', '0')
 
@@ -31,6 +62,8 @@ def test_deep_features_default_to_opt_in_when_env_unset(monkeypatch):
 
     assert not any('stem' in key for key in settings)
     assert settings['embedding_enabled'] is False
+    assert not (tmp_path / 'store').exists()
+    assert not [r for r in caplog.records if r.levelname == 'WARNING']
     assert config.analysis_timeout_seconds(1) == 180.
 
 
@@ -96,15 +129,17 @@ def test_local_embedding_rejects_non_unit_window_vector():
     assert features._local_embedding(track, 0., 10.) is None
 
 
-def test_embedding_roundtrip_and_vector_binding(monkeypatch):
+@pytest.mark.parametrize('contract', [None, 'hpg-file-reader-v35', 'rb-7.2.19-file-reader-v34',
+                                      'rb-7.2.19-file-reader-v33'])
+def test_embedding_roundtrip_and_vector_binding(monkeypatch, contract):
     from hpg_core.caching import track_to_dict, dict_to_track, CacheValidationError
     from hpg_core.ai_models.native_audio_reader import CONTRACT
     current = embedding()
     current['version'] = 5
     current['fingerprint'] = 'a'*64
     current['data'].update(
-        reader_backend='rekordbox-mpg123',
-        reader_contract=CONTRACT,
+        reader_backend='rekordbox-mpg123' if contract else 'hpg-libsndfile',
+        reader_contract=contract or CONTRACT,
         visualization=dict(status='unavailable', reason='models_unavailable',
             coordinates=[None, None], model_hashes=[], calibrated=False),
         danceability=dict(status='unavailable', reason='models_unavailable',
@@ -237,9 +272,9 @@ def test_expired_optional_budget_never_connects(monkeypatch):
 
 @pytest.mark.parametrize('workers,embedding,beats,phrases,expected', [
     (1, '0', '0', '0', 180.),
-    (1, '1', '1', '1', 1200.),
-    (4, '1', '1', '1', 1440.),
-    (4, '0', '1', '1', 1440.),
+    (1, '1', '1', '1', 360.),
+    (4, '1', '1', '1', 900.),
+    (4, '0', '1', '1', 180.),
 ])
 def test_track_budget_accounts_for_serial_models(
         monkeypatch, workers, embedding, beats, phrases, expected):

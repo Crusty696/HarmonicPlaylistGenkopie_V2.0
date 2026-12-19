@@ -67,7 +67,7 @@ def model_config():
 def _runtime_versions():
     versions = {}
     for name in ('numpy', 'librosa', 'soxr', 'soundfile', 'audioread',
-                 'imageio-ffmpeg', 'pefile', 'onnxruntime-directml',
+                 'imageio-ffmpeg', 'onnxruntime-directml',
                  'tensorflow-cpu', 'tensorflow-intel'):
         try:
             versions[name] = metadata.version(name)
@@ -92,10 +92,7 @@ _CONFIG_KEYS = ('samplecnn_path', 'cue_model_path', 'prefer_directml', 'beat_mod
 
 def _fingerprint_components(config=None, *, include_deep_features=True):
     from ..config import MODEL_PROCESS_MEMORY_LIMIT_BYTES
-    from .native_phrase_adapter import identity as native_phrase_identity
     from .deep_features import config_fingerprint as deep_feature_fingerprint
-    from .native_track_beats import CONTRACT as native_beat_contract, TF_SHA256, enabled as native_beat_enabled
-    from .native_beat_selection import configured_mode, VERSION as selection_version
     from .native_audio_reader import CONTRACT as reader_contract
     override = config or (_pool_client.config if _pool_client else {})
     # Vollständige Konfiguration (Pool-Owner hat sie schon aufgelöst): Standardwerte nicht erneut ermitteln.
@@ -118,10 +115,7 @@ def _fingerprint_components(config=None, *, include_deep_features=True):
     components = dict(config=settings, hashes=identities,
                                      preprocess=PREPROCESS_VERSION, beat_preprocess=BEAT_PREPROCESS,
                                      beat_decoder=BEAT_DECODER_VERSION,
-                                     native_phrase=native_phrase_identity(),
-                                     native_beat=dict(contract=native_beat_contract, tensorflow_sha256=TF_SHA256,
-                                                      enabled=native_beat_enabled(), configuration=configured_mode(),
-                                                      selection=selection_version, reader=reader_contract),
+                                     reader=reader_contract,
                                      runtimes=_runtime_versions(), wire=3,
                                      memory_limit_bytes=MODEL_PROCESS_MEMORY_LIMIT_BYTES)
     if include_deep_features:
@@ -308,7 +302,7 @@ def handle_models(payload):
         return handle_cue(payload)
     from .beat_predictor import infer_beat_activations, UnsupportedBeatModel, BeatModelUnavailable
     from .native_beat_decoder import decode_beat_activations
-    from .native_phrase_worker import NativeContractError
+    from .native_contract import NativeContractError
     config = header.get('config')
     if (type(config) is not dict
             or set(config) != {'samplecnn_path', 'cue_model_path', 'prefer_directml', 'beat_model7_path', 'beat_model8_path'}
@@ -407,14 +401,6 @@ class CueClient:
     def __init__(self, address, token, generation, config, error=None):
         self.address, self.token, self.generation = address, token, generation
         self.config, self.error = config, error
-
-    def native_phrases(self, parameters, *, timeout_s=MAX_PATH_JOB_SECONDS):
-        return self._path_job('native_phrase', parameters, timeout_s=timeout_s)
-
-    def native_beats(self, job, parameters, *, timeout_s=MAX_PATH_JOB_SECONDS):
-        if job != 'native_beat':
-            raise ValueError('Invalid native beat job')
-        return self._path_job(job, parameters, timeout_s=timeout_s)
 
     def deep_features(self, parameters, *, timeout_s=240.):
         started = time.monotonic()
@@ -632,35 +618,28 @@ class CueServiceOwner:
                     _send(sock, b'READY', deadline, cancel)
                     payload = _receive(sock, MAX_WIRE, deadline, cancel)
                     envelope, envelope_size = _header(payload)
-                    if envelope.get('job') in ('native_phrase', 'deep_features', 'native_beat'):
-                        from .native_phrase_adapter import enabled
-                        is_phrase = envelope['job'] == 'native_phrase'
-                        if ((is_phrase and not enabled()) or set(envelope) not in (
+                    if envelope.get('job') == 'deep_features':
+                        if (set(envelope) not in (
                                 {'version', 'job', 'parameters'},
                                 {'version', 'job', 'parameters', 'execution_timeout_s'})
                                 or type(envelope['version']) is not int or envelope['version'] != 3
                                 or len(payload) != 4 + envelope_size
                                 or type(envelope['parameters']) is not dict):
-                            raise ValueError('Invalid or disabled native phrase job')
+                            raise ValueError('Invalid path job')
                         execution_timeout = envelope.get('execution_timeout_s', MAX_PATH_JOB_SECONDS)
                         timeout_limit = _path_job_timeout_limit(envelope['job'], envelope['parameters'])
                         if not _finite(execution_timeout) or not 0. < execution_timeout <= timeout_limit:
-                            raise ValueError('Invalid native execution timeout')
+                            raise ValueError('Invalid path job execution timeout')
                         native_payload = _json(envelope['parameters'])
-                        native_limit = 16384 if is_phrase else 32768
-                        if len(native_payload) > native_limit:
-                            raise ValueError('Native request too large')
-                        # Vor dem nativen Aufruf ONNX/TF freigeben: kein zweites
+                        if len(native_payload) > 32768:
+                            raise ValueError('Path job request too large')
+                        # Vor dem Zusatzmerkmal-Aufruf ONNX/TF freigeben: kein zweites
                         # gleichzeitig residentes Modellbudget von 4 GiB.
                         if self._lanes[index] is not None:
                             self._lanes[index].close()
                             self._lanes[index] = None
                         from ..config import MODEL_PROCESS_MEMORY_LIMIT_BYTES
-                        module = {
-                            'native_phrase': 'hpg_core.ai_models.native_phrase_worker',
-                            'deep_features': 'hpg_core.ai_models.deep_feature_worker',
-                            'native_beat': 'hpg_core.ai_models.native_beat_pipeline_worker',
-                        }[envelope['job']]
+                        module = 'hpg_core.ai_models.deep_feature_worker'
                         with OwnedModelProcess(module, 'handle',
                                 max_payload_bytes=8*1024*1024,
                                 memory_limit_bytes=MODEL_PROCESS_MEMORY_LIMIT_BYTES) as native:

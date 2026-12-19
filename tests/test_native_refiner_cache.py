@@ -110,11 +110,9 @@ def test_retry_once_then_current_revision_is_cache_hit(lookup, monkeypatch):
     monkeypatch.setattr(analysis, '_persist_analysis_result', lambda key, value: rows.update({key: value}) or True)
     monkeypatch.setattr(features, 'attach', lambda track: None)
     monkeypatch.setattr(cue_service, 'transient_failure', lambda value: False)
-    transport = Mock(return_value=dict(status='unavailable', reason=native.REFINER_FAILURE_REASON.removeprefix('ValueError: ')))
-    monkeypatch.setenv('HPG_NATIVE_BEAT', '1')
     def regular(**kw):
         track = deepcopy(old)
-        track.native_beat_analysis = native.analyze(str(source), transport=transport)
+        track.native_beat_analysis = failure(native.REFINER_FAILURE_REVISION)
         return analysis._finalize_analyzed_track(track, cache_key=kw['cache_key'],
             cache_policy=kw['cache_policy'], analysis_degraded=False,
             anchor_decision={'neural': {'transient': False}}, preserved_features=kw['preserved_features'])
@@ -126,7 +124,6 @@ def test_retry_once_then_current_revision_is_cache_hit(lookup, monkeypatch):
     assert analysis.analyze_track(str(source)) is first
     assert first.analysis_origin == 'cache'
     run.assert_called_once()
-    transport.assert_called_once()
 
 
 def valid_features():

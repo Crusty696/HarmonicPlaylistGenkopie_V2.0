@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import soundfile as sf
 
 from hpg_core.ai_models import deep_feature_worker as worker
@@ -9,9 +10,10 @@ from hpg_core.ai_models import deep_features, embedding_predictor
 from hpg_core.ai_models.feature_audio import source_identity
 
 
-def test_embedding_worker_covers_tail_and_weights_by_valid_audio(monkeypatch, tmp_path):
+@pytest.mark.parametrize("subtype", ["FLOAT", "PCM_16"])
+def test_embedding_worker_covers_tail_and_weights_by_valid_audio(monkeypatch, tmp_path, subtype):
     source = tmp_path / "synthetic.wav"
-    sf.write(source, np.full((30 * 16000, 2), 0.1, dtype=np.float32), 16000, subtype="FLOAT")
+    sf.write(source, np.full((30 * 16000, 2), 0.1, dtype=np.float32), 16000, subtype=subtype)
     vectors = np.eye(64, dtype=np.float32)[:2]
     calls = []
 
@@ -40,9 +42,17 @@ def test_embedding_worker_covers_tail_and_weights_by_valid_audio(monkeypatch, tm
 
     assert result["status"] == "ok" and result["duration"] == 30.
     data = result["data"]
+    from hpg_core.ai_models.native_audio_reader import CONTRACT
+    assert data["reader_contract"] == CONTRACT
+    assert data["reader_backend"] == (
+        "hpg-libsndfile" if subtype == "FLOAT" else "hpg-libsndfile-soxr-hq-44100")
     assert [(row["start_s"], row["end_s"]) for row in data["windows"]] == [(0., 29.), (29., 30.)]
     assert len(calls) == 2
-    assert np.allclose(calls[1][:, :16000], 0.1)
+    if subtype == "FLOAT":
+        assert np.allclose(calls[1][:, :16000], 0.1)
+    else:
+        # Exclude filter transients at the end of the resampled source.
+        assert np.allclose(calls[1][:, :15800], 0.1, atol=1 / 32768)
     assert np.count_nonzero(calls[1][:, 16000:]) == 0
     expected = 29 * vectors[0] + vectors[1]
     expected /= np.linalg.norm(expected)

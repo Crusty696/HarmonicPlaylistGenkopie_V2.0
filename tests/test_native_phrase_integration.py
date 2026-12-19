@@ -1,20 +1,19 @@
-"""Native Verträge ohne Ausführung des proprietären Generators."""
+"""Native Phrasen: nur noch der Persistenzvertrag; der Rekordbox-Erzeuger ist entfernt."""
 from copy import deepcopy
-from contextlib import contextmanager
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from hpg_core.ai_models import native_phrase_adapter as adapter
-from hpg_core.ai_models import native_phrase_worker as worker
+from hpg_core.ai_models import native_phrase_adapter as adapter, native_provenance as provenance
 from hpg_core.rekordbox_phrases import phrase_grid_from_phrases
 
 
 def native_snapshot():
+    """Gespeichertes 'ok'-Ergebnis eines frueheren Laufs; Herkunftsfelder sind freier Text."""
     return dict(version=7, status='ok', reason=None,
-        source='rekordbox_native_phrase_generator', contract=adapter.CONTRACT_VERSION,
-        executable_sha256=adapter.SHA256, terminal_boundary_source='native_terminal_beat',
+        source='rekordbox_native_phrase_generator', contract=provenance.PHRASE_CONTRACT,
+        executable_sha256=provenance.EXECUTABLE_SHA256, terminal_boundary_source='native_terminal_beat',
         key_source='native_unknown_fallback_zero',
         native_flags=[0, 1, 1],
         input_grid=dict(bpm_hundredths=12000, offset_ms=0, bar_position=1, key_index=0,
@@ -26,58 +25,68 @@ def native_snapshot():
                  dict(start_s=32., end_s=119.5, label='Outro', kind=6, mood=1, fill=0)])
 
 
-def native_call(flags=(0, 1, 1), first_downbeat=1):
-    return dict(frames=12000, sample_rate=100, bpm_hundredths=12000,
-                offset_ms=0, first_downbeat=first_downbeat, key_index=0,
-                flags=list(flags))
+PARAMETERS = dict(bpm=120., duration=120., first_downbeat=0., grid_usable=True,
+                  usage_blocked=False, reference_grid=[], grid_source='audio')
 
 
-@pytest.mark.parametrize('drift,expected_offset', [(.0059, 447), (.014, None)])
-def test_native_integer_offset_checks_entire_source_grid(tmp_path, drift, expected_offset):
-    path = tmp_path / 'identity.bin'
-    path.write_bytes(b'identity only')
-    requests = []
-
-    def transport(request, **kwargs):
-        requests.append(request)
-        return dict(status='unavailable', reason='transport_probe')
-
-    times = [.44617 + i * 60 / 134 + drift * i / 972 for i in range(973)]
-    result = adapter.generate_phrases(
-        path, beat_times=times, beat_positions=[(i + 1) % 4 + 1 for i in range(973)],
-        bpm=134., duration=436., verified_grid=True, key_index=0,
-        native_flags=[0, 1, 1], transport=transport)
-    if expected_offset is None:
-        assert requests == []
-        assert result['reason'] == 'native_grid_precision_mismatch'
-    else:
-        assert requests[0]['offset_ms'] == expected_offset
-        assert requests[0]['bar_position'] == 2
-        assert max(abs(expected_offset / 1000 + i * 60 / 134 - stamp)
-                   for i, stamp in enumerate(times)) <= .006
-        assert result['reason'] == 'transport_probe'
+def test_adapter_has_no_generator_pins_or_switches():
+    for name in ('generate_phrases', 'enabled', 'identity', 'SHA256', 'EXE', 'CONTRACT_VERSION',
+                 'configured_native_flags'):
+        assert not hasattr(adapter, name)
 
 
-def test_disabled_and_existing_pssi_never_start_service(monkeypatch):
+@pytest.mark.parametrize('switch,flags', [(None, None), ('0', None), ('1', '011'), ('1', '000')])
+def test_old_env_switches_have_no_effect_and_no_service_starts(monkeypatch, switch, flags):
     from hpg_core.ai_models import cue_service
-    monkeypatch.setenv('HPG_NATIVE_PHRASE', '0')
+    for name, value in (('HPG_NATIVE_PHRASE', switch), ('HPG_NATIVE_PHRASE_FLAGS', flags)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
     monkeypatch.setattr(cue_service, 'session', lambda: pytest.fail('Unexpected native service'))
-    parameters = dict(bpm=120., duration=120., first_downbeat=0., grid_usable=True,
-                      usage_blocked=False, reference_grid=[], grid_source='librosa')
-    assert adapter.analyze_track_phrases('unused', imported_phrases=[], **parameters)['status'] == 'disabled'
-    monkeypatch.setenv('HPG_NATIVE_PHRASE', '1')
-    result = adapter.analyze_track_phrases('unused', imported_phrases=[{}], **parameters)
-    assert result['reason'] == 'imported_phrases_preferred'
-    parameters['usage_blocked'] = True
-    assert adapter.analyze_track_phrases('unused', imported_phrases=[], **parameters)['phrases'] == []
+    result = adapter.analyze_track_phrases('unused', imported_phrases=[], **PARAMETERS)
+    assert (result['status'], result['reason']) == ('disabled', 'disabled_by_configuration')
+    assert result['phrases'] == [] and result['input_grid'] == {}
+    adapter.validate_snapshot(result, duration=120., grid_verified=True, usage_blocked=False)
+    result = adapter.analyze_track_phrases('unused', imported_phrases=[{}], **PARAMETERS)
+    assert (result['status'], result['reason']) == ('skipped', 'imported_phrases_preferred')
+    adapter.validate_snapshot(result, duration=120., grid_verified=True, usage_blocked=False)
+
+
+@pytest.mark.parametrize('usage_blocked,grid_usable', [(True, True), (False, False)])
+def test_blocked_or_unusable_grid_changes_nothing(usage_blocked, grid_usable):
+    parameters = dict(PARAMETERS, usage_blocked=usage_blocked, grid_usable=grid_usable)
+    result = adapter.analyze_track_phrases('unused', imported_phrases=[], **parameters)
+    assert result['status'] == 'disabled' and result['phrases'] == []
+
+
+@pytest.mark.parametrize('note,mode,source', [
+    ('', '', 'native_unknown_fallback_zero'),
+    ('A', 'Major', 'hpg_key_native_table'),
+    ('F#', 'Minor', 'hpg_key_native_table'),
+])
+def test_key_source_follows_the_known_key_table(note, mode, source):
+    result = adapter.analyze_track_phrases('unused', imported_phrases=[], key_note=note,
+                                           key_mode=mode, **PARAMETERS)
+    assert result['key_source'] == source
+
+
+def test_snapshot_written_by_the_old_producer_in_disabled_state_stays_valid():
+    old = dict(version=7, status='disabled', reason='disabled_by_configuration',
+        source='rekordbox_native_phrase_generator', contract='rb-7.2.19-native-phrase-static-v8',
+        executable_sha256='c9ed23e974c51c75e2ec069fbd2679a3dbe606be9e79e9cbbd13d6418ab11c37',
+        phrases=[], input_grid={}, terminal_boundary_source='native_terminal_beat',
+        key_source='hpg_key_native_table', reader_backend=None, native_flags=[0, 1, 1])
+    adapter.validate_snapshot(old, duration=120., grid_verified=False, usage_blocked=False)
+    adapter.validate_snapshot({}, duration=120., grid_verified=False, usage_blocked=False)
 
 
 @pytest.mark.parametrize('damage', [
-    'hash', 'phase', 'interval', 'terminal', 'flags', 'blocked', 'unverified'])
+    'provenance', 'phase', 'interval', 'terminal', 'flags', 'blocked', 'unverified'])
 def test_native_snapshot_rejects_provenance_and_grid_corruption(damage):
     value = native_snapshot()
-    if damage == 'hash':
-        value['executable_sha256'] = '0'*64
+    if damage == 'provenance':
+        value['executable_sha256'] = 7
     elif damage == 'phase':
         value['phrases'][1]['start_s'] = 32.1
         value['phrases'][0]['end_s'] = 32.1
@@ -90,172 +99,6 @@ def test_native_snapshot_rejects_provenance_and_grid_corruption(damage):
     with pytest.raises(ValueError):
         adapter.validate_snapshot(value, duration=120., grid_verified=damage != 'unverified',
                                   usage_blocked=damage == 'blocked')
-
-
-def test_worker_grid_changes_are_rejected_before_adoption(tmp_path):
-    path = tmp_path/'identity.bin'
-    path.write_bytes(b'identity only, no audio')
-    def transport(request, **kwargs):
-        return dict(status='ok', contract=adapter.CONTRACT_VERSION, executable_sha256=adapter.SHA256,
-                    input_grid={key: request[key] for key in ('bpm_hundredths', 'offset_ms', 'bar_position', 'key_index')},
-                    native_call=native_call(request['native_flags']),
-                    header=[2, 10, 1, 1, 0, 0, 0], arrays={}, frames=12000, sample_rate=100,
-                    reader_backend='hpg-libsndfile')
-    result = adapter.generate_phrases(path, beat_times=[i*.5 for i in range(240)],
-        beat_positions=[i%4+1 for i in range(240)], bpm=120., duration=120.,
-        verified_grid=True, key_index=0, transport=transport)
-    assert result['reason'] == 'invalid_native_header_or_grid_change'
-
-
-@pytest.mark.parametrize('terminal,expected', [(201, 100.), (65, None), (241, 120.), (242, None)])
-def test_native_terminal_boundary_is_not_extended_to_file_end(tmp_path, terminal, expected):
-    path = tmp_path/'identity.bin'
-    path.write_bytes(b'identity only')
-    def transport(request, **kwargs):
-        return dict(status='ok', contract=adapter.CONTRACT_VERSION, executable_sha256=adapter.SHA256,
-            input_grid={key: request[key] for key in ('bpm_hundredths', 'offset_ms', 'bar_position', 'key_index')},
-            native_call=native_call(request['native_flags']),
-            header=[2, 0, 1, 1, 0, 0, terminal],
-            arrays=dict(beat_positions=[1, 65], kind=[1, 6], fill_in=[0, 0]),
-            frames=12000, sample_rate=100, reader_backend='hpg-libsndfile')
-    result = adapter.generate_phrases(path, beat_times=[i*.5 for i in range(240)],
-        beat_positions=[i%4+1 for i in range(240)], bpm=120., duration=120.,
-        verified_grid=True, key_index=0, transport=transport)
-    if expected is None:
-        assert result['status'] == 'unavailable'
-        assert result['phrases'] == []
-    else:
-        assert result['status'] == 'ok'
-        assert result['phrases'][-1]['end_s'] == expected
-        assert result['terminal_boundary_source'] == 'native_terminal_beat'
-
-
-@pytest.mark.parametrize('native_downbeat', [1, 2, 3, 4])
-@pytest.mark.parametrize('first_position', [1, 2, 3, 4])
-def test_native_downbeat_ordinal_matches_hpg_bar_position(
-        tmp_path, native_downbeat, first_position):
-    path = tmp_path / 'identity.bin'
-    path.write_bytes(b'identity only')
-
-    def transport(request, **kwargs):
-        return dict(
-            status='ok', contract=adapter.CONTRACT_VERSION,
-            executable_sha256=adapter.SHA256,
-            input_grid={key: request[key] for key in
-                        ('bpm_hundredths', 'offset_ms', 'bar_position', 'key_index')},
-            native_call=native_call(request['native_flags'], positions.index(1) + 1),
-            header=[2, 0, 1, native_downbeat, 0, 0, 200 + native_downbeat],
-            arrays=dict(beat_positions=[native_downbeat, 64 + native_downbeat],
-                        kind=[1, 6], fill_in=[0, 0]),
-            frames=12000, sample_rate=100, reader_backend='hpg-libsndfile')
-
-    positions = [(index + first_position - 1) % 4 + 1 for index in range(240)]
-    result = adapter.generate_phrases(
-        path, beat_times=[index * .5 for index in range(240)],
-        beat_positions=positions, bpm=120., duration=120., verified_grid=True,
-        key_index=0, native_flags=[0, 1, 1], transport=transport)
-    # Unabhängige Erwartung: Der bezeichnete Beat muss die musikalische 1 sein.
-    if positions[native_downbeat - 1] == 1:
-        assert result['status'] == 'ok'
-    else:
-        assert result['reason'] == 'invalid_native_header_or_grid_change'
-
-
-@pytest.mark.parametrize('source', ['audio', 'rekordbox'])
-@pytest.mark.parametrize('note,mode,index,key_source', [
-    ('', '', 0, 'native_unknown_fallback_zero'),
-    ('A', 'Major', 0, 'hpg_key_native_table'),
-    ('A#', 'Major', 1, 'hpg_key_native_table'),
-    ('F#', 'Minor', 21, 'hpg_key_native_table'),
-])
-def test_active_native_path_preserves_input_grid_and_separate_snapshot(monkeypatch, source, note, mode, index, key_source):
-    from hpg_core.ai_models import cue_service
-    monkeypatch.setenv('HPG_NATIVE_PHRASE', '1')
-    monkeypatch.setattr(adapter, 'identity', lambda: {'actual_sha256': adapter.SHA256})
-    @contextmanager
-    def session():
-        yield SimpleNamespace(native_phrases=lambda *a, **kw: None)
-    monkeypatch.setattr(cue_service, 'session', session)
-    def generate(path, **kwargs):
-        assert kwargs['beat_times'] == [i*.5 for i in range(240)]
-        assert kwargs['beat_positions'] == [i%4+1 for i in range(240)]
-        assert kwargs['verified_grid'] is True
-        assert kwargs['key_index'] == index
-        return dict(status='ok', reason=None, phrases=native_snapshot()['phrases'], terminal_beat=240,
-            reader_backend='hpg-libsndfile',
-            raw_result=dict(input_grid=dict(bpm_hundredths=12000, offset_ms=0, bar_position=1, key_index=index)))
-    monkeypatch.setattr(adapter, 'generate_phrases', generate)
-    reference = [dict(time=i*.5, beat=i%4+1) for i in range(240)] if source == 'rekordbox' else []
-    result = adapter.analyze_track_phrases('unused', bpm=120., duration=120., first_downbeat=0.,
-        grid_usable=True, usage_blocked=False, imported_phrases=[], reference_grid=reference, grid_source=source,
-        key_note=note, key_mode=mode)
-    assert result['status'] == 'ok'
-    assert result['key_source'] == key_source
-    assert result['input_grid']['basis'] == ('verified_rekordbox_grid' if source == 'rekordbox' else 'hpg_verified_constant_grid')
-
-
-def test_worker_rejects_sample_rate_in_downbeat_argument(tmp_path):
-    path = tmp_path/'identity.bin'
-    path.write_bytes(b'identity only, no audio')
-
-    def transport(request, **kwargs):
-        call = native_call(request['native_flags'])
-        call['first_downbeat'] = 100
-        return dict(status='ok', contract=adapter.CONTRACT_VERSION,
-            executable_sha256=adapter.SHA256,
-            input_grid={key: request[key] for key in
-                        ('bpm_hundredths', 'offset_ms', 'bar_position', 'key_index')},
-            native_call=call, header=[2, 0, 1, 1, 0, 0, 201],
-            arrays=dict(beat_positions=[1, 65], kind=[1, 6], fill_in=[0, 0]),
-            frames=12000, sample_rate=100, reader_backend='hpg-libsndfile')
-
-    result = adapter.generate_phrases(path, beat_times=[i*.5 for i in range(240)],
-        beat_positions=[i%4+1 for i in range(240)], bpm=120., duration=120.,
-        verified_grid=True, key_index=0, transport=transport)
-    assert result['reason'] == 'native_argument_mismatch'
-
-
-def test_native_phrase_flags_are_explicit_in_the_request_and_result(tmp_path, monkeypatch):
-    monkeypatch.setenv('HPG_NATIVE_PHRASE_FLAGS', '000')
-    path = tmp_path/'identity.bin'
-    path.write_bytes(b'identity only')
-    seen = {}
-
-    def transport(request, **kwargs):
-        seen.update(request)
-        return dict(status='ok', contract=adapter.CONTRACT_VERSION,
-            executable_sha256=adapter.SHA256,
-            input_grid={key: request[key] for key in
-                        ('bpm_hundredths', 'offset_ms', 'bar_position', 'key_index')},
-            native_call=native_call(request['native_flags']),
-            header=[2, 0, 1, 1, 0, 0, 201],
-            arrays=dict(beat_positions=[1, 65], kind=[1, 6], fill_in=[0, 0]),
-            frames=12000, sample_rate=100, reader_backend='hpg-libsndfile')
-
-    result = adapter.generate_phrases(path, beat_times=[i*.5 for i in range(240)],
-        beat_positions=[i%4+1 for i in range(240)], bpm=120., duration=120.,
-        verified_grid=True, key_index=0, transport=transport)
-    assert result['status'] == 'ok'
-    assert seen['native_flags'] == [0, 0, 0]
-    assert result['raw_result']['native_call']['flags'] == [0, 0, 0]
-
-
-@pytest.mark.parametrize('flags', [(1, 0, 0), (1, 1, 1)])
-def test_disabled_native_phrase_flag_never_starts_audio(flags):
-    result = adapter.generate_phrases(
-        'unused', beat_times=[], beat_positions=[], bpm=120., duration=120.,
-        verified_grid=True, key_index=0, native_flags=flags,
-        transport=lambda *args, **kwargs: pytest.fail('Unexpected native audio run'))
-    assert result['reason'] == 'native_phrase_generation_disabled'
-
-
-def test_phrase_flags_match_native_callsite_coupling(monkeypatch):
-    monkeypatch.setenv('HPG_NATIVE_PHRASE_FLAGS', '101')
-    assert worker.configured_native_flags() is None
-    monkeypatch.setenv('HPG_NATIVE_PHRASE_FLAGS', '110')
-    assert worker.configured_native_flags() is None
-    monkeypatch.setenv('HPG_NATIVE_PHRASE_FLAGS', '011')
-    assert worker.configured_native_flags() == (0, 1, 1)
 
 
 def test_native_boundaries_reach_head_and_tail_without_filling_coverage(monkeypatch):
@@ -347,43 +190,36 @@ def test_pair_grid_uses_native_boundaries_and_rejects_forged_provenance():
     assert _auf_gitter(track, 30., 'in')
     assert _auf_gitter(track, 30., 'out')
     assert not _auf_gitter(track, 30.1, 'in')
-    snapshot['executable_sha256'] = '0'*64
+    snapshot['contract'] = 7
     assert not _auf_gitter(track, 30., 'in')
 
 
-def test_invalid_ok_snapshot_fallback_resets_reader_backend_and_passes_validation(monkeypatch):
-    from contextlib import nullcontext
-    from hpg_core.ai_models import cue_service, native_phrase_adapter as npa
+@pytest.mark.parametrize('field', ['contract', 'executable_sha256'])
+@pytest.mark.parametrize('bad', [None, '', 'ein-anderer-text', '0' * 64])
+def test_ok_phrases_need_the_complete_historical_provenance(field, bad):
+    value = native_snapshot()
+    adapter.validate_snapshot(value, duration=120., grid_verified=True, usage_blocked=False)
+    value[field] = bad
+    with pytest.raises(ValueError):
+        adapter.validate_snapshot(value, duration=120., grid_verified=True, usage_blocked=False)
 
-    class DummyClient:
-        native_phrases = object()
 
-    monkeypatch.setattr(npa, 'enabled', lambda: True)
-    monkeypatch.setattr(npa, 'identity', lambda: dict(actual_sha256=npa.SHA256))
-    monkeypatch.setattr(cue_service, 'session', lambda: nullcontext(DummyClient()))
-    monkeypatch.setattr(npa, 'generate_phrases', lambda *a, **k: dict(
-        status='ok',
-        reason=None,
-        phrases=[dict(start_s=0., end_s=10., kind=1, mood=2, label='Intro')],
-        terminal_beat=16,
-        reader_backend='hpg-libsndfile',
-        raw_result=dict(input_grid=dict(
-            bpm_hundredths=12000, offset_ms=0, bar_position=1, key_index=0,
-        )),
-    ))
-
-    result = npa._analyze_track_phrases(
-        'track.wav',
-        bpm=120.0,
-        duration=120.0,
-        first_downbeat=0.0,
-        grid_usable=True,
-        usage_blocked=False,
-        imported_phrases=[],
-        reference_grid=[],
-        grid_source='audio',
-    )
-    assert result['status'] == 'unavailable'
-    assert result['reason'] == 'invalid_native_snapshot'
-    assert result['reader_backend'] is None
-    npa.validate_snapshot(result, duration=120.0, grid_verified=True, usage_blocked=False)
+def test_ok_phrases_without_provenance_never_reach_the_grid_or_the_cache():
+    from hpg_core import caching
+    from hpg_core.dj_brain import _verified_native_phrase_grid
+    from hpg_core.models import Track
+    from hpg_core.pair_candidates import _auf_gitter
+    snapshot = native_snapshot()
+    snapshot['phrases'][0]['end_s'] = 30.
+    snapshot['phrases'][1]['start_s'] = 30.
+    track = Track(filePath='unused.wav', fileName='unused.wav', duration=120., bpm=120.,
+                  first_downbeat=0., downbeat_confidence=.9, bar_position_status='audio_estimate',
+                  beatgrid_source='audio', beatgrid_status='verified', phrase_unit=16,
+                  native_phrase_analysis=snapshot, phrase_grid=phrase_grid_from_phrases(snapshot['phrases']))
+    assert _auf_gitter(track, 30., 'in')
+    snapshot['contract'] = snapshot['executable_sha256'] = None
+    assert not _auf_gitter(track, 30., 'in')       # wie abgeschaltet, kein Absturz
+    assert not _verified_native_phrase_grid(track)
+    record = caching.track_to_dict(track)
+    with pytest.raises(caching.CacheValidationError):
+        caching.validate_track_dict(record)

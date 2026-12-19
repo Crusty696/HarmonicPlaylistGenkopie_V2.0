@@ -82,11 +82,9 @@ pytest_plugins = ["tests.performance_fixtures"]
 
 
 @pytest.fixture(autouse=True)
-def native_phrase_explicit_opt_in(monkeypatch):
-  # Proprietäre Native-Inferenz gehört in den isolierten Originaltrack-Lauf,
+def embeddings_explicit_opt_in(monkeypatch):
+  # Zusatz-Embeddings gehören in den isolierten Originaltrack-Lauf,
   # nicht implizit in jeden Analyse-/Cache-Unit-Test. Spezialtests setzen 1.
-  monkeypatch.setenv('HPG_NATIVE_PHRASE', '0')
-  monkeypatch.setenv('HPG_NATIVE_BEAT', '0')
   monkeypatch.setenv('HPG_EMBEDDINGS', '0')
 
 

@@ -60,7 +60,7 @@ def measure(y, sr, period, expected, *, minimum_beats=8):
 
 def supports_window(track, start, duration):
     """Nur lokal lesend; Wiederverwendung an aktuelle Quellidentität binden."""
-    from .native_phrase_worker import _source_identity
+    from .native_contract import _source_identity
     try:
         bpm = track.bpm
         anchor = track.first_downbeat
@@ -88,7 +88,7 @@ def _supports_window(path, identity, bpm, anchor, start, duration):
     # Nur boolesche Resultate cachen; keine Audio-Datei oder Audiodaten halten.
     import soundfile as sf
     from ..downbeat import EXACT_BEAT_SYNC_TOLERANCE_SECONDS, BEATGRID_MIN_FOLD_LOCK
-    from .native_phrase_worker import _source_identity
+    from .native_contract import _source_identity
     if (not all(type(value) in (int, float) and math.isfinite(value)
                 for value in (bpm, anchor, start, duration))
             or bpm <= 0 or anchor < 0 or start < 0 or duration <= 0):

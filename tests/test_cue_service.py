@@ -89,7 +89,7 @@ def native_parallel_probe(payload):
 
 
 @pytest.mark.parametrize('cancel', [False, True])
-def test_native_jobs_use_two_real_processes_and_reap_them(tmp_path, monkeypatch, cancel):
+def test_path_jobs_use_two_real_processes_and_reap_them(tmp_path, monkeypatch, cancel):
     from concurrent.futures import ThreadPoolExecutor
     import psutil
     monkeypatch.setattr(cs, 'OwnedModelProcess', lambda *args, **kwargs:
@@ -98,7 +98,7 @@ def test_native_jobs_use_two_real_processes_and_reap_them(tmp_path, monkeypatch,
     with cs.CueServiceOwner(max_workers=2) as owner:
         client = owner.register_generation()
         with ThreadPoolExecutor(2) as pool:
-            jobs = [pool.submit(client.native_beats, 'native_beat',
+            jobs = [pool.submit(client.deep_features,
                                 dict(marker=str(markers[index]), other=str(markers[1-index]), block=cancel),
                                 timeout_s=10) for index in range(2)]
             if cancel:
@@ -116,6 +116,19 @@ def test_native_jobs_use_two_real_processes_and_reap_them(tmp_path, monkeypatch,
     assert not any(thread.is_alive() for thread in owner._threads)
     pids = [int(path.read_text(encoding='ascii')) for path in markers]
     assert all(not psutil.pid_exists(pid) for pid in pids)
+
+
+@pytest.mark.parametrize('job', ['native_phrase', 'native_beat'])
+def test_removed_native_jobs_are_rejected_without_starting_a_process(monkeypatch, job):
+    def forbidden(*args, **kwargs):
+        pytest.fail('Entfernter nativer Job darf keinen Prozess starten')
+
+    monkeypatch.setattr(cs, 'OwnedModelProcess', forbidden)
+    with cs.CueServiceOwner() as owner:
+        client = owner.register_generation()
+        result = client._path_job(job, {}, timeout_s=5)
+    assert result['status'] == 'unavailable'
+    assert not hasattr(client, 'native_phrases') and not hasattr(client, 'native_beats')
 
 
 def probe_handler(payload):

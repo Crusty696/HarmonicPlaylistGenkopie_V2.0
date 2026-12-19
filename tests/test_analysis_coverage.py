@@ -3,6 +3,8 @@
 import numpy as np
 import pytest
 
+from hpg_core import analysis
+
 from hpg_core.analysis import (
   FeatureCache,
   analyze_structure_windows,
@@ -213,6 +215,85 @@ def test_file_lufs_uses_complete_native_stereo(tmp_path):
   assert coverage == seconds
   assert channels == 2
   assert sample_rate == sr
+
+
+@pytest.mark.parametrize("overestimate", [0, 1600, 4000])
+def test_file_lufs_coverage_follows_decoded_frames_not_metadata(tmp_path, monkeypatch, overestimate):
+  """MP3: sf.info meldet mehr Frames als dekodiert werden; Abdeckung darf nicht darueber liegen."""
+  import soundfile as sf
+
+  sr = 44100
+  rng = np.random.default_rng(7)
+  audio = (0.1 * rng.standard_normal((sr * 3, 2))).astype(np.float32)
+  path = tmp_path / "lossy.wav"
+  sf.write(path, audio, sr)
+  real_info = sf.info
+
+  class Info:
+    def __init__(self, info):
+      self.samplerate, self.channels = info.samplerate, info.channels
+      self.frames = info.frames + overestimate
+
+  monkeypatch.setattr(analysis.sf, "info", lambda *a, **k: Info(real_info(*a, **k)))
+
+  lufs, status, coverage, channels, sample_rate = calculate_file_lufs(str(path))
+
+  assert status == "complete" and lufs < 0
+  assert coverage == len(audio) / sr  # real dekodiert, nie info.frames / rate
+  assert coverage <= len(audio) / sr + 1e-12
+
+
+def test_file_lufs_counts_read_frames_even_if_blocks_and_info_pad_the_end(tmp_path, monkeypatch):
+  """MP3-Verhalten: info.frames und sf.blocks melden/liefern mehr Frames als read() dekodiert."""
+  import soundfile as sf
+
+  sr, padding = 44100, 1599
+  audio = (0.1 * np.random.default_rng(9).standard_normal((sr * 3, 2))).astype(np.float32)
+  path = tmp_path / "padded.wav"
+  sf.write(path, audio, sr)
+  real_info, real_blocks = sf.info, sf.blocks
+
+  class Info:
+    def __init__(self, info):
+      self.samplerate, self.channels = info.samplerate, info.channels
+      self.frames = info.frames + padding
+
+  def padded_blocks(*args, **kwargs):
+    yield from real_blocks(*args, **kwargs)
+    yield np.zeros((padding, 2), dtype=np.float32)  # aufgefuelltes Ende, nie dekodiert
+
+  monkeypatch.setattr(analysis.sf, "info", lambda *a, **k: Info(real_info(*a, **k)))
+  monkeypatch.setattr(analysis.sf, "blocks", padded_blocks)
+
+  lufs, status, coverage, channels, sample_rate = calculate_file_lufs(str(path))
+
+  assert status == "complete" and lufs < 0
+  assert round(coverage * sample_rate) == len(audio)  # real gelesene Frames
+  from hpg_core.cache_validation import _validate_lufs_contract
+  _validate_lufs_contract(dict(lufs_status=status, lufs=lufs, lufs_coverage_seconds=coverage,
+                               lufs_channels=channels, lufs_sample_rate=sample_rate),
+                          duration=len(audio) / sr)
+
+
+def test_file_lufs_rejects_a_real_truncation_instead_of_reporting_it_complete(tmp_path, monkeypatch):
+  import soundfile as sf
+
+  sr = 44100
+  audio = (0.1 * np.random.default_rng(8).standard_normal((sr * 3, 2))).astype(np.float32)
+  path = tmp_path / "short.wav"
+  sf.write(path, audio, sr)
+  real_info = sf.info
+
+  class Info:
+    def __init__(self, info):
+      self.samplerate, self.channels = info.samplerate, info.channels
+      self.frames = info.frames + sr  # eine ganze Sekunde fehlt
+
+  monkeypatch.setattr(analysis.sf, "info", lambda *a, **k: Info(real_info(*a, **k)))
+
+  lufs, status, coverage, *_ = calculate_file_lufs(str(path))
+
+  assert (lufs, status) == (0.0, "invalid")
 
 
 def test_file_lufs_blockwise_matches_pyloudnorm(tmp_path):

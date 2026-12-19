@@ -46,4 +46,4 @@ pytest-qt==4.5.0
 
 # Reproduzierbarer Frozen-Build
 pyinstaller==6.21.0
-pefile==2024.8.26; sys_platform == "win32"  # Gepinnter nativer Rekordbox-Adapter
+pefile==2024.8.26; sys_platform == "win32"  # Abhaengigkeit von PyInstaller, fuer reproduzierbare Builds gepinnt

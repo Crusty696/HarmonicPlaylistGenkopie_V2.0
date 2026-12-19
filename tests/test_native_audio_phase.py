@@ -83,7 +83,7 @@ def test_candidate_audio_gate_binds_cache_to_source_and_rejects_offset(tmp_path)
     import soundfile as sf
     from types import SimpleNamespace
     from hpg_core.ai_models.native_audio_phase import supports_window
-    from hpg_core.ai_models.native_phrase_worker import _source_identity
+    from hpg_core.ai_models.native_contract import _source_identity
     sr = 8000
     audio = np.zeros(sr*10)
     t = np.arange(640)/sr

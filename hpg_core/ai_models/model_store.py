@@ -36,6 +36,15 @@ _MAX_VARIANTS = 64
 CUE_FILES = {'samplecnn.onnx': 'samplecnn',
              'cue_prediction_model_no_abs_position.onnx': 'cue'}
 
+# Rekordbox 7.3.0, SHA-256 der fünf von HPG verwendeten ONNX-Dateien.
+EMBED_MODEL_HASHES = {
+    'cnn_embedding.onnx': '27d9ad6e13c077f0c0a20cd786b0c746312aebfc1063f56011defdc10e574c4e',
+    'model_energy.onnx': 'c6818a83050beecbb4e701e5092a9670ac74ca787f505bf79797b2eba6f5b69b',
+    'norm_before_umap.onnx': '9c5b7c9866e77da5d68725d6244cb5c41004f9e7849c5edd404128aabd237bb2',
+    'umap_embedder.onnx': 'ba50cc71849ffef6c1eb6d7fb4e46b56094c4e7e3f092b74c831741acc583323',
+    'norm_after_umap.onnx': '4fe1a26467ce24eb144ad6acb4307abfd6f64143f40d781b03a8496236e25aa2',
+}
+
 _lock = threading.RLock()
 _ingest_failed: set[tuple[str, str, str]] = set()
 _source_checked: set[tuple[str, str, str]] = set()
@@ -58,12 +67,13 @@ def reset_state():
 
 
 def default_expected():
-    """Erwartete Prüfsummen je Einheit: cue, model7, model8 -> {relativer Name: sha256}."""
+    """Erwartete Prüfsummen je Einheit und relativem Dateinamen."""
     from .beat_predictor import MODEL_HASHES as beat_hashes
     from .cue_predictor import MODEL_HASHES as cue_hashes
     expected = {'cue': {name: cue_hashes[key] for name, key in CUE_FILES.items()}}
     for model_id in ('model7', 'model8'):
         expected[model_id] = dict(beat_hashes[model_id])
+    expected['embed_model'] = dict(EMBED_MODEL_HASHES)
     return expected
 
 
@@ -79,7 +89,7 @@ def store_root(environ=None):
 
 
 def _unit_subdir(unit):
-    return Path('cue') if unit == 'cue' else Path('beat') / unit
+    return Path(unit) if unit in ('cue', 'embed_model') else Path('beat') / unit
 
 
 def _file(directory, name):
@@ -212,6 +222,11 @@ def resolve_unit(unit, source_dir, expected, root, rekordbox_root=None):
     source_dir = Path(source_dir)
     version = _rekordbox_version(rekordbox_root if rekordbox_root is not None else source_dir)
     if root is None:
+        if unit == 'embed_model':
+            ok, reason = check_unit(source_dir, expected)
+            if not ok:
+                _warn_once('unusable', unit, str(source_dir), reason,
+                           f'Embeddings nicht verfügbar: {source_dir} ({reason}). HPG-Kopie deaktiviert.')
         return source_dir
     unit_base = Path(root) / _unit_subdir(unit)
     token = (os.path.normcase(str(root)), os.path.normcase(str(source_dir)), unit)
@@ -245,12 +260,36 @@ def resolve_unit(unit, source_dir, expected, root, rekordbox_root=None):
                                '(%s: %s); nutze weiter den Rekordbox-Pfad.',
                                unit, unit_base, type(exc).__name__, exc)
         return source_dir
-    if source_dir.exists():
+    if source_dir.exists() or unit == 'embed_model':
         extra = f' HPG-Kopie ungueltig ({store_reason}).' if store_reason else ''
         _warn_once('unusable', unit, str(source_dir), src_reason,
                    f'Rekordbox {version}: Modelle {unit} passen nicht zu den gepinnten Pruefsummen '
                    f'({src_reason}); keine gepruefte Kopie vorhanden.{extra}')
     return source_dir
+
+
+def resolve_embedding_model(rekordbox_root=None, environ=None, expected=None):
+    """Separat auflösen, damit die Kernanalyse keine Zusatzmodelle lesen muss."""
+    environ = os.environ if environ is None else environ
+    hashes = EMBED_MODEL_HASHES if expected is None else expected
+    override = environ.get('HPG_EMBEDDING_MODEL')
+    if override:
+        path = Path(override)
+        files = {path.name if name == 'cnn_embedding.onnx' else name: sha
+                 for name, sha in hashes.items()}
+        ok, reason = check_unit(path.parent, files)
+        if not ok:
+            _warn_once('override', str(path), reason,
+                       f'Embeddings nicht verfügbar: HPG_EMBEDDING_MODEL={path} ({reason}).')
+        return path
+    if rekordbox_root is None:
+        rekordbox_root = environ.get('HPG_REKORDBOX_ROOT', '').strip()
+        if not rekordbox_root:
+            from .rekordbox_runtime import REKORDBOX_ROOT
+            rekordbox_root = REKORDBOX_ROOT
+    source = Path(rekordbox_root) / 'models' / 'embed_model'
+    directory = resolve_unit('embed_model', source, hashes, store_root(environ), rekordbox_root)
+    return directory / 'cnn_embedding.onnx'
 
 
 def resolve_model_dirs(rekordbox_root, environ=None, expected=None):

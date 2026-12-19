@@ -30,7 +30,7 @@ def test_native_export_requires_same_verified_snapshot_as_renderer(damage):
     elif damage == 'bpm':
         track.bpm += 1
     elif damage == 'provenance':
-        track.native_beat_analysis['executable_sha256'] = '0'*64
+        track.native_beat_analysis['executable_sha256'] = None
     elif damage == 'alignment':
         track.native_beat_analysis['audio_alignment']['offset_seconds'] += .01
     elif damage == 'blocked':

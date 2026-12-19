@@ -898,7 +898,7 @@ class TestKandidatenCues:
     assert conflicts == []
 
 
-@pytest.mark.parametrize('damage,expected', [('none', True), ('hash', False), ('off_grid', False), ('track_default', True)])
+@pytest.mark.parametrize('damage,expected', [('none', True), ('provenance', False), ('off_grid', False), ('track_default', True)])
 def test_native_phrase_cue_export_uses_verified_boundaries(damage, expected):
   from hpg_core.models import Track
   from hpg_core.rekordbox_phrases import phrase_grid_from_phrases
@@ -911,7 +911,7 @@ def test_native_phrase_cue_export_uses_verified_boundaries(damage, expected):
       beatgrid_source='audio', beatgrid_status='verified', phrase_unit=16,
       outro_covered=True, native_phrase_analysis=native,
       phrase_grid=phrase_grid_from_phrases(native['phrases']))
-  if damage == 'hash':
-    native['executable_sha256'] = '0'*64
+  if damage == 'provenance':
+    native['executable_sha256'] = 7
   point = 32. if damage == 'track_default' else 30.1 if damage == 'off_grid' else 30.
   assert RekordboxXMLExporter._cue_export_allowed(track, mix_in=point, allow_partial=True) is expected

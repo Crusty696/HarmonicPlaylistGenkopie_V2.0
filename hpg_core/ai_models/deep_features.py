@@ -14,15 +14,15 @@ from pathlib import Path
 import threading
 
 from .feature_audio import source_identity
-from .rekordbox_runtime import REKORDBOX_ROOT
+from .model_store import EMBED_MODEL_HASHES, resolve_embedding_model
 from .reader_contract import READER_BACKENDS, source_duration_tolerance as _source_duration_tolerance
 
-EMBEDDING_HASH = '27d9ad6e13c077f0c0a20cd786b0c746312aebfc1063f56011defdc10e574c4e'
-ENERGY_HASH = 'c6818a83050beecbb4e701e5092a9670ac74ca787f505bf79797b2eba6f5b69b'
+EMBEDDING_HASH = EMBED_MODEL_HASHES['cnn_embedding.onnx']
+ENERGY_HASH = EMBED_MODEL_HASHES['model_energy.onnx']
 UMAP_HASHES = {
-    'umap_norm_before': '9c5b7c9866e77da5d68725d6244cb5c41004f9e7849c5edd404128aabd237bb2',
-    'umap_model': 'ba50cc71849ffef6c1eb6d7fb4e46b56094c4e7e3f092b74c831741acc583323',
-    'umap_norm_after': '4fe1a26467ce24eb144ad6acb4307abfd6f64143f40d781b03a8496236e25aa2',
+    'umap_norm_before': EMBED_MODEL_HASHES['norm_before_umap.onnx'],
+    'umap_model': EMBED_MODEL_HASHES['umap_embedder.onnx'],
+    'umap_norm_after': EMBED_MODEL_HASHES['norm_after_umap.onnx'],
 }
 EMBEDDING_WINDOW_SECONDS = 29.
 
@@ -32,6 +32,7 @@ _COMMON_PRODUCER_FILES = (
     'hpg_core/audio_decoder.py',
     'hpg_core/ai_models/feature_audio.py',
     'hpg_core/ai_models/native_audio_reader.py',
+    'hpg_core/ai_models/native_contract.py',
     'hpg_core/ai_models/reader_contract.py',
     'hpg_core/ai_models/deep_features.py',
     'hpg_core/ai_models/feature_reuse.py',
@@ -60,9 +61,11 @@ def _feature_timeout_seconds(kind, duration):
 
 
 def config():
-    root = REKORDBOX_ROOT
-    embed_root = root/'models'/'embed_model'
-    return dict(embedding_model=os.environ.get('HPG_EMBEDDING_MODEL', str(embed_root/'cnn_embedding.onnx')),
+    enabled = os.environ.get('HPG_EMBEDDINGS', '0') == '1'
+    embedding = (resolve_embedding_model() if enabled else
+                 Path(os.environ.get('HPG_EMBEDDING_MODEL') or 'cnn_embedding.onnx'))
+    embed_root = embedding.parent
+    return dict(embedding_model=str(embedding),
         energy_model=str(embed_root/'model_energy.onnx'),
         umap_norm_before=str(embed_root/'norm_before_umap.onnx'),
         umap_model=str(embed_root/'umap_embedder.onnx'),
@@ -71,7 +74,7 @@ def config():
         # unkalibrierten Werte bleiben diagnostisch und veraendern das Scoring
         # erst bei einer ausdruecklich gesetzten Ablationsgewichtung.
         prefer_directml=True,
-        embedding_enabled=os.environ.get('HPG_EMBEDDINGS', '0') == '1')
+        embedding_enabled=enabled)
 
 
 def _digest(path):
@@ -126,7 +129,7 @@ def config_fingerprint(settings=None, kind=None):
         raise ValueError('Deep-feature producer identity unavailable')
     # Native reader and format fallback use these alongside the model runtime.
     distributions = ('numpy', 'soundfile', 'soxr', 'audioread', 'imageio-ffmpeg',
-                     'pefile', 'mutagen', 'onnxruntime', 'onnxruntime-directml')
+                     'onnxruntime', 'onnxruntime-directml')
     runtime_versions = {}
     for distribution in distributions:
         try:
@@ -146,7 +149,7 @@ def config_fingerprint(settings=None, kind=None):
     kind_settings = {key: settings[key] for key in
                      ('embedding_enabled', 'embedding_model', 'energy_model', 'umap_norm_before',
                       'umap_model', 'umap_norm_after', 'prefer_directml')}
-    return hashlib.sha256(json.dumps(dict(version=5, kind=kind, config=kind_settings,
+    return hashlib.sha256(json.dumps(dict(version=6, kind=kind, config=kind_settings,
         hashes=identities(settings, kind), audio_reader_contract=audio_reader_contract,
         audio_extensions=sorted(SUPPORTED_AUDIO_EXTENSIONS),
         producer_hashes=producer_hashes, runtime_versions=runtime_versions,
@@ -198,6 +201,12 @@ def _attach(track):
         track.embedding_analysis = reused['embedding_analysis']
         return
     found = identities(settings, 'embedding')
+    if (found.get('embedding_model') != EMBEDDING_HASH
+            or found.get('energy_model') != ENERGY_HASH
+            or any(found.get(name) != digest for name, digest in UMAP_HASHES.items())):
+        track.embedding_analysis = _empty(
+            'embedding', track.duration, fingerprint, 'unsupported', 'missing_or_changed_model')
+        return
     path = Path(track.filePath).resolve(strict=True)
     identity = source_identity(path)
     with session() as client:
@@ -211,37 +220,31 @@ def _attach(track):
                 return
             except (ValueError, TypeError, KeyError):
                 pass
-        if (found.get('embedding_model') != EMBEDDING_HASH
-                or found.get('energy_model') != ENERGY_HASH
-                or any(found.get(name) != digest for name, digest in UMAP_HASHES.items())):
-            result = _empty('embedding', track.duration, fingerprint, 'unsupported',
-                            'missing_or_changed_model')
+        parameters = dict(path=str(path), identity=identity, kind='embedding',
+                          config=settings, fingerprint=fingerprint)
+        try:
+            result = client.deep_features(
+                parameters,
+                timeout_s=_feature_timeout_seconds('embedding', track.duration),
+            )
+        except Exception as error:
+            result = _empty('embedding', track.duration, fingerprint, 'unavailable',
+                            type(error).__name__)
+        if type(result) is not dict:
+            result = _empty('embedding', track.duration, fingerprint, 'unavailable',
+                            'invalid_feature_result_type')
+        elif result.get('status') != 'ok':
+            result = _empty('embedding', track.duration, fingerprint, 'unavailable',
+                            str(result.get('reason', 'service_failure')))
         else:
-            parameters = dict(path=str(path), identity=identity, kind='embedding',
-                              config=settings, fingerprint=fingerprint)
             try:
-                result = client.deep_features(
-                    parameters,
-                    timeout_s=_feature_timeout_seconds('embedding', track.duration),
-                )
-            except Exception as error:
+                validate(result, kind='embedding', duration=track.duration,
+                         duration_tolerance=source_duration_tolerance(path))
+                if result['fingerprint'] != fingerprint or source_identity(path) != identity:
+                    raise ValueError('Feature identity changed')
+            except (ValueError, TypeError, KeyError):
                 result = _empty('embedding', track.duration, fingerprint, 'unavailable',
-                                type(error).__name__)
-            if type(result) is not dict:
-                result = _empty('embedding', track.duration, fingerprint, 'unavailable',
-                                'invalid_feature_result_type')
-            elif result.get('status') != 'ok':
-                result = _empty('embedding', track.duration, fingerprint, 'unavailable',
-                                str(result.get('reason', 'service_failure')))
-            else:
-                try:
-                    validate(result, kind='embedding', duration=track.duration,
-                             duration_tolerance=source_duration_tolerance(path))
-                    if result['fingerprint'] != fingerprint or source_identity(path) != identity:
-                        raise ValueError('Feature identity changed')
-                except (ValueError, TypeError, KeyError):
-                    result = _empty('embedding', track.duration, fingerprint, 'unavailable',
-                                    'invalid_feature_result')
+                                'invalid_feature_result')
         track.embedding_analysis = result
 
 

@@ -25,15 +25,3 @@ def test_fallback_provenance_cannot_override_explicit_mode(requested):
         with pytest.raises(ValueError, match='automatic model fallback'):
             native.validate_snapshot(data, duration=48.)
 
-
-def test_fallback_snapshot_reuses_original_requested_mode(tmp_path, monkeypatch):
-    source = tmp_path / 'source.aiff'
-    source.write_bytes(b'fixture')
-    data = snapshot()
-    data['requested_configuration'] = 2
-    monkeypatch.setattr(native, '_source_identity', lambda path: data['source_identity'])
-    monkeypatch.setattr(native, 'configured_mode', lambda: 2)
-    monkeypatch.setattr(native, 'enabled', lambda: True)
-    result = native.analyze(source, snapshot=data,
-                            transport=lambda *a, **k: pytest.fail('Keine Inferenz'))
-    assert result['status'] == 'ok'

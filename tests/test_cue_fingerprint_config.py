@@ -74,3 +74,35 @@ def test_model_bytes_are_still_hashed_fresh(monkeypatch, tmp_path, complete_conf
     second = cs.core_fingerprint()
     sample.write_bytes(b'y' * 10)  # gleiche Größe, andere Bytes
     assert len({first, second, cs.core_fingerprint()}) == 3
+
+
+def test_old_native_switches_and_program_files_do_not_change_the_cache_identity(
+        monkeypatch, complete_config):
+    """Der entfernte EXE-Weg darf den Cache-Schluessel weder erzeugen noch aendern."""
+    names = ('HPG_NATIVE_BEAT', 'HPG_NATIVE_PHRASE', 'HPG_NATIVE_PHRASE_FLAGS', 'HPG_NATIVE_BEAT_MODE')
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    clean = cs.core_fingerprint(dict(complete_config))
+    for value, flags, mode in (('0', '000', '3'), ('1', '011', '4')):
+        monkeypatch.setenv('HPG_NATIVE_BEAT', value)
+        monkeypatch.setenv('HPG_NATIVE_PHRASE', value)
+        monkeypatch.setenv('HPG_NATIVE_PHRASE_FLAGS', flags)
+        monkeypatch.setenv('HPG_NATIVE_BEAT_MODE', mode)
+        assert cs.core_fingerprint(dict(complete_config)) == clean
+
+
+def test_reader_contract_change_invalidates_core_and_full_fingerprint(monkeypatch, complete_config):
+    from hpg_core.ai_models import native_audio_reader
+    core, full = cs.core_fingerprint(dict(complete_config)), cs.fingerprint(dict(complete_config))
+    monkeypatch.setattr(native_audio_reader, 'CONTRACT', native_audio_reader.CONTRACT + '-next')
+    assert cs.core_fingerprint(dict(complete_config)) != core
+    assert cs.fingerprint(dict(complete_config)) != full
+
+
+def test_fingerprint_is_stable_and_has_no_native_exe_identity(complete_config):
+    components = cs._fingerprint_components(dict(complete_config))
+    assert 'native_phrase' not in components and 'native_beat' not in components
+    assert components['reader'] and 'rb-7.2.19' not in str(components['reader'])
+    assert cs.core_fingerprint(dict(complete_config)) == cs.core_fingerprint(dict(complete_config))
+    assert cs.fingerprint(dict(complete_config)) == cs.fingerprint(dict(complete_config))
+    assert cs.core_fingerprint(dict(complete_config)) != cs.fingerprint(dict(complete_config))

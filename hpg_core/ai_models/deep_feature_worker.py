@@ -26,8 +26,7 @@ def generate(request):
     from .native_audio_reader import CONTRACT as audio_reader_contract, NativeAudioStream
     from ..config import SUPPORTED_AUDIO_EXTENSIONS
     if path.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS:
-        # Float-PCM bleibt beim HPG-Decoder; andere unterstützte Formate
-        # verwenden auch bei langen Quellen den nativen blockweisen Stream.
+        # Float-PCM behält die Quellrate. Sonst liefert HPG 44,1 kHz blockweise.
         try:
             info = sf.info(str(path))
         except Exception:

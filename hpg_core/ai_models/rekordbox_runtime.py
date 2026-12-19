@@ -1,4 +1,10 @@
-"""Gemeinsamer Installationspfad fuer die Rekordbox-Laufzeit und Modellartefakte."""
+"""Rekordbox-Installation und Modellstatus, ohne Rekordbox-Binaerdateien zu laden.
+
+HPG nutzt von Rekordbox nur die Modelldateien (Pruefsumme und Quelle werden
+hier berichtet) und die Datenbank. Die Programmdateien selbst werden nie
+geladen oder ausgefuehrt; die EXE dient nur als Marke fuer einen
+Installationsordner.
+"""
 import hashlib
 import logging
 import os
@@ -7,11 +13,10 @@ import re
 import threading
 
 
-DEFAULT_REKORDBOX_ROOT = Path(r'C:\Program Files\rekordbox\rekordbox 7.2.19')
 REKORDBOX_INSTALL_BASE = Path(r'C:\Program Files\rekordbox')
+# Platzhalter ohne Version fuer "nichts installiert"; er wird nie bevorzugt.
+DEFAULT_REKORDBOX_ROOT = REKORDBOX_INSTALL_BASE / 'rekordbox'
 _VERSION_PATTERN = re.compile(r'rekordbox\s+(\d+(?:\.\d+)*)$', re.IGNORECASE)
-_EXE_HASH_LOCK = threading.Lock()
-_EXE_HASH_CACHE: dict[tuple[str, int, int, int], str] = {}
 
 
 def _version_key(path: Path) -> tuple[int, ...]:
@@ -23,12 +28,10 @@ def _version_key(path: Path) -> tuple[int, ...]:
 
 def discover_rekordbox_root(install_base: Path = REKORDBOX_INSTALL_BASE,
                             default_root: Path = DEFAULT_REKORDBOX_ROOT) -> Path:
-    """Findet die konfigurierte, gepinnte oder neueste installierte Rekordbox-Version."""
+    """HPG_REKORDBOX_ROOT, sonst die numerisch hoechste installierte Version, sonst default_root."""
     configured = os.environ.get('HPG_REKORDBOX_ROOT', '').strip()
     if configured:
         return Path(configured)
-    if (default_root / 'rekordbox.exe').is_file():
-        return default_root
     try:
         candidates = [
             entry for entry in install_base.iterdir()
@@ -41,46 +44,14 @@ def discover_rekordbox_root(install_base: Path = REKORDBOX_INSTALL_BASE,
     return default_root
 
 
-def pinned_native_exe_available(exe_path: Path, expected_sha256: str) -> bool:
-    """Prueft gecacht, ob die gepinnte Rekordbox-EXE exakt zum Binary-Adapter passt."""
-    try:
-        resolved = Path(exe_path).resolve(strict=True)
-        stat = resolved.stat()
-        key = (os.path.normcase(str(resolved)), stat.st_size, stat.st_mtime_ns,
-               getattr(stat, 'st_ino', 0))
-    except OSError:
-        return False
-    with _EXE_HASH_LOCK:
-        digest = _EXE_HASH_CACHE.get(key)
-    if digest is None:
-        try:
-            with resolved.open('rb') as stream:
-                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-        except OSError:
-            return False
-        with _EXE_HASH_LOCK:
-            _EXE_HASH_CACHE[key] = digest
-    return digest == expected_sha256
-
-
 REKORDBOX_ROOT = discover_rekordbox_root()
-REKORDBOX_EXE = REKORDBOX_ROOT / 'rekordbox.exe'
 
-_MODEL_KEYS = ('beat_model7', 'beat_model8', 'cue')
+_MODEL_KEYS = ('beat_model7', 'beat_model8', 'cue', 'embed_model')
+_OFF = 'aus'
 _PROBLEM_STATES = ('abweichend', 'fehlt', 'unbekannt')
-_MODEL_SCOPE = 'fuer Cue-/Beat-Modelldienst'
-_NATIVE_WORKER_NOTE = 'nativer Worker laedt Beatmodelle separat aus dem Rekordbox-Ordner'
-_ADAPTER_ENV = {'Beat': 'HPG_NATIVE_BEAT', 'Phrase': 'HPG_NATIVE_PHRASE'}
-_PIN_REASON = {
-    'abweichend': 'EXE weicht von der gepinnten Version ab',
-    'fehlt': 'rekordbox.exe fehlt',
-    'unbekannt': 'Pruefung fehlgeschlagen',
-}
-_FORCED_WARNING = {
-    'abweichend': 'nativer EXE-Weg erzwungen, EXE passt nicht zur gepinnten Version',
-    'fehlt': 'nativer EXE-Weg erzwungen, rekordbox.exe fehlt',
-    'unbekannt': 'nativer EXE-Weg erzwungen, EXE-Pruefung fehlgeschlagen',
-}
+# Fruehere Schalter des entfernten EXE-Wegs: gesetzt wirkungslos, aber nie ein Fehler.
+_IGNORED_ENV = ('HPG_NATIVE_BEAT', 'HPG_NATIVE_PHRASE', 'HPG_NATIVE_PHRASE_FLAGS',
+                'HPG_NATIVE_BEAT_MODE')
 _STATUS_LOG_LOCK = threading.Lock()
 _STATUS_LOGGED_PID: int | None = None
 
@@ -120,7 +91,8 @@ def _model_source(directory: Path, unit: str) -> str:
     """
     from . import model_store
 
-    env_name = 'HPG_CUE_MODEL_DIR' if unit == 'cue' else 'HPG_BEAT_MODEL_DIR'
+    env_name = {'cue': 'HPG_CUE_MODEL_DIR', 'embed_model': 'HPG_EMBEDDING_MODEL'}.get(
+        unit, 'HPG_BEAT_MODEL_DIR')
     if os.environ.get(env_name) is not None:
         return 'Umgebung'
     store = model_store.store_root()
@@ -131,7 +103,7 @@ def _model_source(directory: Path, unit: str) -> str:
 
 def _model_states() -> tuple[dict[str, str], dict[str, str]]:
     """Zustand und Herkunft je Modelleinheit. Pfade kommen aus cue_service.model_config()."""
-    from . import cue_service
+    from . import cue_service, model_store
     from .beat_predictor import MODEL_HASHES as beat_hashes
     from .cue_predictor import MODEL_HASHES as cue_hashes
 
@@ -145,6 +117,20 @@ def _model_states() -> tuple[dict[str, str], dict[str, str]]:
         key = f'beat_{model_id}'
         states[key] = _model_state({name: directory / name for name in expected}, expected)
         sources[key] = _model_source(directory, model_id)
+    if os.environ.get('HPG_EMBEDDINGS', '0') != '1':
+        # Opt-in-Zusatzmodell: nichts aufloesen, nichts in die HPG-Kopie uebernehmen.
+        states['embed_model'] = _OFF
+        sources['embed_model'] = _OFF
+        return states, sources
+    try:
+        cnn = model_store.resolve_embedding_model()
+        expected = model_store.EMBED_MODEL_HASHES
+        files = {name: cnn if name == 'cnn_embedding.onnx' else cnn.parent / name for name in expected}
+        states['embed_model'] = _model_state(files, expected)
+        sources['embed_model'] = _model_source(cnn.parent, 'embed_model')
+    except Exception:
+        states['embed_model'] = 'unbekannt'
+        sources['embed_model'] = 'unbekannt'
     return states, sources
 
 
@@ -160,93 +146,29 @@ def _installations(base: Path) -> list[dict]:
             for _, entry in found]
 
 
-def _exe_pin_state(path: Path, expected_sha256: str) -> str:
-    """gepinnt, abweichend, fehlt oder unbekannt. Ein Lesefehler ist unbekannt, nicht abweichend."""
-    try:
-        if not path.is_file():
-            return 'fehlt'
-        return 'gepinnt' if _sha256_of(path) == expected_sha256 else 'abweichend'
-    except Exception:
-        return 'unbekannt'
+def _models_healthy(models: dict[str, str]) -> bool:
+    """Alle aktiven Modelle ok; ein abgeschaltetes Zusatzmodell zaehlt nicht."""
+    return all(state in ('ok', _OFF) for state in models.values())
 
 
-def _adapter_state(label: str, enabled_fn, pin_state: str) -> dict:
-    """Echter Schalter eines Adapters (enabled()). erzwungen heisst: per Env auf an gesetzt."""
-    env_name = _ADAPTER_ENV[label]
-    configured = os.environ.get(env_name)
-    try:
-        on = bool(enabled_fn())
-    except Exception:
-        return {'zustand': 'unbekannt', 'grund': 'Schalter nicht auswertbar', 'erzwungen': False}
-    if configured is not None:
-        return {'zustand': 'an' if on else 'aus', 'grund': f'Env {env_name}={configured}', 'erzwungen': on}
-    if pin_state == 'unbekannt':
-        return {'zustand': 'unbekannt', 'grund': _PIN_REASON['unbekannt'], 'erzwungen': False}
-    if on:
-        return {'zustand': 'an', 'grund': '', 'erzwungen': False}
-    return {'zustand': 'aus', 'grund': _PIN_REASON.get(pin_state, 'Schalter ist aus'), 'erzwungen': False}
-
-
-def _native_exe() -> dict:
-    """Gepinnte EXE plus echter Schalter beider nativen Adapter."""
-    from . import native_phrase_adapter, native_track_beats
-    from .native_phrase_worker import EXE, SHA256
-
-    path = Path(EXE)
-    pin_state = _exe_pin_state(path, SHA256)
-    return {
-        'pfad': str(path),
-        'zustand': pin_state,
-        'beat': _adapter_state('Beat', native_track_beats.enabled, pin_state),
-        'phrase': _adapter_state('Phrase', native_phrase_adapter.enabled, pin_state),
-    }
-
-
-def _unknown_exe() -> dict:
-    unknown = {'zustand': 'unbekannt', 'grund': 'Statusermittlung fehlgeschlagen', 'erzwungen': False}
-    return {'pfad': None, 'zustand': 'unbekannt', 'beat': dict(unknown), 'phrase': dict(unknown)}
-
-
-def _adapter_word(adapter: dict) -> str:
-    if adapter['zustand'] == 'an':
-        return 'an'
-    return f"{adapter['zustand']} ({adapter['grund']})"
-
-
-def _exe_text(exe: dict) -> str:
-    beat, phrase = exe['beat'], exe['phrase']
-    adapters = (('Beat', beat), ('Phrase', phrase))
-    pin = exe['zustand']
-    if pin != 'gepinnt' and any(adapter['zustand'] == 'an' for _, adapter in adapters):
-        # Ein Adapter laeuft nur, weil Env ihn erzwingt, obwohl die EXE nicht geprueft oder abweichend ist.
-        others = [f'{label} {_adapter_word(adapter)}' for label, adapter in adapters if adapter['zustand'] != 'an']
-        return '; '.join([_FORCED_WARNING[pin], *others])
-    if beat['zustand'] == 'an' and phrase['zustand'] == 'an':
-        return 'nativer EXE-Weg an'
-    if beat['zustand'] == phrase['zustand'] and beat['grund'] == phrase['grund']:
-        return f"nativer EXE-Weg {_adapter_word(beat)}"
-    return f"nativer EXE-Weg Beat {_adapter_word(beat)}, Phrase {_adapter_word(phrase)}"
-
-
-def _model_text(models: dict[str, str], sources: dict[str, str], exe: dict) -> str:
-    """Modellaussage mit Geltungsbereich: gilt fuer den Cue-/Beat-Modelldienst, nicht fuer den nativen Worker."""
-    if all(state == 'ok' for state in models.values()):
-        origins = set(sources.values())
+def _model_text(models: dict[str, str], sources: dict[str, str]) -> str:
+    active = [key for key in _MODEL_KEYS if models[key] != _OFF]
+    suffix = '; Embeddings aus' if models.get('embed_model') == _OFF else ''
+    if _models_healthy(models):
+        origins = {sources[key] for key in active}
         if len(origins) == 1:
-            body = f"Modelle ok ({origins.pop()})"
-        else:
-            body = 'Modelle ok (' + ', '.join(f'{key}: {sources[key]}' for key in _MODEL_KEYS) + ')'
-    else:
-        parts = []
-        for state in _PROBLEM_STATES:
-            names = [key for key in _MODEL_KEYS if models[key] == state]
-            if names:
-                parts.append(f"{state} ({', '.join(names)})")
-        body = 'Modelle ' + '; '.join(parts)
-    text = f'{body} {_MODEL_SCOPE}'
-    if any(exe[key]['zustand'] == 'an' for key in ('beat', 'phrase')):
-        text += f' ({_NATIVE_WORKER_NOTE})'
-    return text
+            return f"Modelle ok ({origins.pop()}){suffix}"
+        return 'Modelle ok (' + ', '.join(f'{key}: {sources[key]}' for key in active) + ')' + suffix
+    parts = []
+    for state in _PROBLEM_STATES:
+        names = [key for key in active if models[key] == state]
+        if names:
+            parts.append(f"{state} ({', '.join(names)})")
+    return 'Modelle ' + '; '.join(parts) + suffix
+
+
+def _ignored_env() -> list[str]:
+    return [name for name in _IGNORED_ENV if os.environ.get(name) is not None]
 
 
 def runtime_status() -> dict:
@@ -270,21 +192,27 @@ def runtime_status() -> dict:
         models = {key: 'unbekannt' for key in _MODEL_KEYS}
         sources = {key: 'unbekannt' for key in _MODEL_KEYS}
     try:
-        exe = _native_exe()
-    except Exception:
-        exe = _unknown_exe()
-    try:
-        version = chosen['version'] if chosen else None
-        head = f'Rekordbox {version}' if version else 'Rekordbox unbekannt'
-        summary = f'{head}: {_model_text(models, sources, exe)}, {_exe_text(exe)}'
+        if chosen is None:
+            head = 'Rekordbox unbekannt'
+        elif not chosen['rekordbox_exe']:
+            head = 'Rekordbox nicht gefunden'
+        elif chosen['version']:
+            head = f"Rekordbox {chosen['version']}"
+        else:
+            head = 'Rekordbox unbekannt'
+        summary = f'{head}: {_model_text(models, sources)}'
     except Exception:
         summary = 'Rekordbox-Status unbekannt'
+    try:
+        ignored = _ignored_env()
+    except Exception:
+        ignored = []
     return {
         'installationen': installations,
         'gewaehlt': chosen,
         'modelle': models,
         'modell_quellen': sources,
-        'exe': exe,
+        'ignorierte_umgebung': ignored,
         'summary': summary,
     }
 
@@ -297,21 +225,23 @@ def _log_runtime_status_once(logger: logging.Logger) -> dict | None:
             return None
         _STATUS_LOGGED_PID = pid
     status = runtime_status()
-    # INFO nur, wenn Modelle und beide Adapter ohne Erzwingung gesund sind: EXE gepinnt, beide an.
+    # INFO nur, wenn alle Modelle gepruefte Pruefsummen haben. Die Rekordbox-
+    # Installation selbst ist nicht noetig, solange eine HPG-Kopie die Modelle liefert.
     healthy = (status['gewaehlt'] is not None
-               and all(state == 'ok' for state in status['modelle'].values())
-               and status['exe']['zustand'] == 'gepinnt'
-               and status['exe']['beat']['zustand'] == 'an'
-               and status['exe']['phrase']['zustand'] == 'an')
+               and _models_healthy(status['modelle']))
     if healthy:
         logger.info('Rekordbox-Laufzeit: %s', status['summary'])
     else:
         logger.warning('Rekordbox-Laufzeit: %s', status['summary'])
+    if status['ignorierte_umgebung']:
+        logger.warning(
+            'Rekordbox-Laufzeit: %s gesetzt, ohne Wirkung. Der native EXE-Weg ist entfernt.',
+            ', '.join(status['ignorierte_umgebung']))
     return status
 
 
 def log_runtime_status(logger: logging.Logger) -> dict | None:
-    """Loggt den Status einmal pro Prozess: INFO wenn alles passt, sonst WARNING.
+    """Loggt den Status einmal pro Prozess: INFO wenn alle Modelle passen, sonst WARNING.
 
     Gibt den Status zurueck. None heisst: schon einmal geloggt oder Logging schlug fehl.
     Wirft unter keinen Umstaenden, auch nicht wenn ein Handler in emit() Ausnahmen wirft.

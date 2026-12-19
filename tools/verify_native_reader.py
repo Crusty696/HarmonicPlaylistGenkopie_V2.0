@@ -9,34 +9,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 def _probe(payload):
-    import ctypes as ct
+    from contextlib import closing
     import numpy as np
-    from hpg_core.ai_models.native_phrase_worker import NativeImage
-    from hpg_core.ai_models.native_audio_reader import NativeAudioReader, bind_reader_imports
+    from hpg_core.ai_models.native_audio_reader import NativeAudioReader
     request = json.loads(payload)
-    image = NativeImage()
-    bind_reader_imports(image)
-    if image.function(0x2998258, ct.c_int32)() != 0:
-        raise RuntimeError('Native stream initialization failed')
-    reader = NativeAudioReader(image, request['path'])
-    if request.get('compare_full'):
-        import soundfile as sf
-        maximum = 0.
-        with sf.SoundFile(request['path']) as expected:
-            if expected.samplerate != 44100 or expected.channels != 2:
-                raise ValueError('Full exact comparison requires stereo44100')
-            for start in range(0, reader.frames, 512):
-                count = min(512, reader.frames-start)
-                left, right = reader.read(start, count)
-                reference = expected.read(count, dtype='float32', always_2d=True)
-                maximum = max(maximum, float(np.max(np.abs(np.column_stack((left,right))-reference))))
-        return json.dumps(dict(metadata=reader.metadata(), maximum_error=maximum)).encode()
-    left, right = reader.read(0, 512)
-    # Seek und Dateiende ebenfalls lesen; Audio bleibt im Kindprozess.
-    end_left, end_right = reader.read(reader.frames-512, 512)
-    return json.dumps(dict(metadata=reader.metadata(), left=left.tolist(),
-        right=right.tolist(), finite_end=bool(np.isfinite(end_left).all()
-        and np.isfinite(end_right).all()))).encode()
+    with closing(NativeAudioReader(None, request['path'])) as reader:
+        if request.get('compare_full'):
+            import soundfile as sf
+            maximum = 0.
+            with sf.SoundFile(request['path']) as expected:
+                if expected.samplerate != 44100 or expected.channels != 2:
+                    raise ValueError('Full exact comparison requires stereo44100')
+                for start in range(0, reader.frames, 512):
+                    count = min(512, reader.frames-start)
+                    left, right = reader.read(start, count)
+                    reference = expected.read(count, dtype='float32', always_2d=True)
+                    maximum = max(maximum, float(np.max(np.abs(np.column_stack((left,right))-reference))))
+            return json.dumps(dict(metadata=reader.metadata(), maximum_error=maximum)).encode()
+        left, right = reader.read(0, 512)
+        # Seek und Dateiende ebenfalls lesen; Audio bleibt im Kindprozess.
+        end_left, end_right = reader.read(reader.frames-512, 512)
+        return json.dumps(dict(metadata=reader.metadata(), left=left.tolist(),
+            right=right.tolist(), finite_end=bool(np.isfinite(end_left).all()
+            and np.isfinite(end_right).all()))).encode()
 
 
 def probe(payload):
