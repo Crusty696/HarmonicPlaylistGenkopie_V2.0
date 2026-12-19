@@ -1,10 +1,10 @@
 # Optional performance optimization dependencies
 
 # Parallele Testausfuehrung; Laufzeitgewinn am jeweiligen Lauf messen
-pytest-xdist==3.8.0
+pytest-xdist==3.9.0
 
 # Test execution timing analysis
-pytest-benchmark==4.0.0
+pytest-benchmark==5.3.1
 
 # Code profiling for bottleneck detection
 py-spy==0.3.14
