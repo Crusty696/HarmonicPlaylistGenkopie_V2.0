@@ -13,6 +13,12 @@ import pytest
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
+# Tests laufen ohne sichtbares Fenster. Auf einem echten Desktop verweigert
+# Windows einem Testfenster den Fokus (Vordergrundsperre), dann warten
+# Tastaturtests wie test_gui_einbau vergeblich auf window.isActiveWindow().
+# Wer bewusst echte Fenster will, setzt QT_QPA_PLATFORM selbst (z.B. windows).
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 # Das Offscreen-Plugin findet unter Windows die Systemschriften nicht selbst.
 if sys.platform == "win32" and os.environ.get("QT_QPA_PLATFORM") == "offscreen":
   fonts = os.path.join(os.environ.get("WINDIR", ""), "Fonts")

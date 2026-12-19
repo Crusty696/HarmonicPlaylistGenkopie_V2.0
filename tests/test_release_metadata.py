@@ -241,7 +241,7 @@ def test_build_and_ci_use_pinned_pyinstaller_and_hard_release_gates():
   build = (ROOT / "build.bat").read_text(encoding="utf-8")
   release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
   installer_ci = (
-    ROOT / ".github/workflows/test-installer.yml"
+    ROOT / ".github/workflows/tests.yml"
   ).read_text(encoding="utf-8")
 
   assert "pyinstaller==6.21.0" in requirements.casefold()
@@ -276,7 +276,7 @@ def test_build_preserves_existing_executable_until_new_build_is_published():
 def test_release_and_main_ci_share_one_strong_installer_runtime_gate():
   release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
   installer_ci = (
-    ROOT / ".github/workflows/test-installer.yml"
+    ROOT / ".github/workflows/tests.yml"
   ).read_text(encoding="utf-8")
   smoke = (
     ROOT / ".github/scripts/test_installer_runtime.ps1"

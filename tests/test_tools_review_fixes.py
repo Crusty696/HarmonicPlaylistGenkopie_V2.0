@@ -117,7 +117,7 @@ def test_build_bat_does_not_link_rejected_python_3120():
 
 
 def test_installer_workflow_compiles_hpg_core_subpackages_and_tools():
-    content = (ROOT / ".github" / "workflows" / "test-installer.yml").read_text(encoding="utf-8")
+    content = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
     assert "python -m compileall -q main.py hpg_core tools" in content
     assert 'Get-ChildItem -Path "hpg_core" -Filter "*.py" -File' not in content
     assert "Get-ChildItem -Recurse" not in content

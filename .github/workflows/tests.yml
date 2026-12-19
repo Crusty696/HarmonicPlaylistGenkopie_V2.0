@@ -61,3 +61,75 @@ jobs:
 
     - name: Run test suite
       run: python -m pytest tests/ --tb=short -q
+
+    - name: Check that all Python files compile
+      run: python -m compileall -q main.py hpg_core tools
+
+  installer:
+    # Baut EXE und Installer und prueft Installation, Worker, GUI und Deinstallation.
+    # Frueher eigener Workflow test-installer.yml; dessen doppelter Testlauf entfiel.
+    runs-on: windows-latest
+    timeout-minutes: 40
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v7
+
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.12.10'
+        cache: pip
+        cache-dependency-path: requirements.txt
+
+    - name: Install Dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+
+    - name: Run Build Script
+      run: |
+        cmd /c build.bat
+      shell: cmd
+
+    - name: Verify exact EXE was created
+      shell: pwsh
+      run: |
+        $exePath = "HarmonicPlaylistGenerator.exe"
+        if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+          throw "Exact installer-test executable missing: $exePath"
+        }
+        Get-Item -LiteralPath $exePath | Select-Object FullName, Length, LastWriteTime
+
+    - name: Install Inno Setup
+      shell: pwsh
+      run: choco install innosetup --yes --no-progress
+
+    - name: Build installer package
+      shell: cmd
+      run: call build_installer.bat
+
+    - name: Silent install, frozen worker, GUI, and uninstall smoke
+      timeout-minutes: 10
+      run: |
+        $appVersion = (python -c "from hpg_core.app_metadata import APP_VERSION; print(APP_VERSION)").Trim()
+        if ($LASTEXITCODE -ne 0) {
+          throw "Could not determine APP_VERSION"
+        }
+        $installerPath = "installer_output/HPG_v$($appVersion)_Setup.exe"
+        if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+          throw "Exact installer-test artifact missing: $installerPath"
+        }
+        & .github/scripts/test_installer_runtime.ps1 `
+          -InstallerPath $installerPath `
+          -StandaloneExePath "HarmonicPlaylistGenerator.exe"
+
+    - name: Upload Build Artifact
+      if: success()
+      uses: actions/upload-artifact@v7
+      with:
+        name: HarmonicPlaylistGenerator-Windows
+        path: |
+          HarmonicPlaylistGenerator.exe
+          installer_output/HPG_v*_Setup.exe
+        retention-days: 7
