@@ -15,7 +15,11 @@ Die alten Module re-exportieren ihre Namen weiter (keine API-Brueche).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import combinations
+import math
+import os
+import re
 
 # Die 9 kanonischen Genres der App (rein elektronische Musik)
 CANONICAL_GENRES: tuple[str, ...] = (
@@ -553,6 +557,94 @@ GENRE_TRANSITION_TOLERANCES: dict[str, dict] = {
 }
 
 
+# === Richtungen (Vorgabe von David, 2026-12-24) ===
+#
+# Fuer die Zusammenstellung zaehlt nur Techno oder Psytrance. Titel
+# verschiedener Richtungen werden nie gemischt.
+TECHNO_WORLD = "Techno"
+PSYTRANCE_WORLD = "Psytrance"
+OTHER_WORLD = "Sonstige"
+_BY_TEMPO = ""  # Der Name allein entscheidet nicht (Progressive House / Progressive Psy).
+
+GENRE_WORLDS: dict[str, str] = {
+  "Psytrance": PSYTRANCE_WORLD,
+  "Trance": PSYTRANCE_WORLD,
+  "Techno": TECHNO_WORLD,
+  "Melodic Techno": TECHNO_WORLD,
+  "Tech House": TECHNO_WORLD,
+  "Deep House": TECHNO_WORLD,
+  "Minimal": TECHNO_WORLD,
+  "Progressive": _BY_TEMPO,
+  "Drum & Bass": OTHER_WORLD,
+}
+
+# Gemessen an 2463 Titeln aus Davids Techno- und Psytrance-Ordner: Tempo allein
+# trifft 2288, Dateiname vor Tag vor Tempo 2461.
+WORLD_BPM_BORDER = 132.5
+WORLD_BPM_MAX = 160.0  # Ab hier Drum & Bass (siehe DNB_MINIMUM_BPM).
+WORLD_BPM_HALF_MAX = 92.5  # Darunter halbes Tempo: 70 meint dieselbe Musik wie 140.
+
+# Beatport-Dateiname: "..._126__(Psy-Trance)_C_Minor". Nur diese Klammer nennt
+# das Genre; "(Trance Me Mix)" im Titel darf nichts ausloesen, auch nicht in
+# "Area 51 (Goa Mix) DJ Tool".
+_FILENAME_GENRE = re.compile(
+    r"(?:^|[ _])\d{2,3}[ _]+\(((?:[^()]|\([^()]*\))+)\)[ _]+[A-G][b#]?[ _]+(?:Major|Minor)(?![a-z])"
+)
+
+
+def _label_key(label: str) -> str:
+    return " ".join(re.findall(r"[^\W_]+", label.casefold()))
+
+
+_LABEL_WORLDS = {
+    _label_key(name): GENRE_WORLDS[genre]
+    for name, genre in (*ID3_GENRE_MAP.items(), *((g, g) for g in CANONICAL_GENRES))
+}
+
+
+def _label_world(label: str) -> str:
+    """Richtung einer Genre-Angabe; leer, wenn sie keine festlegt."""
+    key = _label_key(label)
+    words = set(key.split())
+    if words & {"trance", "goa"} or any(word.startswith("psy") for word in words):
+        return PSYTRANCE_WORLD
+    if {"drum", "bass"} <= words or words & {"dnb", "neurofunk", "jungle"}:
+        return OTHER_WORLD
+    if words & {"techno", "house", "minimal", "electronica"}:
+        return TECHNO_WORLD
+    return _LABEL_WORLDS.get(key, _BY_TEMPO)
+
+
+@lru_cache(maxsize=16384)
+def _resolve_world(name: str, tag: str, detected: str, bpm: float) -> str:
+    match = _FILENAME_GENRE.search(name)
+    for label in (match.group(1) if match else "", tag, detected):
+        world = _label_world(label)
+        if world:
+            return world
+    if 0.0 < bpm <= WORLD_BPM_HALF_MAX:
+        bpm *= 2.0
+    if not math.isfinite(bpm) or not 0.0 < bpm < WORLD_BPM_MAX:
+        return OTHER_WORLD
+    return PSYTRANCE_WORLD if bpm >= WORLD_BPM_BORDER else TECHNO_WORLD
+
+
+def genre_world(track: object) -> str:
+    """Techno, Psytrance oder Sonstige: Dateiname vor Tag vor Erkennung vor Tempo."""
+    def text(attribute: str) -> str:
+        value = getattr(track, attribute, "")
+        return value if isinstance(value, str) else ""
+
+    try:
+        bpm = float(getattr(track, "bpm", 0.0) or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        bpm = 0.0
+    return _resolve_world(
+        text("fileName") or os.path.basename(text("filePath")),
+        text("genre"), text("detected_genre"), bpm,
+    )
+
+
 # === Konsistenz-Validierung (Drift-Schutz) ===
 
 def _validate_genre_tables() -> None:
@@ -570,6 +662,12 @@ def _validate_genre_tables() -> None:
         problems.append(
             f"GENRE_MIX_PROFILES != CANONICAL_GENRES: "
             f"fehlend={canonical - set(GENRE_MIX_PROFILES)}, extra={set(GENRE_MIX_PROFILES) - canonical}"
+        )
+
+    if set(GENRE_WORLDS) != canonical:
+        problems.append(
+            f"GENRE_WORLDS != CANONICAL_GENRES: "
+            f"fehlend={canonical - set(GENRE_WORLDS)}, extra={set(GENRE_WORLDS) - canonical}"
         )
 
     compat_genres = {g for pair in GENRE_COMPATIBILITY for g in pair}

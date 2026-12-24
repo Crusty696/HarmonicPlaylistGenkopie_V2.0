@@ -1,6 +1,8 @@
 """Ablehnungsgruende muessen den echten Rankinglauf erklaeren, nicht ersetzen."""
 from copy import deepcopy
 
+import pytest
+
 from hpg_core import pair_candidates as pc, playlist as pl
 from tests.fixtures.track_factories import make_track
 
@@ -94,3 +96,20 @@ def test_kettenkonflikt_wird_nicht_als_messausfall_erklaert():
                                       maps[0], 2, context)
     assert rec.notes.startswith('Mixpunkte passen nicht zur Kette\n')
     assert rec.plan is None
+
+
+@pytest.mark.parametrize("genre, mixable", [
+    ("Psytrance", False), ("Trance", False),
+    ("Progressive", True), ("Melodic Techno", True),
+])
+def test_techno_and_psytrance_never_mix(genre, mixable):
+    from hpg_core.playlist import calculate_compatibility
+
+    techno, other = tracks()
+    techno.genre = techno.detected_genre = "Techno"
+    other.genre = other.detected_genre = genre
+    for first, second in ((techno, other), (other, techno)):
+        reasons = []
+        assert bool(pc.rank_pair_candidates(first, second, wahl={}, rejection_reasons=reasons)) is mixable
+        assert bool(calculate_compatibility(first, second, 3.0)) is mixable
+        assert ("Verschiedene Richtungen werden nicht gemischt" in reasons) is not mixable

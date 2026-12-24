@@ -11,8 +11,15 @@ LIBRARY = [track("Psytrance", 140), track("Psytrance", 145.2), track("Techno", 1
            track("Techno", 138), track("Sludge", 90), track("Minimal", 125)]
 
 
-def test_single_track_genres_share_one_entry():
-    assert f.genre_options(LIBRARY) == [("Psytrance", 2), ("Techno", 2), (f.OTHER, 2)]
+def test_only_the_directions_are_offered():
+    assert f.genre_options(LIBRARY) == [("Techno", 3), ("Psytrance", 2), (f.OTHER, 1)]
+    assert f.genre_options([track("Techno", 132)]) == [("Techno", 1)]
+
+
+def test_mixed_selection_names_its_directions_and_ignores_tracks_without_tempo():
+    assert f.mixed_worlds(LIBRARY[:3]) == ["Techno", "Psytrance"]
+    assert f.mixed_worlds([track("Techno", 132), track("Progressive House", 124)]) == []
+    assert f.mixed_worlds([track("Techno", 132), track("Psytrance", 0)]) == []
 
 
 def test_no_selection_keeps_everything():
@@ -20,8 +27,8 @@ def test_no_selection_keeps_everything():
 
 
 def test_several_genres_can_be_combined():
-    assert len(f.filter_tracks(LIBRARY, genres=["Psytrance", "Techno"])) == 4
-    assert [t.bpm for t in f.filter_tracks(LIBRARY, genres=[f.OTHER])] == [90, 125]
+    assert len(f.filter_tracks(LIBRARY, genres=["Psytrance", "Techno"])) == 5
+    assert [t.bpm for t in f.filter_tracks(LIBRARY, genres=[f.OTHER])] == [90]
 
 
 def test_fixed_values_and_range_add_up():
@@ -38,12 +45,5 @@ def test_track_without_bpm_fails_a_bpm_filter():
     assert f.filter_tracks([track("Techno", 0)], bpm_values=[0]) == []
 
 
-def test_other_keeps_the_meaning_seen_at_start():
-    # Beim Start (Teil-Cache) hatte nur Psytrance einen Eintrag.
-    got = f.filter_tracks(LIBRARY, genres=[f.OTHER], own_genres=["Psytrance"])
-    assert [t.bpm for t in got] == [132, 138, 90, 125]
-
-
-def test_selected_genre_stays_visible_with_a_single_track():
-    one = [track("Techno", 132), track("Psytrance", 140), track("Psytrance", 141)]
-    assert f.genre_options(one, keep=["Techno"]) == [("Psytrance", 2), ("Techno", 1)]
+def test_selected_direction_stays_visible_without_tracks():
+    assert f.genre_options([track("Psytrance", 140)], keep=["Techno"]) == [("Techno", 0), ("Psytrance", 1)]

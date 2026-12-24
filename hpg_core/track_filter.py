@@ -1,42 +1,37 @@
-"""Auswahl der Sammlung nach BPM und Genre, bevor eine Playlist entsteht."""
+"""Auswahl der Sammlung nach BPM und Richtung, bevor eine Playlist entsteht."""
 from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable, Sequence
 
-from .genres import resolve_track_genre
+from .genres import OTHER_WORLD as OTHER, PSYTRANCE_WORLD, TECHNO_WORLD, genre_world
+from .models import is_valid_bpm
 
-OTHER = "Sonstige"
 # Ein fester Wert meint auch 139,98 oder 140,4.
 FIXED_BPM_TOLERANCE = 0.5
 
 
-def genre_options(
-    tracks: Iterable,
-    *,
-    own: Iterable[str] | None = None,
-    keep: Iterable[str] = (),
-) -> list[tuple[str, int]]:
-    """Genres der Sammlung mit Anzahl, haeufigste zuerst.
-
-    Ein Genre mit nur einem Titel bekommt keinen eigenen Eintrag; diese Titel
-    stehen gemeinsam unter "Sonstige", damit sie waehlbar bleiben.
-    ``own`` legt die Genres mit eigenem Eintrag fest, ``keep`` haelt gewaehlte
-    Eintraege auch dann sichtbar, wenn sie sonst wegfielen.
-    """
-    counts = Counter(resolve_track_genre(track) for track in tracks)
+def genre_options(tracks: Iterable, *, keep: Iterable[str] = ()) -> list[tuple[str, int]]:
+    """Richtungen der Sammlung mit Anzahl; ``keep`` bleibt auch leer sichtbar."""
+    counts = Counter(genre_world(track) for track in tracks)
     kept = set(keep)
-    if own is None:
-        names = {name for name, n in counts.items() if n > 1 and name != "Unknown"}
-        names |= kept - {OTHER}
-    else:
-        names = set(own)
-    entries = sorted(((name, counts[name]) for name in names),
-                     key=lambda item: (-item[1], item[0]))
-    rest = sum(counts.values()) - sum(n for _, n in entries)
-    if rest or OTHER in kept:
-        entries.append((OTHER, rest))
-    return entries
+    return [(name, counts[name]) for name in (TECHNO_WORLD, PSYTRANCE_WORLD, OTHER)
+            if counts[name] or name in kept]
+
+
+def mixed_worlds(tracks: Iterable) -> list[str]:
+    """Richtungen einer Auswahl, wenn es mehr als eine ist; sonst leer.
+
+    Titel ohne gueltiges Tempo zaehlen nicht, sie kommen in keine Playlist.
+    """
+    names = [name for name, _ in genre_options(
+        track for track in tracks if is_valid_bpm(getattr(track, "bpm", None)))]
+    return names if len(names) > 1 else []
+
+
+def mixed_message(names: Sequence[str]) -> str:
+    return (f"Die Auswahl enthält {' und '.join(names)}. "
+            "Bitte unter „Filter“ eine Richtung wählen.")
 
 
 def filter_tracks(
@@ -45,26 +40,17 @@ def filter_tracks(
     genres: Iterable[str] = (),
     bpm_values: Iterable[float] = (),
     bpm_range: tuple[float, float] | None = None,
-    own_genres: Iterable[str] | None = None,
 ) -> list:
-    """Titel, die zu den gewaehlten Genres UND zur BPM-Vorgabe passen.
+    """Titel, die zu den gewaehlten Richtungen UND zur BPM-Vorgabe passen.
 
     Feste Werte und Bereich ergaenzen sich (eines von beiden reicht).
-    Ohne Auswahl wird nichts eingeschraenkt. ``own_genres`` sind die Genres,
-    die beim Start einen eigenen Eintrag hatten; alle anderen sind "Sonstige".
+    Ohne Auswahl wird nichts eingeschraenkt.
     """
     wanted = set(genres)
     values = tuple(bpm_values)
-    if own_genres is None:
-        own = {name for name, _ in genre_options(tracks) if name != OTHER}
-    else:
-        own = set(own_genres)
 
     def genre_fits(track) -> bool:
-        if not wanted:
-            return True
-        name = resolve_track_genre(track)
-        return name in wanted or (name not in own and OTHER in wanted)
+        return not wanted or genre_world(track) in wanted
 
     def bpm_fits(track) -> bool:
         if not values and bpm_range is None:

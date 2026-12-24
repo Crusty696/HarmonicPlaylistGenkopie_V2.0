@@ -1,6 +1,6 @@
 ---
 name: hpg-genres
-description: Use when adding, renaming or retuning an HPG genre, or when touching GENRE_PROFILES, GENRE_MIX_PROFILES, GENRE_COMPATIBILITY, ID3_GENRE_MAP, GENRE_PHRASE_UNITS, classify_genre oder wenn beim Import ein "Genre-Tabellen inkonsistent"-ValueError fliegt.
+description: Use when adding, renaming or retuning an HPG genre, or when touching GENRE_PROFILES, GENRE_MIX_PROFILES, GENRE_COMPATIBILITY, ID3_GENRE_MAP, GENRE_PHRASE_UNITS, GENRE_WORLDS, genre_world, classify_genre oder wenn beim Import ein "Genre-Tabellen inkonsistent"-ValueError fliegt.
 ---
 
 # HPG Genres
@@ -15,7 +15,7 @@ zweite Genre-Tabelle anlegt, baut Drift.
 Psytrance · Tech House · Progressive · Melodic Techno · Techno · Deep House ·
 Trance · Drum & Bass · Minimal.
 
-## Die vier Tabellen
+## Die fuenf Tabellen
 
 | Tabelle | Inhalt |
 |---|---|
@@ -23,6 +23,7 @@ Trance · Drum & Bass · Minimal.
 | `ID3_GENRE_MAP` [hpg_core/genres.py] | ID3-Tag-Text -> kanonisches Genre |
 | `GENRE_MIX_PROFILES` [hpg_core/genres.py] | `GenreMixProfile` — `phrase_unit`, `transition_bars`, `outro_bars` |
 | `GENRE_COMPATIBILITY` [hpg_core/genres.py] | `(a, b) -> 0.0-1.0`, symmetrisch gemeint |
+| `GENRE_WORLDS` [hpg_core/genres.py] | Genre -> Richtung (Techno / Psytrance / Sonstige), leer = Tempo entscheidet |
 
 ## Neues Genre hinzufuegen — die Checkliste
 
@@ -38,9 +39,26 @@ Trance · Drum & Bass · Minimal.
    `0.5` gedriftet.
 6. `ID3_GENRE_MAP`-Werte alle canonical
 7. `profile.phrase_unit in (8, 16, 32)`
+8. `set(GENRE_WORLDS) == set(CANONICAL_GENRES)`
 
-Also: **vier** Tabellen plus `CANONICAL_GENRES` anfassen, und bei 9 -> 10
+Also: **fuenf** Tabellen plus `CANONICAL_GENRES` anfassen, und bei 9 -> 10
 Genres kommen **9 neue Cross-Paare** dazu. Nichts davon ist optional.
+
+## Richtungen: Techno und Psytrance werden nie gemischt
+
+Vorgabe von David (2026-12-24): Techno darf mit Progressive House und Melodic
+Techno laufen, nie mit Psytrance, Trance und nah Verwandtem. `genre_world(track)`
+bestimmt die Richtung in dieser Reihenfolge:
+
+1. Beatport-Klammer im Dateinamen (`_126__(Psy-Trance)_C_Minor`)
+2. Genre-Tag
+3. erkanntes Genre
+4. Tempo: ab `WORLD_BPM_BORDER` (132,5) Psytrance; bis 92,5 BPM wird verdoppelt
+
+"Progressive" legt nichts fest, dort entscheidet das Tempo. Gesperrt wird in
+`calculate_compatibility` (Wert 0) und `build_pair_candidates`
+(`genre_world`-Ablehnung). Enthaelt die Auswahl mehrere Richtungen, fragt die App
+vor dem Lauf nach einer.
 
 ## Wirkung eines neuen Genres
 

@@ -839,11 +839,11 @@ class PlaylistGenerationWorker(QThread):
                     or (not self.verify_audio and (repeats or not transitions_fit(result)))):
                 progress.update(())
                 if transition_history:
-                    from .genres import resolve_track_genre
+                    from .genres import genre_world
 
-                    genres = {resolve_track_genre(track) for track in preferred}
-                    if len(genres) == 1:
-                        library = tuple(track for track in library if resolve_track_genre(track) in genres)
+                    worlds = {genre_world(track) for track in preferred}
+                    if len(worlds) == 1:
+                        library = tuple(track for track in library if genre_world(track) in worlds)
                 result = generate_verified_set(
                     library, len(preferred), self.bpm_tolerance, context,
                     self.candidate_choice_snapshot, self.isInterruptionRequested,

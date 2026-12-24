@@ -3602,6 +3602,19 @@ def test_dramaturgie_versuchsreihenfolge_wechselt_zwischen_vier_phasen():
     assert sorted(reihenfolge) == list(range(11))
 
 
+def test_dramaturgie_pool_mischt_keine_richtungen():
+    def titel(index, genre, bpm):
+        return Track(f"C:/m/{genre}-{index}.wav", f"{genre}-{index}.wav", bpm=bpm, genre=genre,
+                     detected_genre=genre, energy=index)
+    tracks = [*(titel(i, "Techno", 131.) for i in range(6)), *(titel(i, "Psytrance", 132.) for i in range(9))]
+    for track in tracks:
+        track.mix_in_candidates = track.mix_out_candidates = [{}]
+    pool, _ids, _hash = rate_transitions._dramaturgie_pool(tracks, 8)
+    assert {track.genre for track in pool} == {"Psytrance"}
+    with pytest.raises(ValueError, match="Tracks einer Richtung"):
+        rate_transitions._dramaturgie_pool(tracks, 12)
+
+
 def _dramaturgie_mocklauf(monkeypatch, tmp_path):
     rt = rate_transitions
     cache = tmp_path / "cache.db"
