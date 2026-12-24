@@ -194,7 +194,7 @@ from hpg_core.ui.stepper import BoolChoice, Choice, NumberChoice, Stepper
 from hpg_core.ui.theme_switcher import apply_theme, load_theme_name
 from hpg_core.ui.track_filter_row import TrackFilterRow, parse_bpm_values
 from hpg_core.caching import cached_folder_tracks
-from hpg_core.track_filter import filter_tracks
+from hpg_core.track_filter import filter_tracks, mixed_message, mixed_worlds
 from hpg_core.ui.transition_list import TransitionList
 from hpg_core.rating_scale import NOTES
 from hpg_core.transition_index import (
@@ -246,7 +246,7 @@ from hpg_core.theme import (
 )
 from hpg_core.error_reporter import get_error_reporter
 from hpg_core.resource_limits import filter_library_tracks as apply_resource_limits
-from hpg_core.genres import resolve_track_genre
+from hpg_core.genres import TECHNO_WORLD, resolve_track_genre
 # AUDIT-FIX F1 (2026-07-24): hpg_config war nur lokal in init_ui importiert;
 # refresh_ai_providers() referenzierte es als Global -> NameError beim Aktivieren
 # der KI-Checkbox (Button blieb dauerhaft deaktiviert). Import jetzt auf Modulebene.
@@ -1464,7 +1464,7 @@ class LibraryPanel(QWidget):
         for row, (title, key, control) in enumerate((
             ("BPM-Toleranz", "bpm_tolerance", self.bpm_tolerance_slider),
             ("Nur audiogeprüfte Übergänge (alle Strategien)", "verify_audio", self.verify_audio_box),
-            ("Techno + Progressive House: 15, 30 und 100 Titel", "three_sets", self.three_sets_box),
+            ("Techno-Richtung: 15, 30 und 100 Titel", "three_sets", self.three_sets_box),
             ("Analyseprozesse", "analysis_workers", self.analysis_workers_box),
         )):
             label = QLabel(title)
@@ -5971,6 +5971,15 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             )
             return False
 
+        # Vor der langen Analyse melden. Ein BPM-Filter kann die Auswahl noch auf
+        # eine Richtung eingrenzen; dann entscheidet erst das Analyseergebnis.
+        if (_hearing_config is None and _library_folders is None
+                and not self.library_panel.three_sets_box.isChecked()
+                and not settings.get("bpm_range") and not settings.get("bpm_values")
+                and (mixed := self.library_panel.track_filter.mixed_worlds())):
+            self.status_bar.set_status(mixed_message(mixed))
+            return False
+
         try:
             bpm_value = settings["bpm_tolerance"]
             if (
@@ -6025,7 +6034,6 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             "bpm_tolerance": bpm_tolerance,
             "advanced_params": advanced_params,
             "genre_filter": settings.get("genre_filter", []),
-            "genre_own": settings.get("genre_own"),
             "bpm_values": bpm_values,
             "bpm_range": settings.get("bpm_range"),
             "ai_enabled": ai_enabled,
@@ -6271,10 +6279,9 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             if not generation_tracks and self.analyzed_raw_tracks:
                 self._finish_run(
                     RunState.ERROR,
-                    "Kein Titel passt zur BPM- und Genre-Auswahl.",
+                    "Kein Titel passt zur BPM- und Richtungs-Auswahl.",
                 )
                 return
-        if not preserve_membership:
             self._playlist_selection_report = None
             self._playlist_selection_warning = ""
         playlist_length = settings.get("playlist_length", 0)
@@ -6290,6 +6297,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                     f"Ranking-Neuberechnung abgebrochen; Trackmitgliedschaft fehlt: {exc}",
                 )
                 return
+        # Gilt auch für ein älteres, gemischt gespeichertes Set.
+        if finalize and (mixed := mixed_worlds(generation_tracks)):
+            self._finish_run(RunState.ERROR, mixed_message(mixed))
+            return
         worker_selection = {}
         if not preserve_membership and finalize and playlist_length:
             from hpg_core.playlist_selection import empty_history, load_history, load_last_songs
@@ -6945,17 +6956,11 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
     def _filtered_library(self, settings):
         tracks = self.analyzed_raw_tracks
         if settings.get("collection_set_length"):
-            tracks = [
-                track for track in tracks
-                if any(genre in " ".join((track.genre or "", track.detected_genre or "",
-                                          track.fileName)).lower().replace("_", " ")
-                       for genre in ("techno", "progressive house"))
-            ]
+            tracks = filter_tracks(tracks, genres=(TECHNO_WORLD,))
         return filter_tracks(
             tracks, genres=settings.get("genre_filter", ()),
             bpm_values=settings.get("bpm_values", ()),
             bpm_range=settings.get("bpm_range"),
-            own_genres=settings.get("genre_own"),
         )
 
     def _replace_marked_tracks(self):

@@ -1,10 +1,12 @@
 """Filterzeile und ihre Wirkung auf die Einstellungen."""
 import json
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
 from hpg_core import caching
+from hpg_core.models import Track
 from hpg_core.track_filter import OTHER, filter_tracks
 from hpg_core.ui.track_filter_row import TrackFilterRow, parse_bpm_values
 from tests.test_track_filter import LIBRARY
@@ -15,8 +17,7 @@ def test_empty_row_restricts_nothing(qtbot):
     qtbot.addWidget(row)
     row.set_tracks(LIBRARY)
     settings = row.settings()
-    assert settings == {"genre_filter": [], "genre_own": ["Psytrance", "Techno"],
-                        "bpm_values": "", "bpm_range": None}
+    assert settings == {"genre_filter": [], "bpm_values": "", "bpm_range": None}
     assert filter_tracks(LIBRARY, genres=settings["genre_filter"]) == LIBRARY
 
 
@@ -126,16 +127,68 @@ def test_duplicate_stale_rows_are_not_reported_as_current(tmp_path, monkeypatch)
     assert caching.cached_folder_tracks(str(tmp_path)) == []
 
 
-def test_other_keeps_its_meaning_when_analysis_completes_the_cache(qtbot):
+def test_row_reports_mixed_directions_until_one_is_chosen(qtbot):
     row = TrackFilterRow()
     qtbot.addWidget(row)
-    row.set_tracks(LIBRARY[:3])  # Teil-Cache: nur Psytrance hat zwei Titel
-    row._buttons[OTHER].setChecked(True)
-    start = row.settings()
-    row.set_tracks(LIBRARY, same_library=True)
-    assert row.settings()["genre_own"] == start["genre_own"] == ["Psytrance"]
-    got = filter_tracks(LIBRARY, genres=start["genre_filter"], own_genres=start["genre_own"])
-    assert [t.bpm for t in got] == [132, 138, 90, 125]
+    row.set_tracks(LIBRARY[:3])
+    assert row.mixed_worlds() == ["Techno", "Psytrance"]
+    row._buttons["Techno"].setChecked(True)
+    assert row.mixed_worlds() == []
+    row._buttons["Psytrance"].setChecked(True)
+    assert row.mixed_worlds() == ["Techno", "Psytrance"]
+
+
+def test_row_ignores_tracks_without_tempo_like_the_final_check(qtbot):
+    row = TrackFilterRow()
+    qtbot.addWidget(row)
+    row.set_tracks([LIBRARY[0], SimpleNamespace(fileName="x", genre="", detected_genre="", bpm=0.)])
+    assert row.mixed_worlds() == []
+
+
+def test_reordering_an_old_mixed_set_names_the_directions(qtbot, monkeypatch, tmp_path):
+    from tests.test_gui_einbau import _window
+
+    window = _window(qtbot, monkeypatch, tmp_path)
+    tracks = [Track(str(tmp_path / f"{genre}.wav"), genre, bpm=130., genre=genre)
+              for genre in ("Techno", "Psytrance")]
+    window.analyzed_raw_tracks = window.playlist = tracks
+    window._run_settings = {
+        "strategy": "Harmonic Flow", "bpm_tolerance": 2., "advanced_params": {},
+        "scoring_context": {}, "preserve_playlist_membership": True}
+    window.on_ai_worker_finished(ai_completed=False)
+    assert "Techno und Psytrance" in window.status_bar.status_label.text()
+    assert window.playlist_worker is None
+
+
+@pytest.mark.parametrize("restrict", ["", "genre", "bpm"])
+def test_start_asks_for_a_direction_before_the_long_analysis(qtbot, monkeypatch, tmp_path, restrict):
+    import main
+    from tests.test_gui_einbau import _window
+
+    window = _window(qtbot, monkeypatch, tmp_path)
+    window.library_panel.current_folder = str(tmp_path)
+    row = window.library_panel.track_filter
+    row.set_tracks(LIBRARY[:3])
+    if restrict == "genre":
+        row._buttons["Techno"].setChecked(True)
+    elif restrict == "bpm":
+        row.bpm_to.setValue(131)
+
+    class Started(Exception):
+        pass
+
+    def started(*_args, **_kwargs):
+        raise Started
+
+    monkeypatch.setattr(main, "resolve_run_scoring_context", lambda *_: {})
+    monkeypatch.setattr(main.candidate_choices, "snapshot", dict)
+    monkeypatch.setattr(main, "AnalysisWorker", started)
+    if restrict:
+        with pytest.raises(Started):
+            window.start_analysis()
+    else:
+        assert window.start_analysis() is False
+        assert "Techno und Psytrance" in window.status_bar.status_label.text()
 
 
 def test_folder_change_answers_at_once_and_drops_stale_reply(qtbot, monkeypatch, tmp_path):
@@ -253,12 +306,15 @@ def test_generation_receives_only_the_selected_tracks(qtbot, monkeypatch, tmp_pa
     base = {"strategy": "Harmonic Flow", "bpm_tolerance": 3.0, "advanced_params": {},
             "scoring_context": {}, "playlist_length": 0}
     for genres, values, expected in ((["Techno"], [], [132.0, 140.0]),
-                                     ([], [], [132.0, 140.0, 145.0, 146.0]),
                                      ([], [145.0], [145.0])):
         window._run_settings = {**base, "genre_filter": genres, "bpm_values": values}
         with pytest.raises(Stop):
             window.on_ai_worker_finished(ai_completed=False)
         assert [track.bpm for track in seen[-1]] == expected
+    window._run_settings = {**base, "genre_filter": [], "bpm_values": []}
+    window.on_ai_worker_finished(ai_completed=False)
+    assert len(seen) == 2
+    assert "Techno und Psytrance" in window.status_bar.status_label.text()
 
 
 def test_fast_folder_changes_run_one_scan_and_then_only_the_last(qtbot, monkeypatch, tmp_path):

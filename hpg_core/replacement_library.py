@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import caching
-from .genres import resolve_track_genre
+from .genres import genre_world
 from .models import Track, is_valid_bpm
 
 logger = logging.getLogger(__name__)
@@ -20,8 +20,8 @@ def _read_only_uri(path: str) -> str:
     return uri + "?mode=ro"
 
 
-def _style_rows(styles, cancelled):
-    """Pfad, Schluessel und Signatur aller Cachezeilen der gesuchten Stile."""
+def _world_rows(worlds, cancelled):
+    """Pfad, Schluessel und Signatur aller Cachezeilen der gesuchten Richtung."""
     if not os.path.isfile(caching.CACHE_FILE):
         raise ValueError("Ersatztitel nicht verfügbar: Es gibt noch keinen Analyse-Cache.")
     try:
@@ -33,17 +33,18 @@ def _style_rows(styles, cancelled):
                 raise ValueError("Ersatztitel nicht verfügbar: Der Analyse-Cache gehört zu "
                                  "einer anderen HPG-Version.")
             rows = []
-            for key, path, detected, tag, signature in connection.execute(
+            for key, path, detected, tag, bpm, signature in connection.execute(
                 "SELECT key, filepath, json_extract(data, '$.detected_genre'),"
-                " json_extract(data, '$.genre'), json_extract(data, '$.rekordbox_signature')"
+                " json_extract(data, '$.genre'), json_extract(data, '$.bpm'),"
+                " json_extract(data, '$.rekordbox_signature')"
                 " FROM cache WHERE key <> 'version'"
                 " AND CASE WHEN version = ? THEN json_valid(data) ELSE 0 END ORDER BY rowid",
                 (caching.CACHE_VERSION,),
             ):
                 cancelled()
                 if (isinstance(path, str) and isinstance(signature, str)
-                        and resolve_track_genre(SimpleNamespace(
-                            detected_genre=detected, genre=tag)) in styles):
+                        and genre_world(SimpleNamespace(filePath=path, detected_genre=detected,
+                                                        genre=tag, bpm=bpm)) in worlds):
                     rows.append((key, path, signature))
             return rows
         finally:
@@ -55,7 +56,7 @@ def _style_rows(styles, cancelled):
 
 
 def load_replacement_library(base, cancel_check=None) -> list[Track]:
-    """Alle aktuell gueltig analysierten Titel der Stile von ``base.tracks``.
+    """Alle aktuell gueltig analysierten Titel der Richtung von ``base.tracks``.
 
     Liest nur: keine Analyse, kein Audio, kein Schreiben in den Cache. Enthaelt
     auch Titel des Sets selbst. Veraltete, geaenderte oder fehlende Quellen und
@@ -69,10 +70,8 @@ def load_replacement_library(base, cancel_check=None) -> list[Track]:
             raise InterruptedError()
 
     cancelled()
-    styles = {resolve_track_genre(track) for track in base.tracks} - {"Unknown"}
-    if not styles:
-        raise ValueError("Ersatztitel nicht verfügbar: Das Set enthält keinen Titel mit bekanntem Stil.")
-    rows = _style_rows(styles, cancelled)
+    worlds = {genre_world(track) for track in base.tracks}
+    rows = _world_rows(worlds, cancelled)
 
     from .ai_models import cue_service
     try:
@@ -92,11 +91,11 @@ def load_replacement_library(base, cancel_check=None) -> list[Track]:
         from .analysis import analyze_track
         track = analyze_track(path, cache_policy="only")
         if (track is not None and is_valid_bpm(track.bpm)
-                and resolve_track_genre(track) in styles):
+                and genre_world(track) in worlds):
             library[track.track_id] = track
     cancelled()
 
-    names = ", ".join(sorted(styles))
+    names = ", ".join(sorted(worlds))
     logger.info("Ersatztitel fuer %s: %d von %d Cachezeilen aktuell", names, len(library), len(rows))
     if not set(library) - {track.track_id for track in base.tracks}:
         raise ValueError(f"Keine aktuell analysierten Ersatztitel für {names} vorhanden.")

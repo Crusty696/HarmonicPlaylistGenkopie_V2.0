@@ -37,7 +37,7 @@ from .mix_candidates import (
     CUE_IN_PATTERN, CUE_OUT_PATTERN, PROVENANCE_JE_SCHEMA, SCHEMA_PRIORITAET,
     MixCandidate, _pssi_mood_at, _quantize, quantize_to_points,
 )
-from .genres import CANONICAL_GENRES
+from .genres import CANONICAL_GENRES, genre_world
 from .models import (
     QUANTIZE_TOLERANCE_SEC, Track,
     camelot_relation_score, effective_bpm_diff, get_camelot_components,
@@ -1417,6 +1417,10 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
         bpm_gueltig = False
     if not bpm_gueltig:
         return []
+    if genre_world(track_a) != genre_world(track_b):
+        if gate_rejections is not None:
+            gate_rejections.add("genre_world")
+        return []
     missing_anchors = [
         side for side, track in (("a", track_a), ("b", track_b))
         if not _phrase_points_usable(track)
@@ -1720,6 +1724,12 @@ def rank_pair_candidates(track_a: Track, track_b: Track, *, bpm_tolerance: float
                     "Taktanfang unsicher",
                     "Kein verwendbarer Takt-/Phrasenanker: " + ", ".join(missing_anchors) + ".",
                     "Lokale Groove- und Bassmesswerte allein geben kein Phrasenraster frei.",
+                ]
+            if "genre_world" in gate_rejections:
+                rejection_reasons[:] = [
+                    "Verschiedene Richtungen werden nicht gemischt",
+                    "; ".join(f"{track.fileName or track.filePath}: {genre_world(track)}"
+                              for track in (track_a, track_b)) + ".",
                 ]
             if "native_beat_gap" in gate_rejections:
                 native_reason = "Native Beatfolge im Übergangsfenster unregelmäßig oder unvollständig."

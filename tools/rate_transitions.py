@@ -78,7 +78,7 @@ from hpg_core.config import (
     PAAR_MIN_LOCAL_SCORE, SECURITY_MAX_PLAYLIST_SIZE,
 )
 from hpg_core.downbeat import DOWNBEAT_RELIABLE_MIN
-from hpg_core.genres import CANONICAL_GENRES, GENRE_TRANSITION_TOLERANCES
+from hpg_core.genres import CANONICAL_GENRES, GENRE_TRANSITION_TOLERANCES, genre_world
 from hpg_core.models import QUANTIZE_TOLERANCE_SEC, Track, effective_bpm_diff
 from hpg_core.tolerances import (
     KANDIDATEN_GEWICHT_SCHLUESSEL,
@@ -1743,9 +1743,14 @@ def _kanonischer_json_hash(value: object) -> str:
 def _dramaturgie_pool(
     tracks: list[Track], anzahl: int, bpm_tolerance: float = 2.0
 ) -> tuple[list[Track], list[str], str]:
+    # Techno und Psytrance werden nie gemischt: nur die größte Richtung zählt.
+    richtungen: dict[str, list[Track]] = {}
+    for track in tracks:
+        richtungen.setdefault(genre_world(track), []).append(track)
+    tracks = max(richtungen.values(), key=len, default=[])
     if len(tracks) < anzahl:
         raise ValueError(
-            f"Dramaturgiemodus braucht {anzahl} Tracks; Cache enthaelt nur {len(tracks)}"
+            f"Dramaturgiemodus braucht {anzahl} Tracks einer Richtung; Cache enthaelt nur {len(tracks)}"
         )
     sortiert = sorted(tracks, key=lambda track: _windows_pfadschluessel(track.filePath))
     schluessel = [_windows_pfadschluessel(track.filePath) for track in sortiert]

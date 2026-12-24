@@ -75,7 +75,7 @@ from .config import (
     MIN_TRANSITION_BARS,
     PAAR_BPM_MAX,
 )
-from .genres import CANONICAL_GENRES, resolve_track_genre
+from .genres import CANONICAL_GENRES, genre_world, resolve_track_genre
 from .transition_features import (
     bass_continuity,
     groove_match,
@@ -740,6 +740,8 @@ def _calculate_compatibility_inner(
     strictness = kwargs.get("harmonic_strictness", 7)
     allow_experimental = kwargs.get("allow_experimental", True)
 
+    if genre_world(track1) != genre_world(track2):
+        return 0
     bpm_diff, bpm_relation = effective_bpm_diff(track1.bpm, track2.bpm)
     # Ein NaN verfehlt ``>`` und wuerde dadurch trotz ungueltigem Tempo die
     # harmonische Punktetabelle erreichen. Das BPM-Hard-Gate muss auch bei

@@ -6,7 +6,7 @@ import time
 
 from . import verified_playlist as verified
 from .candidate_path import _candidate_link_consistent, _check_cancel, _incoming_end
-from .genres import resolve_track_genre
+from .genres import genre_world
 from .playlist import _build_generation_result, _rank_fixed_boundaries, calculate_compatibility
 from .playlist_results import TrackOccurrence
 from .playlist_selection import direction_fits, song_key, song_pool
@@ -36,12 +36,12 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
     old = tuple(song_key(t) for t in base.tracks)
     # Bisherige und schon einmal ausgetauschte Songs kommen nicht zurück.
     forbidden = set(old).union(excluded)
-    genres = {resolve_track_genre(t) for t in base.tracks}
+    worlds = {genre_world(t) for t in base.tracks}
     ordinal = max(o.ordinal for o in base.occurrences) + 1
     extras = [TrackOccurrence(base.run_id, ordinal + i, t)
               for i, t in enumerate(song_pool(
                   [t for t in library if Path(t.filePath).is_file()], anchored=True))
-              if song_key(t) not in forbidden and resolve_track_genre(t) in genres]
+              if song_key(t) not in forbidden and genre_world(t) in worlds]
     if len(extras) < len(slots):
         raise ValueError(f"Nur {len(extras)} weitere Titel mit Taktanker für {len(slots)} Plätze. "
                          "Das bisherige Set bleibt erhalten.")

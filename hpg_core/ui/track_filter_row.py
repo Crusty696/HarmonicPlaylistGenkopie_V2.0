@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import (
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout,
 )
 
-from ..track_filter import OTHER, genre_options
+from ..track_filter import genre_options, mixed_worlds
 from .stepper import _ButtonControl
 
 _COLUMNS = 5
@@ -37,6 +37,7 @@ class TrackFilterRow(_ButtonControl):
         self._buttons: dict[str, QPushButton] = {}
         # Auswahl, die waehrend des Lesens eines neuen Ordners keine Knoepfe hat.
         self._remembered: set[str] = set()
+        self._mixed: list[str] = []
         self.toggle = QPushButton()
         self.toggle.setCheckable(True)
         self.toggle.toggled.connect(self.setVisible)
@@ -82,7 +83,7 @@ class TrackFilterRow(_ButtonControl):
         genres = self.selected_genres()
         parts = []
         if genres:
-            parts.append(genres[0] if len(genres) == 1 else f"{len(genres)} Genres")
+            parts.append(genres[0] if len(genres) == 1 else f"{len(genres)} Richtungen")
         values = self.bpm_values.text().strip()
         if self.bpm_from.value() or self.bpm_to.value() or values:
             parts.append("BPM")
@@ -91,12 +92,12 @@ class TrackFilterRow(_ButtonControl):
         self.toggle.setText(f"Filter{summary.replace('&', '&&')} {arrow}")
         details = []
         if genres:
-            details.append("Genre: " + ", ".join(genres))
+            details.append("Richtung: " + ", ".join(genres))
         if self.bpm_from.value() or self.bpm_to.value():
             details.append(f"BPM von {self.bpm_from.value() or 'egal'} bis {self.bpm_to.value() or 'egal'}")
         if values:
             details.append("Feste BPM: " + values)
-        self.toggle.setToolTip("\n".join(details) or "Titel nach BPM und Genre auswählen")
+        self.toggle.setToolTip("\n".join(details) or "Titel nach BPM und Richtung auswählen")
 
     def _check_values(self):
         try:
@@ -116,27 +117,24 @@ class TrackFilterRow(_ButtonControl):
     def set_loading(self) -> None:
         """Neuer Ordner: keine Genres des alten zeigen, Auswahl merken."""
         self._remembered |= set(self.selected_genres())
+        self._mixed = []
         self._clear_buttons()
-        self.genre_label.setText("Genre: wird gelesen … (bis dahin alle)")
+        self.genre_label.setText("Richtung: wird gelesen … (bis dahin alle)")
         self._update_toggle()
 
     def set_tracks(self, tracks, *, same_library: bool = False) -> None:
-        """Genre-Knoepfe aus der Sammlung bauen; die Auswahl bleibt erhalten.
+        """Knoepfe je Richtung bauen; die Auswahl bleibt erhalten.
 
-        ``same_library``: dieselbe Sammlung ist nur vollstaendiger bekannt. Dann
-        behalten gewaehlte Genres und "Sonstige" ihre bisherige Bedeutung.
+        ``same_library``: dieselbe Sammlung ist nur vollstaendiger bekannt.
         """
         selected = set(self.selected_genres())
-        own, keep = None, ()
-        if same_library:
-            keep = selected
-            if OTHER in selected:
-                own = self._own_genres()
-        else:
+        keep = selected if same_library else ()
+        if not same_library:
             selected |= self._remembered
         self._remembered = set()
         self._clear_buttons()
-        options = genre_options(tracks, own=own, keep=keep)
+        self._mixed = mixed_worlds(tracks)
+        options = genre_options(tracks, keep=keep)
         for index, (name, count) in enumerate(options):
             button = QPushButton(f"{name.replace('&', '&&')}  {count}")
             button.setCheckable(True)
@@ -145,16 +143,20 @@ class TrackFilterRow(_ButtonControl):
             self._grid.addWidget(button, *divmod(index, _COLUMNS))
             self._buttons[name] = button
         self.genre_label.setText(
-            "Genre (keines gewählt = alle)" if self._buttons
-            else "Genre: erscheint, sobald die Sammlung analysiert ist (bis dahin alle)"
+            "Richtung (Techno und Psytrance werden nie gemischt)" if self._buttons
+            else "Richtung: erscheint, sobald die Sammlung analysiert ist (bis dahin alle)"
         )
         self._update_toggle()
 
     def selected_genres(self) -> list[str]:
         return [name for name, button in self._buttons.items() if button.isChecked()]
 
-    def _own_genres(self) -> list[str]:
-        return [name for name in self._buttons if name != OTHER]
+    def mixed_worlds(self) -> list[str]:
+        """Bereits bekannte Richtungen des naechsten Laufs, wenn es mehrere sind."""
+        chosen = self.selected_genres()
+        if not chosen:
+            return self._mixed
+        return chosen if len(chosen) > 1 else []
 
     def settings(self) -> dict:
         """Auswahl fuer den naechsten Lauf."""
@@ -163,7 +165,6 @@ class TrackFilterRow(_ButtonControl):
             low, high = high, low
         return {
             "genre_filter": self.selected_genres(),
-            "genre_own": self._own_genres(),
             # Roh weitergeben: geprueft wird beim Start, mit Fehlermeldung.
             "bpm_values": self.bpm_values.text(),
             "bpm_range": (low, high or 999) if low or high else None,

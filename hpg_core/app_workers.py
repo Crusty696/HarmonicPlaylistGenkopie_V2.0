@@ -861,7 +861,7 @@ class PlaylistGenerationWorker(QThread):
             if (wrong_direction or (self.verify_audio and preferred)
                     or (not self.verify_audio and (repeats or not transitions_fit(result)))):
                 progress.update(())
-                # Genre und BPM hat die Oberfläche bereits gefiltert.
+                # Richtung und BPM hat die Oberfläche bereits gefiltert.
                 result = generate_verified_set(
                     library, len(preferred), self.bpm_tolerance, context,
                     self.candidate_choice_snapshot, self.isInterruptionRequested,

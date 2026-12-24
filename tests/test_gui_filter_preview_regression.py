@@ -25,8 +25,7 @@ def test_repair_respects_run_filters_after_ui_changes(qtbot, monkeypatch, tmp_pa
         )
     ]
     window.analyzed_raw_tracks = tracks
-    window._run_settings = dict(genre_filter=["Techno"], genre_own=["Techno"],
-                                bpm_values=[130.], bpm_range=None)
+    window._run_settings = dict(genre_filter=["Techno"], bpm_values=[130.], bpm_range=None)
     window._publiziere_generation_result(make_set(*tracks[:2]))
     row = window.library_panel.track_filter
     row.set_tracks(tracks)

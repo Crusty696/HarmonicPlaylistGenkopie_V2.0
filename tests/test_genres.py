@@ -15,6 +15,7 @@ from hpg_core.genres import (
   GENRE_COMPATIBILITY,
   ID3_GENRE_MAP,
   DEFAULT_MIX_PROFILE,
+  genre_world,
   resolve_track_genre,
   _validate_genre_tables,
 )
@@ -42,6 +43,49 @@ def test_resolve_track_genre_normalisiert_prioritaet_und_fallback(
   track = SimpleNamespace(detected_genre=detected, genre=raw)
 
   assert resolve_track_genre(track) == expected
+
+
+def _world(name="", tag="", detected="", bpm=0.0):
+  return genre_world(SimpleNamespace(
+    fileName=name, filePath="", genre=tag, detected_genre=detected, bpm=bpm))
+
+
+@pytest.mark.parametrize("name, tag, bpm, expected", [
+  # Beatport-Dateiname vor Tag vor Tempo
+  ("Human_Element_-_Red_(Original_Mix)_126__(Psy-Trance)_C_Minor", "Progressive House", 126, "Psytrance"),
+  ("X_-_Roots_(Original_Mix)_128__(Trance_(Main_Floor))_Ab_Minor_17_06.aiff", "Progressive House", 128, "Psytrance"),
+  ("X_-_Eyes_(Remix)_160__(Electronica)_F_Minor.aiff", "", 160, "Techno"),
+  # Titelwoerter und fremde Klammern entscheiden nichts
+  ("Psycho_-_Trance_Me_(Trance_Me_Mix)_130__(Tech_House)_A_Major.aiff", "", 130, "Techno"),
+  ("Psycho - Trance Me (Goa Mix).wav", "Techno (Peak Time / Driving)", 140, "Techno"),
+  # Tags
+  ("a.wav", "Progressive Trance / Progressive Psytrance", 128, "Psytrance"),
+  ("a.wav", "Melodic House & Techno", 140, "Techno"),
+  ("a.wav", "Minimal / Deep Tech", 128, "Techno"),
+  ("a.wav", "Neurofunk / Drum And Bass", 174, "Sonstige"),
+  # Tempo, auch bei halber Angabe
+  ("a.wav", "Unknown", 132.4, "Techno"),
+  ("a.wav", "Progressive", 138, "Psytrance"),
+  ("a.wav", "", 70, "Psytrance"),
+  ("a.wav", "", 87, "Sonstige"),
+  ("a.wav", "", float("nan"), "Sonstige"),
+])
+def test_genre_world(name, tag, bpm, expected):
+  assert _world(name, tag, bpm=bpm) == expected
+
+
+@pytest.mark.parametrize("name", [
+  "Area 51 (Goa Mix) DJ Tool.wav", "Studio_54_(Trance_Mix)_B-Side.aiff", "Route 66 (Trance Mix) A.wav",
+  "Area_51_(Goa_Mix)_DJ_Edit_128__(Techno)_A_Minor.aiff",
+])
+def test_genre_world_ignores_brackets_in_the_title(name):
+  assert _world(name, "Techno (Peak Time / Driving)", bpm=128) == "Techno"
+
+
+def test_genre_world_uses_the_path_and_the_detected_genre():
+  path = r"D:\m\X_-_Y_(Original_Mix)_126__(Psy-Trance)_Gb_Major_17_21.aiff"
+  assert genre_world(SimpleNamespace(filePath=path, genre="Techno", bpm=126)) == "Psytrance"
+  assert _world(detected="Trance", tag="Unknown", bpm=128) == "Psytrance"
 
 
 class TestTabellenKonsistenz:
