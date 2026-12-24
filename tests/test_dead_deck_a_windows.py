@@ -16,6 +16,12 @@ def _spec(**changes):
     return SimpleNamespace(**{**values, **changes})
 
 
+@pytest.fixture(autouse=True)
+def _stable_sources(monkeypatch):
+    # Die Merkhilfe gilt nur fuer nachweislich unveraenderte Quelldateien.
+    monkeypatch.setattr(renderer, '_source_state', lambda path: (path, 1))
+
+
 def _session(error):
     rendered = []
 
@@ -34,6 +40,17 @@ def test_failed_deck_a_window_is_not_rendered_again_for_other_partners():
             render(_spec(track_b_path=partner), 'x')
     render(_spec(mix_out_sec=200.), 'x')
     assert len(rendered) == 2
+
+
+def test_changed_or_unknown_source_is_rendered_again(monkeypatch):
+    for states in ((1, 1, 2, 2), (None,) * 4):
+        steps = iter(states)
+        monkeypatch.setattr(renderer, '_source_state', lambda path: next(steps))
+        render, rendered = _session(renderer.ReferenceDeckABeatSyncError)
+        for partner in ('b.wav', 'c.wav'):
+            with pytest.raises(renderer.BeatSyncError):
+                render(_spec(track_b_path=partner), 'x')
+        assert len(rendered) == 2
 
 
 def test_failure_on_deck_b_does_not_block_the_deck_a_window():

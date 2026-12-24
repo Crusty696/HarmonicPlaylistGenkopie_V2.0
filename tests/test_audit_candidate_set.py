@@ -961,7 +961,8 @@ def test_echter_strict_neurender_mit_drei_kick_lags_und_pcm(tmp_path, bpm_b):
     pc = PairCandidate(
         MixCandidate(t=8.0, schema=["analyzer"], provenance="hpg_analyzer", confidence=1.0,
                      energy_lokal=50, camelot_lokal="8A"),
-        MixCandidate(t=8.0, schema=["analyzer"], provenance="hpg_analyzer", confidence=1.0,
+        # Der Einstieg wird nicht mehr verschoben und liegt daher auf Takt 5 von B.
+        MixCandidate(t=16 * 60.0 / bpm_b, schema=["analyzer"], provenance="hpg_analyzer", confidence=1.0,
                      energy_lokal=50, camelot_lokal="8A"),
         blend_bars=3, overlap_sec=6.0, score=0.8,
         teilwerte={factor: 0.8 for factor in audit.FAKTOREN}, flags={}, bpm_relation="direct",

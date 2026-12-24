@@ -230,6 +230,7 @@ def _run_native_bridge(root, qtbot, monkeypatch, owned):
     cp.reset_cache()
     window = _window(qtbot, monkeypatch)
     owned.append(window)
+    window.library_panel.verify_audio_box.setChecked(False)  # Nur die Rangfolge pruefen
     warnings, results, starts, modals = [], [], [], []
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(str(args[-1])))
     real_start = window._start_hearing_worker

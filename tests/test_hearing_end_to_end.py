@@ -20,6 +20,7 @@ def test_hearing_refresh_actual_gui_settings_start_real_worker(tmp_path, qtbot, 
     from tests.test_main_window import _window
     config, tracks, _inventory = producer_fixture(tmp_path, count=1)
     window = _window(qtbot, monkeypatch)
+    window.library_panel.verify_audio_box.setChecked(False)  # Nur die Rangfolge pruefen
     window.analyzed_raw_tracks = tracks
     window._refresh_hearing_ranking()
     worker = window.playlist_worker
@@ -331,6 +332,7 @@ def test_applied_preferences_reorder_visible_mixpoint_ranking(
     window = _window(qtbot, monkeypatch)
     with managed_hearing_jobs(qtbot) as owned:
         owned.append(window)
+        window.library_panel.verify_audio_box.setChecked(False)  # Nur die Rangfolge pruefen
         window.analyzed_raw_tracks = tracks
 
         def persist_one_hot_weight(factor):
