@@ -54,11 +54,12 @@ def test_transition_rotation_prefers_new_pairs_then_separates_repeats(
         assert "".join(track.fileName for track in alternate.tracks) != "abcd"
 
         monkeypatch.setattr(verified, "MAX_SEARCH_STATES", 3)
-        with pytest.raises(ValueError, match="bevor weniger Wiederholungen ausgeschlossen"):
-            verified.generate_verified_set(
-                tracks, len(tracks), 2., {}, {}, None, render_audio=False,
-                preferred=tracks, transition_history=history,
-            )
+        # Endet die Suche vorher, gilt die gefundene Kette statt eines Fehlers.
+        found = verified.generate_verified_set(
+            tracks, len(tracks), 2., {}, {}, None, render_audio=False,
+            preferred=tracks, transition_history=history,
+        )
+        assert "".join(track.fileName for track in found.tracks) == "abcd"
 
 
 def test_two_playlists_of_100_tracks_use_distinct_pairs(monkeypatch, tmp_path):
@@ -115,7 +116,7 @@ def test_disconnected_search_reports_one_track_instead_of_zero(tmp_path):
 def test_verified_search_replaces_dead_end_and_rejected_audio(monkeypatch, tmp_path):
     tracks = [Track(str(tmp_path / name), name, bpm=126) for name in "abcde"]
     allowed = {"ab", "ac", "cd", "de", "ad", "bc"}
-    def rank(pair, *args):
+    def rank(pair, *args, **kwargs):
         edge = "".join(item.track.fileName for item in pair)
         candidates = (SimpleNamespace(key=edge),) if edge in allowed else ()
         return (candidates,), ({},), 0
@@ -126,15 +127,16 @@ def test_verified_search_replaces_dead_end_and_rejected_audio(monkeypatch, tmp_p
                 54 if a.track.fileName + b.track.fileName == "bc" else 55
             )) for a, b in zip(seq, seq[1:])],
             path_stats=SimpleNamespace(planned=len(seq)-1))
-    def render(edge, dest):
-        if edge == "ad":
+    def render(spec, dest):
+        if spec.edge == "ad":
             raise verified.BeatSyncError("drift")
         verified.sf.write(dest, [0.25, -0.25], 44100)
     monkeypatch.setattr(verified, "_rank_fixed_boundaries", rank)
     monkeypatch.setattr(verified, "_build_generation_result", build)
     monkeypatch.setattr(verified, "_candidate_link_consistent", lambda *args: True)
     monkeypatch.setattr(verified, "calculate_compatibility", lambda *a, **k: 1)
-    monkeypatch.setattr(verified.TransitionClipSpec, "from_plan", lambda plan,a,b: a.fileName+b.fileName)
+    monkeypatch.setattr(verified.TransitionClipSpec, "from_plan", lambda plan, a, b: SimpleNamespace(
+        edge=a.fileName + b.fileName, track_a_path=a.filePath, track_b_path=b.filePath))
     monkeypatch.setattr(verified, "_render_session", lambda *_: nullcontext(render))
     result=verified.generate_verified_set(tracks,4,2,{}, {},None)
     assert [t.fileName for t in result.tracks] == list("acde")
@@ -145,7 +147,7 @@ def test_verified_search_replaces_dead_end_and_rejected_audio(monkeypatch, tmp_p
 def test_impossible_dense_search_has_finite_work_and_keeps_audio_gate(monkeypatch, tmp_path):
     tracks = [Track(str(tmp_path / name), name, bpm=126) for name in 'abcdefgh']
     renders = []
-    def rank(pair, *args):
+    def rank(pair, *args, **kwargs):
         a, b = (item.track.fileName for item in pair)
         candidates = () if 'h' in (a, b) else (SimpleNamespace(key=a+b),)
         return (candidates,), ({},), 0
@@ -155,14 +157,15 @@ def test_impossible_dense_search_has_finite_work_and_keeps_audio_gate(monkeypatc
             recommendations=[SimpleNamespace(plan=True, compatibility_score=80)
                              for _ in seq[1:]],
             path_stats=SimpleNamespace(planned=len(seq)-1))
-    def render(edge, dest):
-        renders.append(edge)
+    def render(spec, dest):
+        renders.append(spec.edge)
         verified.sf.write(dest, [.25, -.25], 44100)
     monkeypatch.setattr(verified, '_rank_fixed_boundaries', rank)
     monkeypatch.setattr(verified, '_build_generation_result', build)
     monkeypatch.setattr(verified, '_candidate_link_consistent', lambda *args: True)
     monkeypatch.setattr(verified, 'calculate_compatibility', lambda *a, **k: 1)
-    monkeypatch.setattr(verified.TransitionClipSpec, 'from_plan', lambda plan,a,b: a.fileName+b.fileName)
+    monkeypatch.setattr(verified.TransitionClipSpec, 'from_plan', lambda plan, a, b: SimpleNamespace(
+        edge=a.fileName + b.fileName, track_a_path=a.filePath, track_b_path=b.filePath))
     monkeypatch.setattr(verified, '_render_session', lambda *_: nullcontext(render))
     monkeypatch.setattr(verified, 'MAX_SEARCH_STATES', 20)
     with pytest.raises(ValueError, match='20 Suchzustaenden begrenzt'):
@@ -176,7 +179,7 @@ def test_slow_dead_end_yields_to_sibling_before_stall_timeout(monkeypatch):
     clock = [0.]
     probes = []
 
-    def rank(pair, *args):
+    def rank(pair, *args, **kwargs):
         a, b = (int(item.track.fileName) for item in pair)
         if a == 1:
             clock[0] += 1.
@@ -207,7 +210,7 @@ def test_slow_start_yields_to_another_start_before_stall_timeout(monkeypatch):
     clock = [0.]
     audible_edges = {(1, 2), (2, 3)}
 
-    def rank(pair, *args):
+    def rank(pair, *args, **kwargs):
         edge = tuple(int(item.track.fileName) for item in pair)
         candidates = (SimpleNamespace(key=edge),) if edge[0] == 0 or edge in audible_edges else ()
         return (candidates,), ({},), 0
@@ -247,7 +250,7 @@ def test_rejected_audio_yields_to_another_target_and_keeps_later_mixpoints(
     edges = {'ab': ('ab-first', 'ab-second', 'ab-later'), 'ac': ('ac',), 'bc': ('bc',), 'cb': ('cb',)}
     probed = []
 
-    def rank(pair, *args):
+    def rank(pair, *args, **kwargs):
         edge = ''.join(item.track.fileName for item in pair)
         candidates = tuple(SimpleNamespace(key=key) for key in edges.get(edge, ()))
         return (candidates,), ({},), 0
@@ -279,45 +282,72 @@ def test_rejected_audio_yields_to_another_target_and_keeps_later_mixpoints(
     assert probed == (['ab-first', 'ab-second', 'ac', 'cb'] if alternate_passes else
                       ['ab-first', 'ab-second', 'ac', 'ab-later', 'bc'])
 
-@pytest.mark.parametrize("block,expected", [(False,True),(True,False)])
-def test_repair_quota_after_mocked_audio_gate(monkeypatch, block, expected):
-    from hpg_core.playlist_selection import MembershipIdentity, transition_history_key
-    old = [f"A{i:02}" for i in range(1,16)]
-    new = [f"B{i:02}" for i in range(1,9)]
-    preferred = old[:7] + new
-    tracks = {n: Track(f"{n}.wav",n,bpm=126.) for n in old+new}
-    edges = set(zip(old,old[1:])) | set(zip(preferred,preferred[1:])) | {("B07","A15")}
-    history = {"last_set":[tracks[n].track_id for n in old],"last_exported":{}}
+
+def _chain_search(monkeypatch, edges, rejected=()):
+    """Echte Suche, nur Paare und Audioergebnis sind vorgegeben."""
     tested = []
-    def rank(items,*args,**kwargs):
-        edge = tuple(i.track.fileName for i in items)
+
+    def rank(items, *args, **kwargs):
+        edge = tuple(item.track.fileName for item in items)
         return ((SimpleNamespace(key=edge),) if edge in edges else (),), ({},), 0
-    def build(**kw):
-        seq=[i.track for i in kw["occurrences"]]
-        return SimpleNamespace(tracks=seq,
-            recommendations=[SimpleNamespace(plan=True,compatibility_score=80) for _ in seq[1:]],
-            path_stats=SimpleNamespace(planned=len(seq)-1))
-    def audio(_render,_clip,_plan,a,b):
-        edge = (a.fileName,b.fileName)
-        tested.append(edge)
-        return not (block and edge == ("B07","B08"))
-    monkeypatch.setattr(verified,"_rank_fixed_boundaries",rank)
-    monkeypatch.setattr(verified,"_build_generation_result",build)
-    monkeypatch.setattr(verified,"_candidate_link_consistent",lambda *a: True)
-    monkeypatch.setattr(verified,"calculate_compatibility",lambda *a,**kw:80)
-    monkeypatch.setattr(verified,"_render_session",lambda *_:nullcontext(None))
-    monkeypatch.setattr(verified,"_renders_audibly",audio)
+
+    def build(**kwargs):
+        sequence = [item.track for item in kwargs["occurrences"]]
+        return SimpleNamespace(
+            tracks=sequence, path_stats=SimpleNamespace(planned=len(sequence) - 1),
+            recommendations=[SimpleNamespace(plan=True, compatibility_score=80) for _ in sequence[1:]])
+
+    def audio(_render, _clip, _plan, first, second):
+        tested.append((first.fileName, second.fileName))
+        return tested[-1] not in rejected
+
+    monkeypatch.setattr(verified, "_rank_fixed_boundaries", rank)
+    monkeypatch.setattr(verified, "_build_generation_result", build)
+    monkeypatch.setattr(verified, "_candidate_link_consistent", lambda *a: True)
+    monkeypatch.setattr(verified, "calculate_compatibility", lambda *a, **kw: 80)
+    monkeypatch.setattr(verified, "_render_session", lambda *_: nullcontext(None))
+    monkeypatch.setattr(verified, "_renders_audibly", audio)
+    monkeypatch.setattr("hpg_core.pair_candidates._phrase_points_usable", lambda track: True)
+    return tested
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_audio_rejection_never_lowers_the_share_of_new_songs(monkeypatch, blocked):
+    from hpg_core.playlist_selection import song_key, transition_history_key
+    old = [f"A{i:02}" for i in range(1, 16)]
+    new = [f"B{i:02}" for i in range(1, 9)]
+    preferred = old[:7] + new
+    tracks = {name: Track(f"{name}.wav", name, bpm=126.) for name in old + new}
+    # Die alte Liste ginge komplett; mit B07 → A15 wären nur sieben Titel neu.
+    edges = set(zip(old, old[1:])) | set(zip(preferred, preferred[1:])) | {("B07", "A15")}
+    tested = _chain_search(monkeypatch, edges, {("B07", "B08")} if blocked else ())
+
     def run():
-        return verified.generate_verified_set(list(tracks.values()),15,2.,{}, {},None,
-            history=history,render_audio=True,preferred=[tracks[n] for n in preferred],
-            membership_identity=MembershipIdentity(),previous_generation=history,
-            transition_history={transition_history_key(tracks[a],tracks[b]):1 for a,b in zip(old,old[1:])},
-            last_order=tuple(transition_history_key(tracks[n],tracks[n])[0] for n in old))
-    if expected:
-        result=run()
-        assert len({t.fileName for t in result.tracks} - set(old)) >= 8
-        assert result.path_stats.planned==14
-    else:
-        with pytest.raises(ValueError,match="Keine"):
+        return verified.generate_verified_set(
+            list(tracks.values()), 15, 2., {}, {}, None, render_audio=True,
+            preferred=[tracks[name] for name in preferred],
+            previous_songs={song_key(tracks[name]) for name in old},
+            transition_history={transition_history_key(tracks[a], tracks[b]): 1
+                                for a, b in zip(old, old[1:])},
+            last_order=tuple(transition_history_key(tracks[n], tracks[n])[0] for n in old))
+    if blocked:
+        with pytest.raises(ValueError, match="Keine vollständig geprüfte Kette"):
             run()
-    assert ("B07","B08") in tested
+    else:
+        assert len({track.fileName for track in run().tracks} - set(old)) == 8
+    assert ("B07", "B08") in tested
+
+
+@pytest.mark.parametrize("length, new", [(2, 1), (3, 2), (5, 3), (6, 3)])
+def test_search_keeps_half_of_every_length_new(monkeypatch, length, new):
+    from hpg_core.playlist_selection import song_key
+    tracks = [Track(f"{name}.wav", name, bpm=126.) for name in "abcdefghijkl"]
+    old = {song_key(track) for track in tracks[:6]}
+    names = [track.fileName for track in tracks]
+    _chain_search(monkeypatch, {(a, b) for a in names for b in names if a != b})
+    # Die Vorauswahl bestünde ganz aus alten Titeln.
+    result = verified.generate_verified_set(
+        tracks, length, 2., {}, {}, None, render_audio=True,
+        preferred=tracks[:length], previous_songs=old)
+    assert len(result.tracks) == length
+    assert sum(song_key(track) not in old for track in result.tracks) >= new

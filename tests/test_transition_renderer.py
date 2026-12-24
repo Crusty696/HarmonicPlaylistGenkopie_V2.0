@@ -516,6 +516,7 @@ class TestStrictRenderFehlerpfade:
         verify = Mock(side_effect=lambda _a, b, *_args, **_kwargs: b)
         monkeypatch.setattr("hpg_core.transition_renderer._align_beat_phase", alignment)
         monkeypatch.setattr("hpg_core.transition_renderer._synchronize_and_verify_kicks", verify)
+        monkeypatch.setattr("hpg_core.transition_renderer.measure_blend_harmony", lambda *_args: [])
         spec = _strict_spec(
             downbeat_reliable_a=True, downbeat_reliable_b=True,
             beatgrid_status_a="verified", beatgrid_status_b=status_b,
@@ -1127,6 +1128,7 @@ class TestRenderTransitionClip:
             "hpg_core.transition_renderer._synchronize_and_verify_kicks",
             lambda _a, b, *_args, **_kwargs: b,
         )
+        monkeypatch.setattr("hpg_core.transition_renderer.measure_blend_harmony", lambda *_args: [])
         spec = _strict_spec(
             mix_in_sec=10.0,
             bpm_a=bpm_a,

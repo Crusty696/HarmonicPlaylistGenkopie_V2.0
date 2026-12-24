@@ -69,6 +69,9 @@ def test_worker_routes_live_order_and_audio_check_for_each_strategy(
         monkeypatch, mode, verify_audio, length):
     from hpg_core.app_workers import PlaylistGenerationWorker
     from hpg_core import playlist_selection, verified_playlist
+    from hpg_core import pair_candidates
+    monkeypatch.setattr('pathlib.Path.is_file', lambda path: True)
+    monkeypatch.setattr(pair_candidates, '_phrase_points_usable', lambda track: True)
     seen = {}
 
     def select(source, count, history, **kwargs):
@@ -78,6 +81,8 @@ def test_worker_routes_live_order_and_audio_check_for_each_strategy(
 
     def generate(source, **kwargs):
         seen['strategy'] = kwargs['mode']
+        if mode == 'Cool-Down':  # wird nie schneller
+            source = source[::-1]
         kwargs['order_progress'](source[:1])
         kwargs['order_progress'](source)
         return SimpleNamespace(tracks=tuple(source), mode=kwargs['mode'],

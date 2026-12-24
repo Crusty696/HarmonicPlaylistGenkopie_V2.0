@@ -14,6 +14,7 @@ from tests.test_main_workers import _playlist_result_publish_stub, _window
 def _run(monkeypatch, tracks, length, audio):
     # Mit maximal einem ausgewaehlten Titel gibt es keine Kante zu rendern.
     monkeypatch.setattr(verified_playlist, "_render_session", lambda *args: nullcontext(None))
+    monkeypatch.setattr("pathlib.Path.is_file", lambda path: True)
     worker = PlaylistGenerationWorker(
         tracks, mode="Harmonic Flow", bpm_tolerance=2., advanced_params={},
         scoring_context={}, candidate_choice_snapshot={}, selection_length=length,
@@ -29,6 +30,7 @@ def _run(monkeypatch, tracks, length, audio):
 
 def _publish(qtbot, monkeypatch, worker, result):
     window = _window(qtbot, monkeypatch)
+    monkeypatch.setattr("hpg_core.saved_set.missing_source_paths", lambda result: ())
     window.playlist_worker = worker
     window._set_run_state(main.RunState.PLAYLIST)
     monkeypatch.setattr(window, "_publiziere_generation_result", _playlist_result_publish_stub(window))
@@ -72,6 +74,8 @@ def test_unselected_and_duplicate_titles_are_not_bpm_errors(qtbot, monkeypatch):
 
 def test_impossible_full_set_names_the_blocked_track_before_ordering(monkeypatch):
     from hpg_core import playlist
+
+    monkeypatch.setattr("pathlib.Path.is_file", lambda path: True)
 
     tracks = [Track(name, name, bpm=128., beatgrid_status="mismatch")
               for name in ("first.wav", "second.wav")]

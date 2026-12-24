@@ -1617,6 +1617,11 @@ def test_zwei_genres_lernen_gegensaetzliche_gewichte_real(monkeypatch):
     assert psy != techno
 
 
+def _fit_ordner(satz: Path) -> Path:
+    """Fit-Ausgaben liegen neben dem gebundenen Satz, nie darin."""
+    return satz.with_name(f"{satz.name}_fit")
+
+
 def _stubbe_fit_binding_io(monkeypatch, rt, merkmale, bewertung):
     token = (("merkmale_sha256", "m"), ("bewertung_sha256", "b"))
     monkeypatch.setattr(rt, "_fit_binding_token", lambda *_args: token)
@@ -1699,7 +1704,7 @@ def test_fit_kandidaten_all_fail_laesst_override_byteidentisch(monkeypatch, tmp_
         dir=tmp_path, cache="cache.db", audit_report="audit.json", seed=1
     )) == 0
     assert override.read_bytes() == vorher
-    entwurf = json.loads((tmp_path / "candidate_preferences_entwurf.json").read_text(encoding="utf-8"))
+    entwurf = json.loads((_fit_ordner(tmp_path) / "candidate_preferences_entwurf.json").read_text(encoding="utf-8"))
     assert set(entwurf) == {"_diagnose"}
 
 
@@ -1800,7 +1805,7 @@ def test_dreinoten_fit_uebergibt_bestandene_gewichte_atomar(monkeypatch, tmp_pat
     assert rt.befehl_fit_kandidaten(SimpleNamespace(
         dir=tmp_path, cache="cache.db", audit_report="audit.json", seed=1,
     )) == 0
-    bericht = json.loads((tmp_path / "dreinoten_fit_bericht.json").read_text(encoding="utf-8"))
+    bericht = json.loads((_fit_ordner(tmp_path) / "dreinoten_fit_bericht.json").read_text(encoding="utf-8"))
     assert bericht["aktiviert_candidate_preferences"] is True
     assert set(gesehen["updates"]) == {"Psytrance"}
     assert gesehen["updates"]["Psytrance"]["kandidaten_harmonic_weight"] == 0.1
@@ -2493,6 +2498,7 @@ def test_unvollstaendige_bewertung_schreibt_weder_entwurf_noch_praeferenz(
     )
     assert rt.befehl_fit_kandidaten(args) == 1
     assert not (tmp_path / "candidate_preferences_entwurf.json").exists()
+    assert not _fit_ordner(tmp_path).exists()
 
 
 def test_cache_ladefehler_im_kandidatenfit_bleibt_fail_closed(monkeypatch, tmp_path):
@@ -2511,6 +2517,7 @@ def test_cache_ladefehler_im_kandidatenfit_bleibt_fail_closed(monkeypatch, tmp_p
     with pytest.raises(ValueError, match="Cache kaputt"):
         rt.befehl_fit_kandidaten(args)
     assert not (tmp_path / "candidate_preferences_entwurf.json").exists()
+    assert not _fit_ordner(tmp_path).exists()
 
 
 def test_bewertung_wird_unmittelbar_vor_fit_write_erneut_geprueft(monkeypatch, tmp_path):
@@ -2542,6 +2549,7 @@ def test_bewertung_wird_unmittelbar_vor_fit_write_erneut_geprueft(monkeypatch, t
     with pytest.raises(ValueError, match="vollstaendige"):
         rt.befehl_fit_kandidaten(args)
     assert not (tmp_path / "candidate_preferences_entwurf.json").exists()
+    assert not _fit_ordner(tmp_path).exists()
 
 
 def test_audit_report_wird_unmittelbar_vor_fit_write_erneut_geprueft(monkeypatch, tmp_path):
@@ -2572,6 +2580,7 @@ def test_audit_report_wird_unmittelbar_vor_fit_write_erneut_geprueft(monkeypatch
         rt.befehl_fit_kandidaten(args)
     assert len(bind_calls) == 2
     assert not (tmp_path / "candidate_preferences_entwurf.json").exists()
+    assert not _fit_ordner(tmp_path).exists()
 
 
 def _fit_binding_fixture(monkeypatch, tmp_path):
@@ -2768,6 +2777,7 @@ def test_fit_verwirft_gueltigen_satzwechsel_zwischen_einlesen_und_validieren(
     assert rt.befehl_fit_kandidaten(args) == 1
     merge.assert_not_called()
     assert not (set_dir / "candidate_preferences_entwurf.json").exists()
+    assert not _fit_ordner(set_dir).exists()
 
 
 def test_fit_verwirft_gueltigen_satzwechsel_waehrend_fit(
@@ -2796,6 +2806,7 @@ def test_fit_verwirft_gueltigen_satzwechsel_waehrend_fit(
         rt.befehl_fit_kandidaten(args)
     merge.assert_not_called()
     assert not (set_dir / "candidate_preferences_entwurf.json").exists()
+    assert not _fit_ordner(set_dir).exists()
 
 
 def _stubbe_bestandenes_fit(monkeypatch, rt):
@@ -2850,6 +2861,7 @@ def test_fit_verwirft_satzwechsel_am_finalen_binding_check(
     merge.assert_not_called()
     assert not override.exists()
     assert not (set_dir / "candidate_preferences_entwurf.json").exists()
+    assert not _fit_ordner(set_dir).exists()
 
 
 def test_fit_schreibt_nach_satzwechsel_im_fehlgeschlagenen_merge_nichts(
@@ -2883,6 +2895,7 @@ def test_fit_schreibt_nach_satzwechsel_im_fehlgeschlagenen_merge_nichts(
         rt.befehl_fit_kandidaten(args)
     assert not override.exists()
     assert not (set_dir / "candidate_preferences_entwurf.json").exists()
+    assert not _fit_ordner(set_dir).exists()
 
 
 @pytest.mark.parametrize(

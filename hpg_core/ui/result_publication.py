@@ -1,7 +1,25 @@
 """Atomare Veröffentlichung eines Ergebnisses in den Qt-Ansichten."""
+from collections import Counter
 from copy import deepcopy
 from PyQt6.QtWidgets import QPushButton
 from ..run_state import ACTIVE_RUN_STATES
+
+
+def merge_track_pool(pool, base, proposal):
+    """Bestand nach einem Vorschlag: neue Set-Titel ergänzen oder aktualisieren.
+
+    Kein Titel geht verloren; ein mehrfach gespielter Titel bleibt mehrfach verfügbar.
+    """
+    before = {track.track_id for track in base}
+    added = {track.track_id: track for track in proposal if track.track_id not in before}
+    merged = [added.get(track.track_id, track) for track in pool]
+    known = Counter(track.track_id for track in merged)
+    for track in proposal:
+        if known[track.track_id]:
+            known[track.track_id] -= 1
+        else:
+            merged.append(track)
+    return merged
 
 
 class ResultPublicationMixin:

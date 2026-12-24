@@ -11,6 +11,7 @@ Aufbau eines gerenderten Clips:
     Nur Track A    Beide gemischt  Nur Track B
 """
 
+import hashlib
 import os
 import logging
 import math
@@ -72,15 +73,25 @@ def _reference_branch(spec):
             or spec.beatgrid_status_a == spec.beatgrid_status_b == "verified")
 
 
-def _source_state(path):
-    """Stable source snapshot; missing/unsupported state disables cross-render memo."""
+def _source_state(path, *, probe=False):
+    """Stable source snapshot; missing/unsupported state disables cross-render memo.
+
+    ``probe`` samples the content instead where the volume has no ChangeTime
+    (e.g. FAT), so previews stay usable there without a full file hash.
+    """
     from .caching import _file_snapshot, cache_path_identity
     try:
         canonical = cache_path_identity(os.path.realpath(path))
         with open(path, "rb") as handle:
             snap = _file_snapshot(handle)
-        if os.name == "nt" and snap[-1] is None:
-            return None
+            if os.name == "nt" and snap[-1] is None:
+                if not probe:
+                    return None
+                digest = hashlib.sha256()
+                for step in range(8):
+                    handle.seek(max(0, snap[2] - 65536) * step // 7)
+                    digest.update(handle.read(65536))
+                snap += (digest.hexdigest(),)
         return canonical, snap
     except (OSError, ValueError, TypeError):
         return None

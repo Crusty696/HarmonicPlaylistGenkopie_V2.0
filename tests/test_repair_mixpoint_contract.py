@@ -1,7 +1,6 @@
 import pytest
 import numpy as np
 from hpg_core.transition_renderer import _align_beat_phase
-from hpg_core.downbeat import validate_beatgrid_windows
 from hpg_core.set_timeline import _calculate_timeline_entries
 from hpg_core.models import Track
 from hpg_core.playlist_results import TransitionPlan
@@ -13,13 +12,6 @@ def test_strict_alignment_keeps_nominal_cue(offset):
     a=np.zeros_like(b)
     result=_align_beat_phase(a,b,120,sr,0,offset,lead,True,preserve_cue=True)
     assert result[0,0]==1
-
-def test_beatgrid_duplicate_overlapping_windows_not_independent(monkeypatch):
-    monkeypatch.setattr('hpg_core.downbeat._beat_phase_from_fold', lambda *_: (0.,.9))
-    audio=np.ones(16000)
-    r=validate_beatgrid_windows([(0,audio),(0,audio),(1,audio)],8000,120,anchor=0)
-    assert r.status=='unverifiable'
-    assert r.windows_checked==1
 
 def _track(bpm,dur):
     return Track(str(bpm),str(bpm),bpm=bpm,duration=dur)

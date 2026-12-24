@@ -362,9 +362,9 @@ def test_candidate_cli_and_native_fit_share_report_but_keep_publication_separate
     assert cli_status == 0
     assert calculated_reports[-1] == native["candidate_report"]
     _assert_candidate_fit_report_golden(native["candidate_report"], "normal")
-    assert (root / "candidate_preferences_entwurf.json").is_file()
+    assert (root.with_name(f"{root.name}_fit") / "candidate_preferences_entwurf.json").is_file()
     _assert_candidate_fit_publication_golden(
-        json.loads((root / "candidate_preferences_entwurf.json").read_text(encoding="utf-8")),
+        json.loads((root.with_name(f"{root.name}_fit") / "candidate_preferences_entwurf.json").read_text(encoding="utf-8")),
         "normal",
     )
     assert not (op / "child_preferences.json").exists()
@@ -444,7 +444,7 @@ def test_three_note_cli_and_native_fit_share_report_but_publish_separately(
     assert calculated_reports[-1] == native["candidate_report"]
     _assert_candidate_fit_report_golden(native["candidate_report"], "three_notes")
     assert published and published[0][0] == native["gate_updates"]
-    cli_report = json.loads((root / "dreinoten_fit_bericht.json").read_text(encoding="utf-8"))
+    cli_report = json.loads((root.with_name(f"{root.name}_fit") / "dreinoten_fit_bericht.json").read_text(encoding="utf-8"))
     expected_cli_report = deepcopy(native["candidate_report"]["ergebnis"])
     expected_cli_report["aktiviert_candidate_preferences"] = True
     assert cli_report == expected_cli_report

@@ -1750,6 +1750,7 @@ def test_result_candidate_choice_nutzt_key_snapshot_und_einen_rebuild(
     from_occurrence_id=occurrence_a.occurrence_id,
     to_occurrence_id=occurrence_b.occurrence_id,
     snapshots=(candidate,),
+    selected=None,
   )
   directed_key = main.candidate_choices.schluessel("C:/a.wav", "C:/b.wav")
   untouched_key = main.candidate_choices.schluessel("C:/x.wav", "C:/y.wav")
@@ -1759,12 +1760,16 @@ def test_result_candidate_choice_nutzt_key_snapshot_und_einen_rebuild(
   }
   old_result = SimpleNamespace(
     boundaries=(boundary,), occurrences=(occurrence_a, occurrence_b),
+    path_stats=SimpleNamespace(planned=1),
     candidate_choice_snapshot_dict=lambda: {
       item_key: dict(item_value)
       for item_key, item_value in old_snapshot.items()
     },
   )
-  new_result = object()
+  plan = SimpleNamespace(mix_out_a=5.0, mix_in_b=2.5)
+  new_result = SimpleNamespace(path_stats=SimpleNamespace(planned=1), boundaries=[
+    SimpleNamespace(selected=candidate, recommendation=SimpleNamespace(plan=plan))
+  ])
   window.current_generation_result = old_result
   merke = Mock()
   monkeypatch.setattr(main.candidate_choices, "hole", lambda *_args: None)
@@ -1802,6 +1807,7 @@ def test_result_candidate_choice_nutzt_key_snapshot_und_einen_rebuild(
     untouched_key: {"t_out": 9.0, "marker": "unberuehrt"},
   }
   assert "external-live-key" not in rebuilt_snapshot
+  assert rebuild_args.kwargs["fixed_candidate"] == (0, candidate)
   live_snapshot.assert_not_called()
   publish.assert_called_once_with(new_result)
 
@@ -1811,6 +1817,14 @@ def test_result_candidate_choice_nutzt_key_snapshot_und_einen_rebuild(
   restore = Mock()
   monkeypatch.setattr(main.candidate_choices, "stelle_wieder_her", restore)
 
+  window._on_candidate_chosen(0, list(key))
+
+  assert merke.call_count == 1
+  restore.assert_not_called()
+  assert "Rebuild fehlgeschlagen" in window.status_bar.status_label.text()
+  rebuild.side_effect = None
+  publish.side_effect = RuntimeError("Publikation fehlgeschlagen")
+  monkeypatch.setattr(main, "get_error_reporter", Mock())
   window._on_candidate_chosen(0, list(key))
 
   restore.assert_called_once_with(rollback_state)
@@ -1901,7 +1915,7 @@ def test_begrenzte_harmonic_playlist_waehlt_tracks_im_generation_worker(
   window = _window(qtbot, monkeypatch)
   from tests.fixtures.track_factories import make_track
   tracks = [
-    make_track(filePath=f"C:/{name}.wav", fileName=f"{name}.wav", bpm=128.0)
+    make_track(filePath=f"C:/{name}.wav", fileName=f"{name}.wav", title=name, bpm=128.0)
     for name in "abcd"
   ]
   window.analyzed_raw_tracks = tracks
@@ -5300,7 +5314,7 @@ def test_export_checks_final_path_after_adding_suffix(qtbot, tmp_path, monkeypat
   assert str(path) in question.call_args.args[2]
   assert question.call_args.args[-1] == buttons.No
   if agree:
-    export.assert_called_once_with(str(path))
+    export.assert_called_once_with(str(path), window._export_snapshot())
   else:
     export.assert_not_called()
   assert path.read_text(encoding="utf8") == "vorhanden"
@@ -5334,7 +5348,7 @@ def test_declined_sidecar_keeps_set_and_export_history(qtbot, tmp_path, monkeypa
   history = Mock(return_value="")
   monkeypatch.setattr(window, "_record_successful_playlist_export", history)
   window._export_m3u8(str(tmp_path / "set.m3u8"))
-  history.assert_called_once_with(report)
+  history.assert_called_once_with(report, window.playlist)
   assert "beibehalten" in warning.call_args.args[2]
   assert target.read_text(encoding="utf8") == "original"
 
@@ -5347,22 +5361,18 @@ def test_progress_log_preserves_colored_traceback_as_text(qtbot):
   widget.append_log("weiter")
   assert widget.terminal.toPlainText() == message + "\nweiter"
 
-def test_worker_two_consecutive_15_track_generations_keep_eight_new(tmp_path, monkeypatch):
-  from hpg_core.playlist_selection import empty_history, record_generated_membership, load_history
+def test_worker_two_consecutive_15_track_generations_keep_eight_new(tmp_path):
+  from hpg_core.playlist_selection import empty_history, load_last_songs, record_last_songs, song_key
   from tests.fixtures.track_factories import make_track
-  import soundfile as sf
-  import numpy as np
-  tracks = []
-  for i in range(23):
-    path = tmp_path / f"track-{i}.wav"
-    sf.write(path, np.arange(32,dtype=np.int16)+i, 44100, subtype="PCM_16")
-    tracks.append(make_track(filePath=str(path), fileName=path.name, bpm=128.0))
-  history_path = tmp_path / "generation.json"
-  def generate(previous):
+  tracks = [make_track(filePath=str(tmp_path / f"track-{i}.wav"), fileName=f"track-{i}.wav",
+                       artist="A", title=f"Titel {i}", bpm=128.0) for i in range(23)]
+  last_songs = tmp_path / "last.json"
+  def generate():
     worker = main.PlaylistGenerationWorker(
       tracks, mode="Harmonic Flow", bpm_tolerance=2., advanced_params={},
       scoring_context={}, candidate_choice_snapshot={}, verify_audio=False,
-      selection_length=15, selection_history=empty_history(), previous_generation=previous,
+      selection_length=15, selection_history=empty_history(),
+      previous_songs=load_last_songs(last_songs),
     )
     results, errors = [], []
     worker.generation_done.connect(results.append)
@@ -5370,15 +5380,11 @@ def test_worker_two_consecutive_15_track_generations_keep_eight_new(tmp_path, mo
     worker.run()
     assert len(results)==1, errors
     assert results[0].path_stats.planned==14
-    assert len(worker.generated_membership)==15
-    return worker.generated_membership
-  first = generate(empty_history())
-  record_generated_membership(history_path, first, expected_previous=[])
-  second = generate(load_history(history_path))
-  assert len(set(second)-set(first))>=8
-  with pytest.raises(ValueError, match="waehrend"):
-    record_generated_membership(history_path, second, expected_previous=[])
-  assert load_history(history_path)["last_set"]==first
+    record_last_songs(last_songs, results[0].tracks)
+    return {song_key(track) for track in results[0].tracks}
+  first, second = generate(), generate()
+  assert len(first)==len(second)==15
+  assert len(second-first)>=8
 
 def test_export_missing_saved_set_source_blocks_ui_export(qtbot, monkeypatch, tmp_path):
   from hpg_core.playlist import generate_playlist_result

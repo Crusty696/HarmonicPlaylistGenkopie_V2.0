@@ -34,6 +34,7 @@ import csv
 from dataclasses import dataclass, fields, replace
 import hashlib
 import io
+import itertools
 import json
 import logging
 import math
@@ -4662,6 +4663,155 @@ def fit_candidates(inputs, receipt):
     return CandidateFitResult(audit._json_bytes(result))
 
 
+FIT_BERICHT_NAME = "dreinoten_fit_bericht.json"
+FIT_ENTWURF_NAME = "candidate_preferences_entwurf.json"
+_FIT_AUSGABE_MUSTER = re.compile(
+    r"(dreinoten_fit_bericht|candidate_preferences_entwurf)(_\d+)?\.json"
+)
+# Exitcodes nach einem Uebernahmeversuch mit Fehler, je Stand des Nutzer-Overrides.
+FIT_EXIT_UNVERAENDERT = 1
+FIT_EXIT_GESCHRIEBEN = 3
+FIT_EXIT_UNBEKANNT = 4
+
+
+def _fit_ausgabeordner(satz: Path) -> Path:
+    """Nachbarordner `<Satzname>_fit`; der gebundene Satz selbst bleibt bytegleich.
+
+    Belegt etwas Fremdes den Namen (Datei, Link, anderer Satz), wird die naechste
+    freie Nummer benutzt.
+    """
+    satz = satz.resolve(strict=True)
+    if satz.parent == satz:
+        raise ValueError(
+            f"{satz} ist ein Laufwerksstamm; die Fit-Ausgabe braucht einen Nachbarordner"
+        )
+    for nummer in itertools.count(1):
+        zusatz = "" if nummer == 1 else f"_{nummer}"
+        ziel = satz.parent / f"{satz.name}_fit{zusatz}"
+        if ziel.is_symlink() or ziel.is_junction():
+            continue
+        if not ziel.exists():
+            return ziel
+        if ziel.is_dir() and all(
+            path.is_file() and _FIT_AUSGABE_MUSTER.fullmatch(path.name)
+            for path in ziel.iterdir()
+        ):
+            return ziel
+
+
+def _schreibe_fit_ausgabe(satz: Path, name: str, daten: dict) -> Path:
+    """Schreibt neben den Satz und ersetzt nie eine vorhandene Datei."""
+    ausgabe = _fit_ausgabeordner(satz)
+    ausgabe.mkdir(exist_ok=True)
+    stamm = Path(name)
+    for nummer in itertools.count(1):
+        zusatz = "" if nummer == 1 else f"_{nummer}"
+        ziel = ausgabe / f"{stamm.stem}{zusatz}{stamm.suffix}"
+        try:
+            ziel.open("x").close()  # reserviert den Namen, auch ohne Hardlink-Dateisystem
+        except FileExistsError:
+            continue
+        try:
+            _schreibe_json_atomar(ziel, daten)
+        except BaseException:
+            ziel.unlink(missing_ok=True)
+            raise
+        return ziel
+
+
+_VORSTAND_UNLESBAR = object()
+
+
+def _lies_dateistand(pfad: Path) -> tuple[bytes, int, int] | None:
+    """Inhalt samt Dateikennung; ein Replace durch gleichen Inhalt bleibt erkennbar."""
+    try:
+        kennung = pfad.stat()
+        return pfad.read_bytes(), kennung.st_ino, kennung.st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def _override_stand(pfad: Path, vorher: object, updates: dict) -> bool | None:
+    """False: Datei nicht angefasst, True: neu geschrieben mit den Gewichten, None: unbekannt.
+
+    "Nicht angefasst" geht vor: Nach einem frueheren Fit koennen dieselben Gewichte
+    schon in der Datei stehen, obwohl dieser Lauf vor dem Replace scheiterte. Ohne
+    lesbaren Vorstand laesst sich nicht belegen, wer sie geschrieben hat.
+    """
+    if vorher is _VORSTAND_UNLESBAR:
+        return None
+    try:
+        nachher = _lies_dateistand(pfad)
+    except OSError:
+        return None
+    if nachher == vorher:
+        return False
+    if nachher is not None:
+        try:
+            daten = json.loads(
+                nachher[0].decode("utf-8"),
+                object_pairs_hook=candidate_preferences._json_object_without_duplicates,
+            )
+        except ValueError:
+            daten = None
+        if isinstance(daten, dict) and all(
+            isinstance(daten.get(genre), dict)
+            and all(daten[genre].get(key) == wert for key, wert in block.items())
+            for genre, block in updates.items()
+        ):
+            return True
+    return None
+
+
+def _uebernehme_fit_gewichte(updates: dict, diagnose: dict) -> tuple[bool | None, int]:
+    """Merge samt Meldung; liefert (Gewichte neu geschrieben?, Exitcode).
+
+    Der atomare Replace im Merge ist der Commit und wird nie zurueckgerollt. Nach
+    einem Fehler entscheidet deshalb der Vergleich des Dateistands, was wirklich gilt.
+    """
+    ziel = candidate_preferences.override_path()
+    try:
+        vorher: object = _lies_dateistand(ziel)
+    except OSError:
+        vorher = _VORSTAND_UNLESBAR
+    try:
+        ziel = candidate_preferences.merge_user_preferences_atomically(
+            updates, diagnose=diagnose
+        )
+    except Exception as exc:  # noqa: BLE001 - jeder Fehler braucht den wahren Dateistand
+        fehler = str(exc) or type(exc).__name__
+        stand = _override_stand(ziel, vorher, updates)
+        for genre in updates:
+            diagnose["genres"][genre]["uebernommen"] = stand
+            diagnose["genres"][genre]["persistenzfehler"] = fehler
+        if stand is True:
+            print(
+                f"Uebernahme nicht bestaetigt: {fehler}. Die neuen Gewichte stehen in {ziel}; "
+                "Reload ungeprueft, kein Rollback."
+            )
+            return stand, FIT_EXIT_GESCHRIEBEN
+        if stand is False:
+            print(f"Uebernahme fehlgeschlagen: {fehler}. Nutzer-Override unveraendert: {ziel}")
+            return stand, FIT_EXIT_UNVERAENDERT
+        print(
+            f"Uebernahme gestoert: {fehler}. Stand von {ziel} ist unbekannt, bitte pruefen; "
+            "kein Rollback."
+        )
+        return stand, FIT_EXIT_UNBEKANNT
+    print(f"Uebernommen nach {ziel}: " + ", ".join(updates))
+    return True, 0
+
+
+def _schreibe_fit_abschluss(satz: Path, name: str, daten: dict, code: int) -> int:
+    """Ausgabe nach dem Merge; ihr Scheitern verdeckt den Override-Stand nicht."""
+    try:
+        print(f"Fit-Ausgabe: {_schreibe_fit_ausgabe(satz, name, daten)}")
+    except (OSError, ValueError) as exc:
+        print(f"Fit-Ausgabe nicht geschrieben: {exc}")
+        return code or FIT_EXIT_GESCHRIEBEN
+    return code
+
+
 def befehl_fit_kandidaten(args: argparse.Namespace) -> int:
     ordner = Path(args.dir)
     try:
@@ -4669,6 +4819,7 @@ def befehl_fit_kandidaten(args: argparse.Namespace) -> int:
         audit_arg = getattr(args, "audit_report", None)
         if not cache_arg:
             raise ValueError("fit --modus kandidaten verlangt explizites --cache")
+        _fit_ausgabeordner(ordner)  # Unbrauchbaren Ablageort vor der Rechenarbeit melden.
         start_binding = _fit_binding_token(ordner, audit_arg)
         manifest = _validiere_fit_bindung(ordner, cache_arg, audit_arg)
         # Fruehe Validierung bleibt vor Cache-/Fit-Arbeit; die Berechnung ist geteilt.
@@ -4708,12 +4859,10 @@ def befehl_fit_kandidaten(args: argparse.Namespace) -> int:
     if dreinoten_pilot:
         _bestaetige_fit_binding(start_binding, ordner, audit_arg)
         bericht = ergebnis
-        ziel_bericht = ordner / "dreinoten_fit_bericht.json"
         if not gewichte_je_genre:
-            _schreibe_json_atomar(ziel_bericht, bericht)
+            ziel_bericht = _schreibe_fit_ausgabe(ordner, FIT_BERICHT_NAME, bericht)
             print(f"Dreinoten-Gates nicht bestanden; Nutzer-Override unveraendert. Bericht: {ziel_bericht}")
             return 0
-        from hpg_core import candidate_preferences as cp
         updates = {
             genre: {f"kandidaten_{name}_weight": wert for name, wert in gewichte.items()}
             for genre, gewichte in gewichte_je_genre.items()
@@ -4728,16 +4877,9 @@ def befehl_fit_kandidaten(args: argparse.Namespace) -> int:
         validiere_vollstaendige_dreinotenbewertung(bewertung_vor_write)
         _validiere_fit_bindung(ordner, cache_arg, audit_arg)
         _bestaetige_fit_binding(start_binding, ordner, audit_arg)
-        try:
-            override = cp.merge_user_preferences_atomically(updates, diagnose=diagnose)
-        except Exception:
-            bericht["aktiviert_candidate_preferences"] = False
-            _schreibe_json_atomar(ziel_bericht, bericht)
-            raise
-        bericht["aktiviert_candidate_preferences"] = True
-        _schreibe_json_atomar(ziel_bericht, bericht)
-        print(f"Dreinoten-Gewichte atomar uebernommen nach {override}. Bericht: {ziel_bericht}")
-        return 0
+        stand, code = _uebernehme_fit_gewichte(updates, diagnose)
+        bericht["aktiviert_candidate_preferences"] = stand
+        return _schreibe_fit_abschluss(ordner, FIT_BERICHT_NAME, bericht, code)
 
     for genre, genre_diagnose in diagnose["genres"].items():
         print(
@@ -4761,33 +4903,21 @@ def befehl_fit_kandidaten(args: argparse.Namespace) -> int:
     )
     _bestaetige_fit_binding(start_binding, ordner, audit_arg)
     ergebnis = baue_candidate_preferences(gewichte_je_genre, rangfolge, diagnose)
-    entwurf = ordner / "candidate_preferences_entwurf.json"
     if not gewichte_je_genre:
         _bestaetige_fit_binding(start_binding, ordner, audit_arg)
-        _schreibe_json_atomar(entwurf, ergebnis)
+        entwurf = _schreibe_fit_ausgabe(ordner, FIT_ENTWURF_NAME, ergebnis)
         print(f"Kein Genre bestand das Gate; Nutzer-Override unveraendert. Entwurf: {entwurf}")
         return 0
 
-    from hpg_core import candidate_preferences as cp
     updates = {genre: dict(ergebnis[genre]) for genre in gewichte_je_genre}
     _bestaetige_fit_binding(start_binding, ordner, audit_arg)
-    try:
-        ziel = cp.merge_user_preferences_atomically(updates, diagnose=diagnose)
-    except Exception as exc:  # noqa: BLE001 - Persistenz garantiert selbst den Rollback
-        for genre in gewichte_je_genre:
-            diagnose["genres"][genre]["uebernommen"] = False
-            diagnose["genres"][genre]["persistenzfehler"] = str(exc)
-        ergebnis = baue_candidate_preferences(gewichte_je_genre, rangfolge, diagnose)
+    stand, code = _uebernehme_fit_gewichte(updates, diagnose)
+    if code == 0:
+        return 0
+    if stand is False:
         _bestaetige_fit_binding(start_binding, ordner, audit_arg)
-        _schreibe_json_atomar(entwurf, ergebnis)
-        print(f"Uebernahme fehlgeschlagen; Override zurueckgerollt. Entwurf: {entwurf}")
-        return 1
-
-    print(
-        f"Partiell uebernommen nach {ziel}: "
-        + ", ".join(gewichte_je_genre)
-    )
-    return 0
+    ergebnis = baue_candidate_preferences(gewichte_je_genre, rangfolge, diagnose)
+    return _schreibe_fit_abschluss(ordner, FIT_ENTWURF_NAME, ergebnis, code)
 
 
 def _fit(args: argparse.Namespace) -> int:
@@ -4909,7 +5039,16 @@ def main(argv=None) -> int:
     )
     p.set_defaults(funktion=_prepare)
 
-    f = unter.add_parser("fit", help="Gewichte aus den Bewertungen schaetzen")
+    f = unter.add_parser(
+        "fit",
+        help="Gewichte aus den Bewertungen schaetzen",
+        epilog=(
+            "--modus kandidaten: Entwurf und Bericht liegen neben dem Satz in <Satzname>_fit. "
+            "Exitcodes bei gestoerter Uebernahme: 1 = Nutzer-Override unveraendert, "
+            "3 = neue Gewichte stehen in der Datei, Abschluss unvollstaendig, "
+            "4 = Stand der Datei unbekannt."
+        ),
+    )
     f.add_argument("--dir", required=True, type=Path)
     f.add_argument("--seed", type=int, default=STANDARD_SEED)
     f.add_argument("--genre", action="append", choices=list(CANONICAL_GENRES),

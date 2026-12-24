@@ -1128,7 +1128,17 @@ document.addEventListener('keydown', e => {
   }
 });
 
-async function sende(pfad, koerper) {
+// Bewertungen einzeln nacheinander senden: gleichzeitig offene Anfragen koennen
+// sich ueberholen, dann bliebe eine aeltere Note in CSV und Anzeige stehen.
+let warteschlange = Promise.resolve();
+
+function sende(pfad, koerper) {
+  const ergebnis = warteschlange.then(() => sendeJetzt(pfad, koerper));
+  warteschlange = ergebnis.catch(() => {});
+  return ergebnis;
+}
+
+async function sendeJetzt(pfad, koerper) {
   const antwort = await fetch(pfad, {method: 'POST', headers: {'Content-Type': 'application/json'},
                                      body: JSON.stringify(koerper)});
   if (!antwort.ok) {
@@ -1140,13 +1150,14 @@ async function sende(pfad, koerper) {
 
 async function setzeNote(pairId, clipId, note, dimension='note') {
   if (!await sende('/note', {pair_id: pairId, clip_id: clipId, dimension: dimension, note: note})) return;
-  const p = paare[pi];
+  const p = paare.find(x => x.pair_id === pairId);
   const i = p.clips.findIndex(c => c.clip_id === clipId);
   if (i < 0) return;
   p.clips[i][dimension] = String(note);
   if (!DREINOTEN && p.clips[i].gewaehlt === '1' && note === 1) {
     p.clips.forEach(c => { c.gewaehlt = ''; });
   }
+  if (p !== paare[pi]) { zeichneKopf(); zaehleFuss(); return; }  // Paar inzwischen gewechselt
   // Nur die Karte anfassen — ein Neuaufbau wuerde das <audio> ersetzen.
   const box = document.querySelectorAll('.clip')[i];
   box.classList.toggle('fertig', DREINOTEN
@@ -1169,12 +1180,12 @@ async function setzeNote(pairId, clipId, note, dimension='note') {
 }
 
 async function setzeBester(pairId, clipId) {
-  const p = paare[pi];
+  const p = paare.find(x => x.pair_id === pairId);
   const clip = p.clips.find(c => c.clip_id === clipId);
   if (!clip || (!DREINOTEN && Number(clip.note || 0) < 2)) return;
   if (!await sende('/bester', {pair_id: pairId, clip_id: clipId})) return;
   p.clips.forEach(c => { c.gewaehlt = (c.clip_id === clipId) ? '1' : ''; });
-  document.querySelectorAll('.clip').forEach((box, k) => {
+  if (p === paare[pi]) document.querySelectorAll('.clip').forEach((box, k) => {
     const ist = p.clips[k].clip_id === clipId;
     box.classList.toggle('bester', ist);
     const wahl = box.querySelector('button.wahl');
@@ -1185,9 +1196,10 @@ async function setzeBester(pairId, clipId) {
 
 async function setzeKeinBester(pairId) {
   if (!await sende('/bester', {pair_id: pairId, clip_id: ''})) return;
-  const p = paare[pi];
+  const p = paare.find(x => x.pair_id === pairId);
   p.clips.forEach(c => { c.gewaehlt = '0'; });
-  zeichne();
+  if (p === paare[pi]) { zeichne(); return; }
+  zeichneKopf(); zaehleFuss();
 }
 
 async function laden() {

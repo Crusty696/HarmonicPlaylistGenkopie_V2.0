@@ -5,14 +5,14 @@ Scoring noch Paar-Gates und schreibt Exporthistorie erst nach Erfolg.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 import json
-import hashlib
-import struct
 import os
 from pathlib import Path
+import math
 import random
+import re
 import tempfile
 import time
 
@@ -31,7 +31,6 @@ class SelectionReport:
     eligible: int
     selected: int
     avoided_previous_set: bool
-    local_search_limited: bool = False
 
 
 def validate_playlist_length(value: object) -> int | None:
@@ -53,117 +52,47 @@ def _track_id(track: object) -> str:
     return value
 
 
-class MembershipIdentity:
-    """Lazy, per-run exact audio-file identity; Track.track_id remains a path."""
-    def __init__(self, *, require_source=False, cancel_check=None):
-        self.require_source = require_source
-        self.cancel_check = cancel_check
-        self._cache = {}
-        self._snapshots = {}
+def song_key(track: object) -> str:
+    """Derselbe Song in jeder Datei: Interpret und Titel, sonst der Dateipfad.
 
-    def __call__(self, track):
-        if self.cancel_check and self.cancel_check():
-            raise InterruptedError()
-        identity = _track_id(track)
-        if identity not in self._cache:
-            path = getattr(track, "filePath", "")
-            if Path(path).is_file():
-                from .caching import audio_content_identity, _file_snapshot
-                with open(path, "rb") as handle:
-                    before = _file_snapshot(handle)
-                # Stable file SHA detects exact copies, even if the format
-                # cannot be decoded by libsndfile. Decoded PCM identity also
-                # ignores retagging/container differences for identical PCM.
-                content = audio_content_identity(path)
-                if content:
-                    try:
-                        import soundfile as sf
-                        digest = hashlib.sha256()
-                        with sf.SoundFile(path) as source:
-                            digest.update(struct.pack("<QQQ", source.samplerate, source.channels, len(source)))
-                            total = 0
-                            for block in source.blocks(blocksize=32768, dtype="float32", always_2d=True):
-                                if self.cancel_check and self.cancel_check():
-                                    raise InterruptedError()
-                                total += len(block)
-                                digest.update(block.astype("<f4", copy=False).tobytes())
-                            if total == len(source):
-                                content = "pcm-sha256:" + digest.hexdigest()
-                            else:
-                                raise ValueError("Unvollstaendige PCM-Identitaet")
-                    except InterruptedError:
-                        raise
-                    except (OSError, RuntimeError, ValueError):
-                        # Byte identity still proves exact-copy equality, but
-                        # never establishes lossy or undecodable equivalence.
-                        content = "file-sha256:" + content
-                with open(path, "rb") as handle:
-                    after = _file_snapshot(handle)
-                if not content or before != after:
-                    raise ValueError(f"Audioidentitaet nicht messbar: {path}")
-                self._cache[identity] = content
-                self._snapshots[identity] = after
-            else:
-                if self.require_source:
-                    raise ValueError(f"Audioquelle fehlt: {path}")
-                # Missing sources remain path-identifiable for offline plans;
-                # actual audio verification independently rejects their use.
-                self._cache[identity] = identity
-        return self._cache[identity]
-
-    def assert_unchanged(self, track):
-        key = _track_id(track)
-        self(track)
-        if key in self._snapshots:
-            from .caching import _file_snapshot
-            with open(track.filePath, "rb") as handle:
-                if _file_snapshot(handle) != self._snapshots[key]:
-                    raise ValueError(f"Audioquelle waehrend Generierung geaendert: {track.filePath}")
-        return self._cache[key]
+    Gemessen an 2524 Titeln: 99 Songs liegen mehrfach vor, meist als MP3 und
+    AIFF. Interpret und Titel erkennen sie alle, eine Dateiprüfsumme nur 6.
+    """
+    names = [" ".join(re.findall(r"\w+", str(getattr(track, name, "") or "").casefold()))
+             for name in ("artist", "title")]
+    if not all(names) or any(name.startswith("unknown") for name in names):
+        return _track_id(track)
+    return " - ".join(names)
 
 
-def novelty_previous(requested, history):
-    last = set((history or {}).get("last_set", ()))
-    return last if requested == 15 and len(last) == 15 else set()
+def required_new(length: int) -> int:
+    """Mindestens die Hälfte der neuen Liste (Vorgabe von David, 2026-12-24)."""
+    return (length + 1) // 2
 
 
-def previous_member(track, identity, previous):
-    return identity(track) in previous or _track_id(track) in previous
+def check_new_songs(length: int, new: int) -> None:
+    """Meldet früh und mit Zahlen, dass die Sammlung für die Regel zu klein ist."""
+    missing = required_new(length) - new
+    if missing > 0:
+        raise ValueError(
+            f"Zu wenig neue Titel: {length} Titel brauchen mindestens {required_new(length)}, "
+            f"die nicht in der letzten Liste waren. Es gibt {new}, es fehlen {missing}. "
+            + (f"Möglich sind höchstens {2 * new} Titel. " if new else "")
+            + "Wähle eine kürzere Liste, mehr Musik oder die Länge „Alle“."
+        )
 
 
-def validate_selected_membership(tracks, requested, previous, identity):
-    if len(tracks) != requested:
-        if previous:
-            raise ValueError(f"Nur {len(tracks)} von {requested} Titeln unter der 8-neu/7-alt-Regel gefunden.")
-        raise ValueError(f"Nur {len(tracks)} von {requested} Titeln gefunden.")
-    identities = [identity(track) for track in tracks]
-    if len(set(identities)) != len(identities):
-        raise ValueError("Playlist enthaelt doppelte Musikidentitaeten.")
-    old = sum(previous_member(t, identity, previous) for t in tracks)
-    if previous and old > 7:
-        raise ValueError(f"Nur {requested-old} neue Titel gefunden; mindestens 8 erforderlich.")
-    return identities
+def check_song_list(tracks: Sequence[object], length: int, previous: Collection[str]) -> None:
+    """Letzte Kontrolle der fertigen Liste gegen die Regeln für neue Listen."""
+    songs = [song_key(track) for track in tracks]
+    if len(songs) != length or len(set(songs)) != length:
+        raise ValueError(f"Nur {len(set(songs))} von {length} verschiedenen Titeln gefunden.")
+    if previous:
+        check_new_songs(length, sum(song not in previous for song in songs))
 
 
-def record_generated_membership(path, identities, *, expected_previous=None):
-    """Persist only a successfully published generation, not an export/edit."""
-    target = Path(path)
-    if len(set(identities)) != len(identities):
-        raise ValueError("Ungueltige generierte Playlist-Mitgliedschaft.")
-    with file_lock(f"{target}.lock", timeout=_LOCK_TIMEOUT):
-        history = load_history(target)
-        if expected_previous is not None and history["last_set"] != list(expected_previous):
-            raise ValueError("Generierungshistorie wurde waehrend des Laufs geaendert.")
-        timestamp = time.time_ns()
-        history["last_set"] = list(identities)
-        for identity in identities:
-            history["last_exported"][identity] = timestamp
-        _atomic_write(target, history)
-        return history
-
-
-def direction_fits(first, second, mode):
-    import math
+def direction_fits(first, second, mode: str) -> bool:
+    """Warm-Up wird nie langsamer, Cool-Down nie schneller."""
     if math.isclose(first.bpm, second.bpm, abs_tol=1e-9):
         return True
     if mode == "Warm-Up":
@@ -171,6 +100,24 @@ def direction_fits(first, second, mode):
     if mode == "Cool-Down":
         return first.bpm >= second.bpm
     return True
+
+
+def song_pool(tracks: Sequence[object], *, anchored: bool = False) -> list[object]:
+    """Jeden Song einmal, bei Kopien zuerst die Datei mit nutzbarem Taktanker.
+
+    ``anchored`` lässt Titel ohne Taktanker weg; für sie gibt es keinen Übergang.
+    """
+    from .pair_candidates import _phrase_points_usable
+
+    songs: dict[str, object] = {}
+    for track in _eligible_unique(tracks):
+        usable = _phrase_points_usable(track)
+        if anchored and not usable:
+            continue
+        key = song_key(track)
+        if key not in songs or (usable and not _phrase_points_usable(songs[key])):
+            songs[key] = track
+    return list(songs.values())
 
 
 def _eligible_unique(tracks: Sequence[object]) -> list[object]:
@@ -185,24 +132,6 @@ def _eligible_unique(tracks: Sequence[object]) -> list[object]:
         seen.add(identity)
         result.append(track)
     return result
-
-
-def _selection_pool(tracks, length, identity):
-    """Apply the mandatory pair anchor gate before decoding candidate identities."""
-    pool = _eligible_unique(tracks)
-    if length <= 1 or not getattr(identity, "require_source", False):
-        return pool
-    from .pair_candidates import _phrase_points_usable
-
-    # Both endpoints of every transition need this same gate. A separate
-    # audio anchor or verified PSSI grid counts even without a verified grid label.
-    usable = [track for track in pool if _phrase_points_usable(track)]
-    if len(usable) < length:
-        raise ValueError(
-            f"Nur {len(usable)} von {len(pool)} Titeln mit nutzbarem Taktanker "
-            f"für {length} Plätze verfügbar."
-        )
-    return usable
 
 
 def retain_membership(source_tracks: Sequence[object], current_tracks: Sequence[object]) -> list[object]:
@@ -298,6 +227,28 @@ def record_successful_export(
         return history
 
 
+def load_last_songs(path: str | os.PathLike[str]) -> tuple[str, ...]:
+    """Songs der zuletzt erzeugten Liste mit fester Länge."""
+    try:
+        songs = json.loads(Path(path).read_text(encoding="utf-8"))["songs"]
+    except FileNotFoundError:
+        return ()
+    except (UnicodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise ValueError("Letzte Titelliste ist nicht lesbar") from exc
+    if not isinstance(songs, list) or not all(isinstance(song, str) and song for song in songs):
+        raise ValueError("Letzte Titelliste ist nicht lesbar")
+    return tuple(songs)
+
+
+def record_last_songs(path: str | os.PathLike[str], tracks: Sequence[object], *,
+                      keep: Collection[str] = ()) -> None:
+    """Merkt die Songs der aktuellen Liste; ``keep`` zählt weiter als bekannt."""
+    target = Path(path)
+    songs = dict.fromkeys((*(song_key(track) for track in tracks), *keep))
+    with file_lock(f"{target}.lock", timeout=_LOCK_TIMEOUT):
+        _atomic_write(target, {"version": 1, "songs": list(songs)})
+
+
 def transition_history_key(first, second):
     """Bindet ein gerichtetes Paar an die Musikrichtung beider Tracks."""
     return tuple((resolve_track_genre(track), _track_id(track)) for track in (first, second))
@@ -368,141 +319,87 @@ def select_tracks(
     *, rng: random.Random | random.SystemRandom | None = None,
     compatibility: Callable[[object, object], int] | None = None,
     transition_score: Callable[[object, object], int] | None = None,
-    identity=None, previous_generation=None, cancel_check=None,
+    previous: Collection[str] = (), cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[list[object], SelectionReport]:
-    """Waehlt ohne Zuruecklegen; die existierende Strategie sortiert danach."""
+    """Waehlt ohne Zuruecklegen; die existierende Strategie sortiert danach.
+
+    ``previous`` sind die Songs der letzten Liste (song_key). Höchstens die
+    Hälfte der neuen Liste darf daraus stammen.
+    """
     requested = validate_playlist_length(requested)
     if requested is None:
         return list(tracks), SelectionReport(
             requested=None, eligible=len(tracks), selected=len(tracks),
             avoided_previous_set=False,
         )
-    eligible = _selection_pool(tracks, requested, identity)
+    eligible = _eligible_unique(tracks)
     checked_history = validate_history(history if history is not None else empty_history())
     limit = min(requested, len(eligible))
-    previous_quota = novelty_previous(requested, checked_history if previous_generation is None else previous_generation)
-    strict = identity is not None or bool(previous_quota)
-    local_search_limited = False
-    identity = identity or MembershipIdentity()
-    if previous_quota and len(eligible) < requested:
-        raise ValueError(f"Nur {len(eligible)} geeignete Titel fuer 15 Plaetze.")
-    if limit >= len(eligible) and not strict:
+    known = [song_key(track) in previous for track in eligible]
+    if any(known):
+        check_new_songs(limit, known.count(False))
+    old_left = limit - required_new(limit) if any(known) else limit
+    if limit >= len(eligible):
         selected = list(eligible)
         avoided = False
     else:
         generator = rng or random.SystemRandom()
         identities = [_track_id(track) for track in eligible]
         weights = _weights(identities, checked_history)
-        remaining = list(zip(eligible, weights))
+        remaining = list(zip(eligible, weights, known))
         selected = []
-        previous = set(checked_history["last_set"])
+        # Die Hälfte-Regel schließt eine gleiche Auswahl bereits aus.
+        last_set = set() if previous else set(checked_history["last_set"])
         avoided = False
-        used_content = set()
-        old_count = 0
-        cached_scores = {}
-        cached_ranks = {}
         while remaining and len(selected) < limit:
-            if cancel_check and cancel_check():
-                raise InterruptedError()
+            if cancel_check is not None and cancel_check():
+                raise InterruptedError
             candidates = list(range(len(remaining)))
-            if (not previous_quota and transition_score is not None and len(previous) == limit
+            if old_left <= 0:
+                candidates = [i for i in candidates if not remaining[i][2]]
+                avoided = True
+            if (transition_score is not None and len(last_set) == limit
                     and len(selected) == limit - 1
-                    and all(_track_id(t) in previous for t in selected)):
-                alternatives = [i for i in candidates if _track_id(remaining[i][0]) not in previous]
-                if alternatives:
-                    candidates = alternatives
-                    avoided = True
+                    and all(_track_id(t) in last_set for t in selected)):
+                candidates = [i for i in candidates if _track_id(remaining[i][0]) not in last_set]
+                avoided = True
             if compatibility is not None and selected:
-                last_id = _track_id(selected[-1])
-                scores = []
-                for track, _ in remaining:
-                    if cancel_check and cancel_check():
-                        raise InterruptedError()
-                    key = last_id, _track_id(track)
-                    if key not in cached_scores:
-                        cached_scores[key] = compatibility(selected[-1], track)
-                    scores.append(cached_scores[key])
+                scores = {i: compatibility(selected[-1], remaining[i][0]) for i in candidates}
                 if transition_score is None:
-                    strongest = max(scores[i] for i in candidates)
+                    strongest = max(scores.values())
                     candidates = [i for i in candidates if scores[i] == strongest]
                 else:
-                    # Actual mix-window scoring reads local evidence.
+                    # Actual mix-window scoring reads local evidence. Bound
+                    # that work while admitting alternatives to an ideal key.
                     candidates.sort(key=lambda i: (scores[i], remaining[i][1]), reverse=True)
-                    # Compare every eligible local objective, not just the
-                    # first shortlist containing a positive score. Preserve
-                    # global compatibility as the secondary tie-breaker.
-                    # Keep all positive hard compatibility scores; inspect
-                    # later groups rather than terminating at the first positive
-                    # local score. For huge libraries, consider a deterministic
-                    # stratified sample plus a top-ranked block; remaining
-                    # tracks stay available to the verified repair search.
-                    positive = [i for i in candidates if scores[i] > 0]
-                    if positive:
-                        candidates = positive
-                    max_evaluations = 128
-                    if len(candidates) > max_evaluations:
-                        top = candidates[:64]
-                        tail = candidates[64:]
-                        sample = [tail[j * (len(tail)-1)//63] for j in range(64)]
-                        candidates = top + sample
-                        local_search_limited = True
-                    strongest = None
-                    winners = []
-                    started = time.monotonic()
-                    for i in candidates:
-                        if cancel_check and cancel_check():
-                            raise InterruptedError()
-                        key = last_id, _track_id(remaining[i][0])
-                        if key not in cached_ranks:
-                            if strongest is not None and time.monotonic() - started >= 3.:
-                                local_search_limited = True
-                                break
-                            cached_ranks[key] = transition_score(selected[-1], remaining[i][0])
-                        rank = (cached_ranks[key], scores[i])
-                        if strongest is None or rank > strongest:
-                            strongest, winners = rank, [i]
-                        elif rank == strongest:
-                            winners.append(i)
-                    candidates = winners
+                    fallback = candidates
+                    for start in range(0, len(candidates), 12):
+                        shortlist = candidates[start:start + 12]
+                        ranked = {i: (transition_score(selected[-1], remaining[i][0]), scores[i])
+                                  for i in shortlist}
+                        strongest = max(ranked.values())
+                        winners = [i for i in shortlist if ranked[i] == strongest]
+                        if start == 0:
+                            fallback = winners
+                        if strongest[0] > 0:
+                            candidates = winners
+                            break
+                    else:
+                        candidates = fallback
             index = generator.choices(
                 candidates, weights=[remaining[i][1] for i in candidates], k=1
             )[0]
-            track = remaining.pop(index)[0]
-            if strict:
-                try:
-                    key = identity(track)
-                    old = previous_member(track, identity, previous_quota)
-                except InterruptedError:
-                    raise
-                except (OSError, ValueError):
-                    # A missing/changed/unreadable audio identity cannot be
-                    # a new track. Continue to other candidates.
-                    continue
-                if key in used_content or (previous_quota and old and old_count >= 7):
-                    continue
-                used_content.add(key)
-                old_count += old
+            track, _, old = remaining.pop(index)
             selected.append(track)
-            cached_scores.clear()
-            cached_ranks.clear()
+            old_left -= old
         selected_ids = {_track_id(track) for track in selected}
-        if (not previous_quota and selected_ids == previous and previous
+        if (selected_ids == last_set and last_set
                 and len(eligible) > limit and limit > 0):
-            remaining_ids = {_track_id(track) for track, _ in remaining}
-            replacements = []
-            for track in eligible:
-                if _track_id(track) not in remaining_ids:
-                    continue
-                try:
-                    if not strict or identity(track) not in used_content:
-                        replacements.append(track)
-                except InterruptedError:
-                    raise
-                except (OSError, ValueError):
-                    continue
+            remaining_ids = {_track_id(track) for track, *_ in remaining}
+            replacements = [track for track in eligible if _track_id(track) in remaining_ids]
             replacement = min(
                 replacements,
-                key=lambda track: (checked_history["last_exported"].get(_track_id(track), 0), _track_id(track)), default=None,
+                key=lambda track: (checked_history["last_exported"].get(_track_id(track), 0), _track_id(track)),
             )
             replace_index = max(
                 range(len(selected)),
@@ -511,13 +408,9 @@ def select_tracks(
                     index,
                 ),
             )
-            if replacement is not None:
-                selected[replace_index] = replacement
-                avoided = True
-    if previous_quota:
-        validate_selected_membership(selected, requested, previous_quota, identity)
-        avoided = True
+            selected[replace_index] = replacement
+            avoided = True
     return selected, SelectionReport(
         requested=requested, eligible=len(eligible), selected=len(selected),
-        avoided_previous_set=avoided, local_search_limited=local_search_limited,
+        avoided_previous_set=avoided,
     )

@@ -10,6 +10,9 @@ from hpg_core.models import Track
 
 @pytest.mark.parametrize('mode', tuple(playlist.STRATEGIES))
 def test_audio_worker_keeps_full_library_and_finalizes_only_once(monkeypatch, mode):
+    from hpg_core import pair_candidates
+    monkeypatch.setattr('pathlib.Path.is_file', lambda path: True)
+    monkeypatch.setattr(pair_candidates, '_phrase_points_usable', lambda track: True)
     source = [Track(f'C:/library/{i}.wav', f'{i}.wav', bpm=126.) for i in range(80)]
     selected = source[-25:]
     calls = []
@@ -26,7 +29,7 @@ def test_audio_worker_keeps_full_library_and_finalizes_only_once(monkeypatch, mo
         calls.append('order')
         return tuple(tracks)
 
-    expected = object()
+    expected = SimpleNamespace(tracks=())
 
     def verify(library, count, *args, **kwargs):
         assert len(library) == 80 and count == 25

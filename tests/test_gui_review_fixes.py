@@ -61,6 +61,7 @@ def test_playlist_title_cannot_be_edited_by_keyboard(qtbot):
     qtbot.keyClick(table, Qt.Key.Key_F2)
 
     assert table.state() != table.State.EditingState
+    panel.hide()  # sonst malt Qt noch, waehrend das Fenster abgebaut wird
 
 
 def test_preview_seeks_on_keyboard_input_without_reseeking_on_player_update(

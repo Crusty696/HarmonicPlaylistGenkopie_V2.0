@@ -293,7 +293,7 @@ def test_audio_verified_repair_skips_a_missing_bridge(monkeypatch, tmp_path, tra
 
     class Executor:
         def submit(self, _render, arguments):
-            spec, destination = arguments
+            spec, destination, *_ = arguments
             paths = (Path(spec.track_a_path), Path(spec.track_b_path))
             submitted.append(tuple(path.stem for path in paths))
             future = Future()
@@ -348,6 +348,7 @@ def test_transition_card_publishes_only_after_accept(qtbot, monkeypatch, tmp_pat
     settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
     window = MainWindow(settings=settings)
     qtbot.addWidget(window)
+    window.library_panel.verify_audio_box.setChecked(False)  # Testtitel ohne Audiodatei
     original = make_set(*(tracks[name] for name in "ACB"))
     window.analyzed_raw_tracks = list(tracks.values())
     window._publiziere_generation_result(original)

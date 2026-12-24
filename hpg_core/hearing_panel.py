@@ -294,6 +294,7 @@ class HearingRatingDialog(QDialog):
         self._audio_worker = None
         self._source_check_worker = None
         self._pending_source_action = None
+        self._sequence_advance_pending = False
         self._render_generation = 0
         self._audio_buffer = None
         self._pending_render = False
@@ -442,9 +443,15 @@ class HearingRatingDialog(QDialog):
             self.best_button = active.best_button
 
     def _card_play(self, pair, clip, card_token=None):
-        if (self._source_check_worker is not None or pair != self.pair_index
-                or self._closing_result is not None
+        if (pair != self.pair_index or self._closing_result is not None
                 or card_token is not None and card_token != self._cards_generation):
+            return
+        if self._source_check_worker is not None:
+            self._discard_sequence_advance()
+            if clip == self.clip_index:
+                # Der Knopf ist waehrend der Pruefung aktiv: Er haelt Clip und Sequenz an.
+                self._sequence_playing = False
+                self.player.pause()
             return
         if clip != self.clip_index:
             self._sequence_playing = False
@@ -506,6 +513,7 @@ class HearingRatingDialog(QDialog):
         # Ein positives Ergebnis der laufenden Quellenprüfung darf eine
         # inzwischen nicht mehr beurteilbare Variante nicht nachträglich bewerten.
         self._pending_source_action = None
+        self._sequence_advance_pending = False
         self._sequence_playing = False
         self._current_render_ready = False
         self._rendered_clips.discard(self._clip_key())
@@ -576,6 +584,9 @@ class HearingRatingDialog(QDialog):
             for index in range(len(self._group()["clips"])):
                 self._rendered_clips.discard((self.pair_index, index))
             self._current_render_ready = False
+            # Ein Weiterspielen wuerde die Schutzmeldung ueberschreiben.
+            self._sequence_advance_pending = False
+            self._sequence_playing = False
             self._refresh_ratings()
             self.status_label.setText(
                 f"Originalquelle seit dem Rendern geändert; Bewertung verworfen: "
@@ -595,9 +606,11 @@ class HearingRatingDialog(QDialog):
         self._source_check_worker = None
         worker.deleteLater()
         if self._closing_result is not None:
-            super().done(self._closing_result)
-        else:
-            self._refresh_ratings()
+            self._finish_closing()
+            return
+        self._refresh_ratings()
+        if self._sequence_advance_pending:
+            self._advance_sequence()
 
     def _group_rendered(self):
         return all(
@@ -609,6 +622,7 @@ class HearingRatingDialog(QDialog):
 
     def _show_clip(self):
         self._render_generation += 1
+        self._sequence_advance_pending = False
         self._current_render_ready = False
         self._player_duration = 0
         release_player_source(self.player)
@@ -690,6 +704,7 @@ class HearingRatingDialog(QDialog):
             self.save(route, payload)
         except (OSError, ValueError, RuntimeError, csv.Error) as exc:
             self.status_label.setText(f"Nicht gespeichert: {exc}")
+            self._discard_sequence_advance()
             self._refresh_ratings()
             return False
         self.status_label.setText("Bewertung gespeichert.")
@@ -748,6 +763,7 @@ class HearingRatingDialog(QDialog):
 
     def _move_clip(self, step):
         if self._source_check_worker is not None:
+            self._discard_sequence_advance()
             return
         self._sequence_playing = False
         self.clip_index = (self.clip_index + step) % len(self._group()["clips"])
@@ -755,6 +771,7 @@ class HearingRatingDialog(QDialog):
 
     def _move_pair(self, step):
         if self._source_check_worker is not None:
+            self._discard_sequence_advance()
             return
         self._sequence_playing = False
         self.pair_index = (self.pair_index + step) % len(self.session["groups"])
@@ -776,6 +793,7 @@ class HearingRatingDialog(QDialog):
             self.player.play()
 
     def _play_sequence(self):
+        self._sequence_advance_pending = False
         self._sequence_playing = True
         if self._clip().get("audio_bytes") and self._audio_buffer is None:
             self._show_clip()
@@ -789,24 +807,39 @@ class HearingRatingDialog(QDialog):
 
     def _media_status(self, status):
         if status == QMediaPlayer.MediaStatus.EndOfMedia and self._sequence_playing:
-            if self.clip_index + 1 < len(self._group()["clips"]):
-                self.clip_index += 1
-                self._show_clip()
-                if self._clip().get("spec") and not self._clip().get("audio_bytes"):
-                    self._start_render()
-                else:
-                    self.player.play()
-            else:
+            if self.clip_index + 1 >= len(self._group()["clips"]):
                 self._sequence_playing = False
                 self.status_label.setText("Sequenz vollständig abgespielt.")
+            elif self._source_check_worker is not None:
+                # Ein Wechsel jetzt wuerde die noch ungespeicherte Note verwerfen.
+                self._sequence_advance_pending = True
+            else:
+                self._advance_sequence()
+
+    def _advance_sequence(self):
+        self.clip_index += 1
+        self._show_clip()
+        if self._clip().get("spec") and not self._clip().get("audio_bytes"):
+            self._start_render()
+        else:
+            self.player.play()
+
+    def _discard_sequence_advance(self):
+        """Beendet die Sequenz, falls ihr Wechsel auf die Quellenprüfung wartet."""
+        if self._sequence_advance_pending:
+            self._sequence_advance_pending = False
+            self._sequence_playing = False
 
     def _stop_player(self, _result=None):
         self._render_generation += 1
+        self._sequence_advance_pending = False
         self._sequence_playing = False
         release_player_source(self.player)
         self._release_audio_buffer()
 
     def _start_render(self):
+        if self._closing_result is not None:
+            return
         if self._audio_worker is not None:
             self._audio_worker.request_cancel()
             self._pending_render = True
@@ -869,7 +902,7 @@ class HearingRatingDialog(QDialog):
         self._audio_worker = None
         worker.deleteLater()
         if self._closing_result is not None:
-            super().done(self._closing_result)
+            self._finish_closing()
         elif self._pending_render:
             self._pending_render = False
             self._start_render()
@@ -877,21 +910,24 @@ class HearingRatingDialog(QDialog):
     def done(self, result):
         self._current_render_ready = False
         self._rendered_clips.clear()
-        if self._source_check_worker is not None:
-            self._closing_result = result
-            self._pending_source_action = None
-            self._stop_player()
-            self._source_check_worker.requestInterruption()
-            self.status_label.setText("Beende Quellenprüfung …")
+        if self._source_check_worker is None and self._audio_worker is None:
+            super().done(result)
             return
+        self._closing_result = result
+        self._pending_source_action = None
+        self._pending_render = False
+        self._stop_player()
         if self._audio_worker is not None:
-            self._closing_result = result
-            self._pending_render = False
-            self._stop_player()
             self._audio_worker.request_cancel()
             self.status_label.setText("Beende eigenen Renderprozess …")
-            return
-        super().done(result)
+        if self._source_check_worker is not None:
+            self._source_check_worker.requestInterruption()
+            self.status_label.setText("Beende Quellenprüfung …")
+
+    def _finish_closing(self):
+        """Nach jedem Threadende: erst der letzte beendete Worker schließt."""
+        if self._source_check_worker is None and self._audio_worker is None:
+            super().done(self._closing_result)
 
     def closeEvent(self, event):
         if (self._audio_worker is not None

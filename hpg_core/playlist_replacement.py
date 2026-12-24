@@ -7,10 +7,9 @@ import time
 from . import verified_playlist as verified
 from .candidate_path import _candidate_link_consistent, _check_cancel, _incoming_end
 from .genres import resolve_track_genre
-from .pair_candidates import _phrase_points_usable
 from .playlist import _build_generation_result, _rank_fixed_boundaries, calculate_compatibility
 from .playlist_results import TrackOccurrence
-from .playlist_selection import MembershipIdentity, _eligible_unique, direction_fits
+from .playlist_selection import direction_fits, song_key, song_pool
 from .theme import MIN_PASSEND_PERCENT
 
 
@@ -31,28 +30,21 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
             raise ValueError("Zeitlimit beim Austausch erreicht. Das bisherige Set bleibt erhalten.")
         return False
 
-    original = {t.track_id for t in base.tracks}
     if library is None:
         from .replacement_library import load_replacement_library
         library = load_replacement_library(base, stop)
+    old = tuple(song_key(t) for t in base.tracks)
+    # Bisherige und schon einmal ausgetauschte Songs kommen nicht zurück.
+    forbidden = set(old).union(excluded)
     genres = {resolve_track_genre(t) for t in base.tracks}
     ordinal = max(o.ordinal for o in base.occurrences) + 1
     extras = [TrackOccurrence(base.run_id, ordinal + i, t)
-              for i, t in enumerate(_eligible_unique(library))
-              if t.track_id not in original and resolve_track_genre(t) in genres
-              and _phrase_points_usable(t) and Path(t.filePath).is_file()]
+              for i, t in enumerate(song_pool(
+                  [t for t in library if Path(t.filePath).is_file()], anchored=True))
+              if song_key(t) not in forbidden and resolve_track_genre(t) in genres]
     if len(extras) < len(slots):
         raise ValueError(f"Nur {len(extras)} weitere Titel mit Taktanker für {len(slots)} Plätze. "
                          "Das bisherige Set bleibt erhalten.")
-    identity = MembershipIdentity(require_source=True, cancel_check=stop)
-    def pcm(track):
-        key = identity(track)
-        if not key.startswith("pcm-sha256:"):
-            raise ValueError("Audioidentität nicht sicher prüfbar: " + track.fileName)
-        return key
-
-    old = tuple(pcm(t) for t in base.tracks)
-    forbidden = set(old).union(excluded)
     changed = {i for i in range(n-1) if i in slots or i+1 in slots}
     context = base.scoring_context_dict()
     choices = base.candidate_choice_snapshot_dict()
@@ -89,7 +81,7 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
             return (-min(scores, default=0), -sum(scores), item.ordinal)
         return sorted(extras, key=priority)
 
-    def search(used):
+    def search():
         nonlocal states
         _check_cancel(stop)
         pos = len(path)
@@ -140,22 +132,9 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
                         _candidate_link_consistent(c, out, track, path[-1].track.bpm) for out in exits)]
                 if not candidates:
                     continue
-            if pos in slots:
-                try:
-                    key = pcm(track)
-                except InterruptedError:
-                    raise
-                except (OSError, ValueError):
-                    continue
-                if key in forbidden or key in used:
-                    continue
-            else:
-                key = old[pos]
-                if key in used:
-                    continue
             if not pos:
                 path.append(item)
-                result = search(used | {key})
+                result = search()
                 if result is not None:
                     return result
                 path.pop()
@@ -196,7 +175,7 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
                 selected.append(candidate)
                 maps.append(lookup[0])
                 evidence.append(checked[edge_key])
-                result = search(used | {key})
+                result = search()
                 if result is not None:
                     return result
                 covered.append((candidate.t_in, end))
@@ -209,11 +188,9 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
     with TemporaryDirectory(prefix="hpg-replace-") as folder, verified._render_session(True, stop) as renderer:
         render = verified._skip_dead_deck_a_windows(renderer)
         clip = Path(folder)/"transition.wav"
-        result = search(set())
+        result = search()
     if result is None:
         raise ValueError("Kein passender Austausch mit sicheren Anschlüssen gefunden. Das bisherige Set bleibt erhalten.")
     proofs = [entry[1] for entry in evidence]
-    for track in (*base.tracks, *result.tracks):
-        identity.assert_unchanged(track)
     verified._assert_current_observations(result, proofs)
     return result, proofs, {old[i] for i in slots}

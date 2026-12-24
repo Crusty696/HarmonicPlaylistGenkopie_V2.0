@@ -6,8 +6,13 @@ from types import SimpleNamespace
 import pytest
 
 from hpg_core.playlist_selection import (
+    check_song_list,
     empty_history,
     load_history,
+    load_last_songs,
+    record_last_songs,
+    song_key,
+    song_pool,
     retain_membership,
     record_successful_export,
     select_tracks,
@@ -186,74 +191,86 @@ def test_history_schema_rejects_duplicate_last_set_identity():
             "last_set": ["a", "a"],
         })
 
-def test_exact_15_to_15_hard_novelty_and_other_lengths():
-    from hpg_core.playlist_selection import MembershipIdentity
-    pool = [_track(str(i)) for i in range(23)]
-    history = empty_history()
-    history["last_set"] = [_identity(t) for t in pool[:15]]
+
+def _song(name, *, artist="Artist", suffix="mp3", bpm=126.0, **extra):
+    return SimpleNamespace(filePath=f"C:/music/{name}.{suffix}", fileName=f"{name}.{suffix}",
+                           artist=artist, title=name, bpm=bpm, **extra)
+
+
+@pytest.mark.parametrize("length, new", [(1, 1), (2, 1), (8, 4), (15, 8), (30, 15), (31, 16)])
+def test_half_of_every_new_list_is_new(length, new):
+    pool = [_song(str(i)) for i in range(80)]
+    previous = {song_key(track) for track in pool[:40]}
     for seed in range(5):
-        chosen, _ = select_tracks(pool, 15, history, rng=random.Random(seed),
-                                  compatibility=lambda a,b: 100, transition_score=lambda a,b: 80)
-        assert len(chosen) == 15
-        assert len({_identity(t) for t in chosen} - set(history["last_set"])) >= 8
-    with pytest.raises(ValueError):
-        select_tracks(pool[:22], 15, history, rng=random.Random(1))
-    # No new 50-percent rule for 14 or when the previous size differs.
-    chosen, _ = select_tracks(pool[:14], 14, history, identity=MembershipIdentity())
-    assert len(chosen) == 14
-    prior = empty_history()
-    prior["last_set"] = [_identity(t) for t in pool[:14]]
-    chosen, _ = select_tracks(pool[:15], 15, prior)
-    assert len(chosen) == 15
+        selected, _ = select_tracks(pool, length, rng=random.Random(seed), previous=previous)
+        songs = {song_key(track) for track in selected}
+        assert len(songs) == length
+        assert len(songs - previous) >= new
 
 
-def test_audio_content_duplicate_not_counted_as_new(tmp_path):
-    from hpg_core.playlist_selection import MembershipIdentity, record_generated_membership
-    pool = []
-    for i in range(23):
-        source = tmp_path / f"{i}.wav"
-        source.write_bytes(f"distinct-{i}".encode())
-        pool.append(SimpleNamespace(filePath=str(source), bpm=138.0))
-    clone = tmp_path / "renamed.wav"
-    clone.write_bytes((tmp_path / "0.wav").read_bytes())
-    alias = SimpleNamespace(filePath=str(clone), bpm=138.0)
-    identify = MembershipIdentity()
-    previous = [identify(t) for t in pool[:15]]
-    history_file = tmp_path / "generated.json"
-    record_generated_membership(history_file, previous)
-    history = load_history(history_file)
-    selected, _ = select_tracks([alias, *pool], 15, empty_history(),
-                                 identity=identify, previous_generation=history,
-                                 rng=random.Random(7))
-    assert len({identify(t) for t in selected}) == 15
-    assert len({identify(t) for t in selected} - set(previous)) >= 8
-    assert identify(alias) == identify(pool[0])
+@pytest.mark.parametrize("before, after, new", [(30, 15, 8), (15, 30, 15), (15, 14, 7)])
+def test_rule_counts_on_the_new_list_when_lengths_differ(before, after, new):
+    pool = [_song(str(i)) for i in range(60)]
+    first, _ = select_tracks(pool, before, rng=random.Random(1))
+    previous = {song_key(track) for track in first}
+    # Die Wertung bevorzugt alte Titel; die Regel gilt trotzdem.
+    second, _ = select_tracks(
+        pool, after, rng=random.Random(2), previous=previous,
+        compatibility=lambda a, b: 100 if song_key(b) in previous else 80)
+    assert len({song_key(track) for track in second} - previous) >= new
 
 
-def test_selection_compares_later_local_candidate_even_if_first_group_positive():
-    pool = [_track("seed"), *[_track(str(i)) for i in range(13)]]
-    class First:
-        def choices(self, population, weights, k):
-            return [population[0]]
-    selected, _ = select_tracks(pool, 2, rng=First(), compatibility=lambda a,b: 100,
-                                 transition_score=lambda a,b: 98 if b is pool[-1] else 86)
-    assert selected == [pool[0], pool[-1]]
+def test_too_few_new_songs_are_reported_with_numbers():
+    pool = [_song(str(i)) for i in range(22)]
+    previous = {song_key(track) for track in pool[:15]}
+    with pytest.raises(ValueError, match="mindestens 8.*Es gibt 7, es fehlen 1.*höchstens 14"):
+        select_tracks(pool, 15, previous=previous)
+    assert len(select_tracks(pool, 14, previous=previous)[0]) == 14
 
-def test_exact_decoded_pcm_identity_independent_of_lossless_container(tmp_path):
-    import numpy as np
-    import soundfile as sf
-    from hpg_core.playlist_selection import MembershipIdentity
-    audio = np.arange(1024, dtype=np.int16)
-    wave = tmp_path / "original.wav"
-    flac = tmp_path / "copy.flac"
-    different = tmp_path / "different.wav"
-    sf.write(wave, audio, 44100, subtype="PCM_16")
-    sf.write(flac, audio, 44100, subtype="PCM_16")
-    sf.write(different, audio+1, 44100, subtype="PCM_16")
-    identity = MembershipIdentity(require_source=True)
-    def track(path):
-        return SimpleNamespace(filePath=str(path), bpm=120)
-    assert identity(track(wave)) == identity(track(flac))
-    assert identity(track(wave)) != identity(track(different))
-    with pytest.raises(ValueError,match="fehlt"):
-        identity(track(tmp_path/"missing.wav"))
+
+def test_same_song_in_another_file_is_not_new(monkeypatch):
+    from hpg_core import pair_candidates
+    monkeypatch.setattr(pair_candidates, "_phrase_points_usable", lambda track: True)
+    original = _song("Track (Original Mix)", artist="Some One")
+    copy = _song("track - original mix", artist="SOME  ONE", suffix="aiff")
+    remix = _song("Track (Night Remix)", artist="Some One")
+    assert song_key(original) == song_key(copy) != song_key(remix)
+    assert song_pool([original, copy, remix]) == [original, remix]
+    with pytest.raises(ValueError, match="Zu wenig neue Titel"):
+        select_tracks([copy], 1, previous={song_key(original)})
+
+
+@pytest.mark.parametrize("artist, title", [("", "x"), ("Unknown Artist", "x"), ("x", ""), ("x", None)])
+def test_missing_names_fall_back_to_the_file(artist, title):
+    tracks = [SimpleNamespace(filePath=f"C:/music/{i}.mp3", artist=artist, title=title) for i in range(2)]
+    assert song_key(tracks[0]) != song_key(tracks[1])
+
+
+def test_copy_with_usable_downbeat_wins(monkeypatch):
+    from hpg_core import pair_candidates
+    monkeypatch.setattr(pair_candidates, "_phrase_points_usable", lambda track: track.anchor)
+    plain, anchored, lost = (_song("a", anchor=False), _song("a", suffix="aiff", anchor=True),
+                             _song("b", anchor=False))
+    assert song_pool([plain, anchored, lost]) == [anchored, lost]
+    assert song_pool([plain, anchored, lost], anchored=True) == [anchored]
+
+
+def test_final_check_rejects_double_songs_and_too_many_old_ones():
+    pool = [_song(str(i)) for i in range(4)]
+    check_song_list(pool, 4, {song_key(track) for track in pool[:2]})
+    with pytest.raises(ValueError, match="Zu wenig neue Titel"):
+        check_song_list(pool, 4, {song_key(track) for track in pool[:3]})
+    with pytest.raises(ValueError, match="Nur 1 von 2 verschiedenen"):
+        check_song_list([pool[0], _song("0", suffix="aiff")], 2, ())
+
+
+def test_last_songs_survive_a_restart_and_reject_garbage(tmp_path):
+    path = tmp_path / "last.json"
+    assert load_last_songs(path) == ()
+    tracks = [_song("a"), _song("b")]
+    record_last_songs(path, tracks)
+    assert load_last_songs(path) == tuple(song_key(track) for track in tracks)
+    for text in ("{", "[]", '{"songs": [1]}', '{"version": 1}'):
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(ValueError, match="nicht lesbar"):
+            load_last_songs(path)

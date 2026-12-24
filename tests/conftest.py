@@ -41,6 +41,12 @@ os.environ["HPG_PLAYLIST_HISTORY_FILE"] = os.path.join(
 os.environ["HPG_MODEL_STORE_DIR"] = "off"
 
 from hpg_core.caching import CACHE_VERSION
+from hpg_core import logging_config
+
+# Fehlerbericht und App-Log der Tests gehoeren nicht in das echte logs/ des
+# Nutzers: error_report.json behaelt nur 200 Eintraege, Testfehler verdraengten echte.
+logging_config.LOG_DIR = logging_config.Path(_TEST_CACHE_DIR) / "logs"
+logging_config.LOG_FILE = logging_config.LOG_DIR / "hpg.log"
 
 _PRODUCTION_CACHE = os.path.join(
   os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),

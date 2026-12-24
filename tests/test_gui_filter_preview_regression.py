@@ -81,5 +81,6 @@ def test_unchanged_render_keeps_panel_and_resumes_queue():
     window._publiziere_generation_result.assert_not_called()
     assert window.mix_tips_panel is panel
     panel._show_ram_preview.assert_called_once_with(
-        1, selected.audio, [], 1., selected.spec, source_signature=signature)
+        1, selected.audio, [], 1., selected.spec, source_signature=signature,
+        diagnostic_summary=None)
     assert panel._request_preview.call_args_list == [call(2), call(3)]
