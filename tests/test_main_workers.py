@@ -1749,6 +1749,7 @@ def test_result_candidate_choice_nutzt_key_snapshot_und_einen_rebuild(
     from_occurrence_id=occurrence_a.occurrence_id,
     to_occurrence_id=occurrence_b.occurrence_id,
     snapshots=(candidate,),
+    selected=None,
   )
   directed_key = main.candidate_choices.schluessel("C:/a.wav", "C:/b.wav")
   untouched_key = main.candidate_choices.schluessel("C:/x.wav", "C:/y.wav")
@@ -1758,12 +1759,16 @@ def test_result_candidate_choice_nutzt_key_snapshot_und_einen_rebuild(
   }
   old_result = SimpleNamespace(
     boundaries=(boundary,), occurrences=(occurrence_a, occurrence_b),
+    path_stats=SimpleNamespace(planned=1),
     candidate_choice_snapshot_dict=lambda: {
       item_key: dict(item_value)
       for item_key, item_value in old_snapshot.items()
     },
   )
-  new_result = object()
+  plan = SimpleNamespace(mix_out_a=5.0, mix_in_b=2.5)
+  new_result = SimpleNamespace(path_stats=SimpleNamespace(planned=1), boundaries=[
+    SimpleNamespace(selected=candidate, recommendation=SimpleNamespace(plan=plan))
+  ])
   window.current_generation_result = old_result
   merke = Mock()
   monkeypatch.setattr(main.candidate_choices, "hole", lambda *_args: None)
@@ -1801,6 +1806,7 @@ def test_result_candidate_choice_nutzt_key_snapshot_und_einen_rebuild(
     untouched_key: {"t_out": 9.0, "marker": "unberuehrt"},
   }
   assert "external-live-key" not in rebuilt_snapshot
+  assert rebuild_args.kwargs["fixed_candidate"] == (0, candidate)
   live_snapshot.assert_not_called()
   publish.assert_called_once_with(new_result)
 
@@ -1810,6 +1816,14 @@ def test_result_candidate_choice_nutzt_key_snapshot_und_einen_rebuild(
   restore = Mock()
   monkeypatch.setattr(main.candidate_choices, "stelle_wieder_her", restore)
 
+  window._on_candidate_chosen(0, list(key))
+
+  assert merke.call_count == 1
+  restore.assert_not_called()
+  assert "Rebuild fehlgeschlagen" in window.status_bar.status_label.text()
+  rebuild.side_effect = None
+  publish.side_effect = RuntimeError("Publikation fehlgeschlagen")
+  monkeypatch.setattr(main, "get_error_reporter", Mock())
   window._on_candidate_chosen(0, list(key))
 
   restore.assert_called_once_with(rollback_state)
@@ -5281,7 +5295,7 @@ def test_export_checks_final_path_after_adding_suffix(qtbot, tmp_path, monkeypat
   assert str(path) in question.call_args.args[2]
   assert question.call_args.args[-1] == buttons.No
   if agree:
-    export.assert_called_once_with(str(path))
+    export.assert_called_once_with(str(path), window._export_snapshot())
   else:
     export.assert_not_called()
   assert path.read_text(encoding="utf8") == "vorhanden"
@@ -5315,7 +5329,7 @@ def test_declined_sidecar_keeps_set_and_export_history(qtbot, tmp_path, monkeypa
   history = Mock(return_value="")
   monkeypatch.setattr(window, "_record_successful_playlist_export", history)
   window._export_m3u8(str(tmp_path / "set.m3u8"))
-  history.assert_called_once_with(report)
+  history.assert_called_once_with(report, window.playlist)
   assert "beibehalten" in warning.call_args.args[2]
   assert target.read_text(encoding="utf8") == "original"
 

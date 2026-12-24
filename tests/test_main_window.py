@@ -545,6 +545,8 @@ class _FakePlaylistWorker:
 
 
 def test_failed_ranking_refresh_does_not_claim_success(qtbot, monkeypatch):
+    from unittest.mock import Mock
+    monkeypatch.setattr(main, "get_error_reporter", Mock())
     window = _window(qtbot, monkeypatch)
     worker = _FakePlaylistWorker([])
     window.playlist_worker = worker

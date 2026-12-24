@@ -114,7 +114,7 @@ Spec Abschnitt 3; Erhaltene Anforderungen: `docs/PROJECT_KNOWLEDGE.md`.
   gewichtet, Holdout nach Tracks (`HOLDOUT_ANTEIL` 0.30 der Tracks, ~51 % der
   Clips), AUC/Trefferquote vs. Zufallsbasis; `uebernahme_erlaubt` entscheidet:
   ja -> `hpg_core/data/candidate_preferences.json`, nein ->
-  `<Satz>/candidate_preferences_entwurf.json` + Grund.
+  `<Satzname>_fit/candidate_preferences_entwurf.json` neben dem Satz + Grund.
 - `hpg_core/candidate_preferences.py`: Lader (mitgeliefert + Override
   `%LOCALAPPDATA%\HPG\candidate_preferences.json` / `HPG_CANDIDATE_PREFERENCES_FILE`);
   `pair_candidates.score_pair` nimmt die Praeferenz-Gewichte, wenn kein

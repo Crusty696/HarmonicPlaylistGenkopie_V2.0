@@ -4099,6 +4099,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self._hearing_worker = None
         self._collection_dialog = None
         self._collection_training_request = None
+        self._collection_exports = []
         self._hearing_pending_cohort = None
         self._hearing_action = None
         self._hearing_pending_rating = None
@@ -4626,7 +4627,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
 
     def _start_hearing_worker(self, worker, action):
         if (self._close_pending or self._hearing_worker is not None
-                or action in {"cohort", "prepare"} and self._run_is_active()):
+                or action in {"cohort", "prepare", "apply"} and self._run_is_active()):
             return False
         self._hearing_worker = worker
         self._hearing_action = action
@@ -4646,17 +4647,26 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         ):
             button.setEnabled(False)
         panel.hearing_cancel_button.setEnabled(callable(getattr(worker, "request_cancel", None)))
-        worker.status_update.connect(
-            lambda message, source=worker: self._hearing_status(message, source)
-        )
-        worker.completed.connect(
-            lambda result, source=worker, kind=action:
-            self._hearing_completed(result, kind, source)
-        )
-        worker.finished.connect(
-            lambda source=worker: self._cleanup_hearing_worker(source)
-        )
-        worker.start()
+        try:
+            worker.status_update.connect(
+                lambda message, source=worker: self._hearing_status(message, source)
+            )
+            worker.completed.connect(
+                lambda result, source=worker, kind=action:
+                self._hearing_completed(result, kind, source)
+            )
+            worker.finished.connect(
+                lambda source=worker: self._cleanup_hearing_worker(source)
+            )
+            worker.start()
+        except Exception as exc:
+            # Ohne Start kommt nie ein finished: Der Worker darf die App nicht sperren.
+            logger.exception("Hörtest-Vorgang %s nicht gestartet", action)
+            self._hearing_worker = None
+            self._hearing_action = None
+            self._update_hearing_buttons()
+            panel.hearing_status.setText(f"Vorgang nicht gestartet: {exc}")
+            return False
         return True
 
     def _hearing_status(self, message, source_worker=None):
@@ -4779,10 +4789,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
     def _hearing_ratings_complete(self):
         ratings = os.path.join(self._hearing_set_path, "bewertung.csv")
         try:
-            from tools.hoertest_server import (
-                BEWERTUNG_DREINOTEN_SPALTEN,
-                BEWERTUNG_KANDIDATEN_SPALTEN,
-            )
+            from hpg_core.hearing_ratings import rating_mode
             from tools.rate_transitions import (
                 validiere_vollstaendige_dreinotenbewertung,
                 validiere_vollstaendige_kandidatenbewertung,
@@ -4792,10 +4799,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 reader = csv.DictReader(handle)
                 schema = tuple(reader.fieldnames or ())
                 rows = list(reader)
-            if not rows or schema not in (
-                BEWERTUNG_KANDIDATEN_SPALTEN,
-                BEWERTUNG_DREINOTEN_SPALTEN,
-            ):
+            mode = rating_mode(schema)
+            if not rows or mode not in ("kandidaten", "dreinoten"):
                 return False
             if any(
                 None in row
@@ -4805,7 +4810,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 for row in rows
             ):
                 return False
-            if schema == BEWERTUNG_DREINOTEN_SPALTEN:
+            if mode == "dreinoten":
                 validiere_vollstaendige_dreinotenbewertung(rows)
             else:
                 validiere_vollstaendige_kandidatenbewertung(rows)
@@ -5450,7 +5455,11 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         finally:
             self._hearing_native_active = False
             self._update_hearing_buttons()
-        if accepted and self._hearing_selection_allowed() and not self._run_is_active():
+        if accepted and self._run_is_active():
+            self.analytics_panel.hearing_status.setText(
+                "Gewichte nicht übernommen: ein anderer Vorgang läuft."
+            )
+        elif accepted and self._hearing_selection_allowed():
             if dreinoten_pilot:
                 answer = QMessageBox.question(
                     self, "Dreinoten-Pilot übernehmen",
@@ -5465,10 +5474,22 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                         "Dreinoten-Fitbericht geschlossen; keine Präferenzen geändert."
                     )
                     return
+            if self._hearing_worker is not None or self._run_is_active():
+                self.analytics_panel.hearing_status.setText(
+                    "Gewichte nicht übernommen: ein anderer Vorgang läuft."
+                )
+                return
             self._start_hearing_worker(HearingApplyWorker(proposal, self), "apply")
 
     def _refresh_hearing_ranking(self):
-        if self._close_pending or not self.analyzed_raw_tracks or self._run_is_active():
+        if self._close_pending or not self.analyzed_raw_tracks:
+            return
+        if self._run_is_active():
+            # Neue Läufe sind während der Übernahme gesperrt, eine Hörvorschau nicht.
+            self.analytics_panel.hearing_status.setText(
+                "Gewichte gespeichert. Die sichtbare Playlist nutzt noch die alten Gewichte; "
+                "nach dem laufenden Vorgang mit Ctrl+R neu sortieren."
+            )
             return
         try:
             from hpg_core import candidate_preferences
@@ -5799,9 +5820,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         return (
             self.run_state in ACTIVE_RUN_STATES
             or worker_alive or ai_alive or playlist_alive or render_alive
+            or bool(self._collection_exports)
             or self._verified_edit_worker is not None
             or (include_hearing and self._hearing_worker is not None
-                and self._hearing_action in {"cohort", "prepare"})
+                and self._hearing_action in {"cohort", "prepare", "apply"})
         )
 
     def _try_finish_cancelled_run(self) -> bool:
@@ -5878,6 +5900,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
 
     def _finish_run(self, state: RunState, status: str) -> None:
         """Stellt die UI in jedem terminalen Pfad deterministisch wieder her."""
+        if state in (RunState.ERROR, RunState.CANCELLED):
+            status += self._flush_collection_exports()
         if self._hearing_refresh_worker is not None:
             self._hearing_refresh_worker = None
             self.analytics_panel.hearing_status.setText(
@@ -6488,8 +6512,14 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             if (self._run_settings or {}).get("collection_set_length"):
                 try:
                     self._save_collection_set(neues_result)
-                except (OSError, ValueError, RuntimeError) as exc:
+                except Exception as exc:
                     self._finish_run(RunState.ERROR, f"Set-Export fehlgeschlagen: {exc}")
+
+    def _flush_collection_exports(self):
+        exports, self._collection_exports = self._collection_exports, []
+        warnings = [self._record_successful_playlist_export(report, tracks)
+                    for report, tracks in exports]
+        return "".join(f" {warning}" for warning in warnings if warning)
 
     def _save_collection_set(self, result):
         length = self._run_settings["collection_set_length"]
@@ -6497,20 +6527,33 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             raise ValueError("Audiogeprüfte Sammlungsliste unvollständig")
         folder = Path.home() / "Music" / "HPG Gesamtsammlung"
         folder.mkdir(parents=True, exist_ok=True)
-        name = f"{result.mode} - {length} Tracks"
-        report = M3U8Exporter().export(list(result.tracks), str(folder / (name + ".m3u8")), name)
+        pictures = Path.home() / "Pictures" / "HPG Gesamtsammlung"
+        pictures.mkdir(parents=True, exist_ok=True)
+        number = 1
+        while True:
+            suffix = "" if number == 1 else f" ({number})"
+            name = f"{result.mode} - {length} Tracks{suffix}"
+            image_prefix = f"{result.mode}-{length}{suffix}"
+            if not (os.path.lexists(folder / (name + ".m3u8"))
+                    or os.path.lexists(folder / (name + ".hpgset"))
+                    or any(os.path.lexists(pictures / f"{image_prefix}-{i:03}.png")
+                           for i in range(1, length + 1))):
+                break
+            number += 1
+        tracks = list(result.tracks)
+        report = M3U8Exporter().export(tracks, str(folder / (name + ".m3u8")), name)
         if report.status != "success":
             raise OSError("Playlist konnte nicht vollständig geschrieben werden")
+        # Folgesets laden die Rotationshistorie erneut. Erst am Kettenende buchen.
+        self._collection_exports.append((report, tracks))
         from hpg_core.saved_set import save_result
         save_result(folder / (name + ".hpgset"), result)
         self.content_stack.setCurrentWidget(self.playlist_panel)
-        pictures = Path.home() / "Pictures" / "HPG Gesamtsammlung"
-        pictures.mkdir(parents=True, exist_ok=True)
         table = self.playlist_panel.table
         row = 0
         while row < length:
             table.scrollToItem(table.item(row, 1), QAbstractItemView.ScrollHint.PositionAtTop)
-            if not self.grab().save(str(pictures / f"{result.mode}-{length}-{row+1:03}.png")):
+            if not self.grab().save(str(pictures / f"{image_prefix}-{row+1:03}.png")):
                 raise OSError("Screenshot konnte nicht gespeichert werden")
             last = table.rowAt(table.viewport().height()-1)
             if last < 0 or last == length-1:
@@ -6520,10 +6563,19 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         following = {15: 30, 30: 100}.get(length)
         if following:
             self._run_settings.update(playlist_length=following, collection_set_length=following)
-            QTimer.singleShot(0, lambda: self.on_ai_worker_finished(ai_completed=False))
+
+            def continue_collection():
+                if not self._close_pending and self._collection_exports:
+                    try:
+                        self.on_ai_worker_finished(ai_completed=False)
+                    except Exception as exc:
+                        self._finish_run(RunState.ERROR, f"Folgeset konnte nicht starten: {exc}")
+
+            QTimer.singleShot(0, continue_collection)
         else:
             self._run_settings.pop("collection_set_length")
-            self.status_bar.set_status("Drei Sets gespeichert: 142 audiogeprüfte Übergänge.")
+            self.status_bar.set_status("Drei Sets gespeichert: 142 audiogeprüfte Übergänge."
+                                       + self._flush_collection_exports())
 
     def _cleanup_playlist_worker(self, source_worker=None):
         worker = source_worker or self.playlist_worker
@@ -6990,8 +7042,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         choice_snapshot[candidate_choices.schluessel(pfad_a, pfad_b)] = {
             **choice, "version": candidate_choices._AUDIT_VERSION,
         }
+        self.mix_tips_panel.restore_candidate_selection(index, boundary.selected)
         if self.library_panel.verify_audio_box.isChecked():
-            self.mix_tips_panel.restore_candidate_selection(index, boundary.selected)
             self._start_verified_playlist_edit(
                 altes_result, ordered_ids, choice_snapshot,
                 lambda result: self._commit_result_candidate_choice(
@@ -7004,15 +7056,34 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             index, kandidat.rang, pfad_a, pfad_b, choice,
             lambda: rebuild_result_for_order(
                 altes_result, ordered_ids, choice_snapshot=choice_snapshot,
+                fixed_candidate=(index, kandidat),
             ),
         )
         self.status_bar.set_status(status)
 
     def _commit_result_candidate_choice(self, index, rank, pfad_a, pfad_b, choice, build):
+        try:
+            result = build()
+            boundary = result.boundaries[index]
+            selected = boundary.selected
+            plan = boundary.recommendation.plan
+            times = (choice["t_out"], choice["t_in"])
+            if (selected is None or plan is None
+                    or result.path_stats.planned < self.current_generation_result.path_stats.planned
+                    or (plan.mix_out_a, plan.mix_in_b) != times
+                    or (selected.t_out, selected.t_in) != times
+                    or selected.blend_bars != choice["blend_bars"]):
+                return ("Wahl nicht übernommen. Die gewünschten Mixzeiten oder die "
+                        "Taktlänge passen nicht in die Übergangskette.")
+        except Exception as exc:
+            get_error_reporter().log_error(
+                "candidate_choice", str(exc), {"from": pfad_a, "to": pfad_b}
+            )
+            return f"Wahl nicht übernommen. Übergangsplan konnte nicht erstellt werden: {exc}"
         status = self._persist_candidate_choice(
             pfad_a, pfad_b,
             lambda: candidate_choices.merke(pfad_a, pfad_b, **choice),
-            lambda: self._publiziere_generation_result(build()),
+            lambda: self._publiziere_generation_result(result),
         )
         if status is not None:
             return status
@@ -7176,6 +7247,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             )
             return
 
+        snapshot = self._export_snapshot()
         file_path, selected_filter = QFileDialog.getSaveFileName(
             self,
             "Playlist exportieren",
@@ -7195,13 +7267,13 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                     file_path += ".xml"
                     if not self._confirm_derived_export(file_path):
                         return
-                self._export_rekordbox_xml(file_path)
+                self._export_rekordbox_xml(file_path, snapshot)
             else:
                 if not file_lower.endswith(".m3u8"):
                     file_path += ".m3u8"
                     if not self._confirm_derived_export(file_path):
                         return
-                self._export_m3u8(file_path)
+                self._export_m3u8(file_path, snapshot)
         except Exception as e:
             QMessageBox.critical(
                 self,
@@ -7220,13 +7292,13 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             raise OSError("AppData-Verzeichnis ist nicht verfuegbar")
         return Path(app_data) / "playlist_export_history.json"
 
-    def _record_successful_playlist_export(self, report) -> str:
+    def _record_successful_playlist_export(self, report, tracks=None) -> str:
         if getattr(report, "status", None) != "success":
             return ""
         try:
             from hpg_core.playlist_selection import record_successful_export
-            record_successful_export(self._playlist_history_file(), self.playlist)
-        except (OSError, TimeoutError, TypeError, ValueError) as exc:
+            record_successful_export(self._playlist_history_file(), self.playlist if tracks is None else tracks)
+        except (OSError, RuntimeError, TimeoutError, TypeError, ValueError) as exc:
             logging.getLogger(__name__).warning(
                 "Playlist exportiert, Rotationshistorie nicht aktualisiert: %s", exc
             )
@@ -7238,24 +7310,29 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         mode = result.mode if result is not None else self.current_playlist_mode
         return f"HPG - {mode}"
 
-    def _export_m3u8(self, file_path: str):
+    def _export_snapshot(self):
+        return (list(self.playlist), self._export_playlist_name(), self.current_generation_result,
+                list(self.playlist_panel.transition_recommendations))
+
+    def _export_m3u8(self, file_path: str, snapshot=None):
         try:
+            tracks, name, result, _ = snapshot or self._export_snapshot()
             exporter = M3U8Exporter()
-            report = exporter.export(self.playlist, file_path, self._export_playlist_name())
+            report = exporter.export(tracks, file_path, name)
             set_warning = ""
-            if report.status == "success" and self.current_generation_result is not None:
+            if report.status == "success" and result is not None:
                 from hpg_core.saved_set import save_result
                 try:
                     set_path = Path(file_path).with_suffix(".hpgset")
                     if self._confirm_derived_export(set_path):
-                        save_result(set_path, self.current_generation_result)
+                        save_result(set_path, result)
                     else:
                         set_warning = f"Vorhandenes HPG-Set beibehalten: {set_path}"
                 except (OSError, TypeError, ValueError) as exc:
                     # Die M3U8 liegt bereits auf der Platte; nur das Zusatzset fehlt.
                     logging.getLogger(__name__).warning("HPG-Set nicht gespeichert: %s", exc)
                     set_warning = f"HPG-Set (.hpgset) nicht gespeichert: {exc}"
-            history_warning = self._record_successful_playlist_export(report)
+            history_warning = self._record_successful_playlist_export(report, tracks)
 
             message = (
                 f"M3U8-Playlist exportiert!\n\n"
@@ -7278,14 +7355,15 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         except Exception as e:
             raise Exception(f"M3U8-Export fehlgeschlagen: {e}")
 
-    def _export_rekordbox_xml(self, file_path: str):
+    def _export_rekordbox_xml(self, file_path: str, snapshot=None):
         try:
+            snapshot = snapshot or self._export_snapshot()
+            tracks, name, _, transitions = snapshot
             exporter = RekordboxXMLExporter()
             report = exporter.export(
-                self.playlist, file_path, self._export_playlist_name(),
-                transitions=self.playlist_panel.transition_recommendations,
+                tracks, file_path, name, transitions=transitions,
             )
-            history_warning = self._record_successful_playlist_export(report)
+            history_warning = self._record_successful_playlist_export(report, tracks)
 
             message = (
                 f"Speicherort: {file_path}\nTitel: {report.tracks_written}\n"
@@ -7310,7 +7388,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             # L2-Fix: nur die Endung ersetzen, nicht jedes ".xml" im Pfad
             m3u8_path = os.path.splitext(file_path)[0] + ".m3u8"
             if self._confirm_derived_export(m3u8_path):
-                self._export_m3u8(m3u8_path)
+                self._export_m3u8(m3u8_path, snapshot)
         except Exception as e:
             raise Exception(f"Rekordbox-XML-Export fehlgeschlagen: {e}")
 
@@ -7488,6 +7566,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             self._collection_dialog.reject()
         if not self._close_pending:
             self._close_pending = True
+            self._flush_collection_exports()
             self._save_ui_settings()
 
         running_workers = []

@@ -533,7 +533,10 @@ def test_real_internal_producer_artifacts_match_cli_and_native_service(
             dir=cli_config.output_dir, cache=cache, audit_report=audit_path, seed=config.seed,
         )) == 0
         output_name = "dreinoten_fit_bericht.json" if three_notes else "candidate_preferences_entwurf.json"
-        cli_draft = json.loads((cli_config.output_dir / output_name).read_bytes())
+        cli_draft = json.loads(
+            (cli_config.output_dir.with_name(f"{cli_config.output_dir.name}_fit") / output_name).read_bytes()
+        )
+        assert not (cli_config.output_dir / output_name).exists()
         assert cli_draft == native_fit["candidate_report"]["ergebnis"]
         assert not (operation_root / "child_preferences.json").exists()
 

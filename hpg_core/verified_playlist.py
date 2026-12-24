@@ -337,6 +337,16 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
     return proposed
 
 
+def _is_saved_choice(candidate):
+    return bool(dict(getattr(candidate, "flags", ())).get("gespeicherte_wahl"))
+
+
+def _entry_window(candidate):
+    """Alles, was vom Einstieg den nächsten Ausstieg begrenzt (neben dem Quelltempo)."""
+    return (getattr(candidate, 't_in', candidate.key), getattr(candidate, 'overlap_sec', None),
+            getattr(candidate, 'bpm_relation', None))
+
+
 def generate_verified_set(tracks, length, tolerance, context, choices, cancel_check, history=None, progress=None,
                           *, mode="Harmonic Flow", render_audio=True, preferred=(),
                           start_track=None, incoming_candidate=None, transition_history=None,
@@ -379,10 +389,17 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
     started = time.monotonic()
     deadline = started + MAX_SEARCH_SECONDS
     external_cancel = cancel_check
+    phase = "suchen"
 
     def search_cancelled():
         if external_cancel is not None and external_cancel():
             return True
+        if phase == "veröffentlichen":
+            return False
+        if phase == "verbessern":
+            if time.monotonic() >= min(deadline, started + MAX_TOTAL_SEARCH_SECONDS):
+                raise TimeoutError("Zeitlimit der Suche erreicht")
+            return False
         if time.monotonic() - started >= MAX_TOTAL_SEARCH_SECONDS:
             if best_complete is not None or identical_complete is not None:
                 raise ValueError("Gesamtzeitlimit erreicht, bevor weniger Wiederholungen ausgeschlossen werden konnten.")
@@ -401,9 +418,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
 
     def state(last, previous, visited, previous_repeat, matches_last, source):
         # Gleicher Einstieg kann je nach Quelltempo und Blenddauer früher enden.
-        entry = (getattr(previous, 't_in', previous.key),
-                 getattr(previous, 'overlap_sec', None),
-                 getattr(previous, 'bpm_relation', None), pool[source].bpm)
+        entry = (*_entry_window(previous), pool[source].bpm)
         return last, entry, frozenset(visited), previous_repeat, matches_last
 
     def result(path, edges, *, include_dj_notes=True):
@@ -420,6 +435,110 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
 
     deferred = object()
     audio_rejected = object()
+
+    def check(a, b, c):
+        """Prüft einen Übergang einmal: True, False oder audio_rejected."""
+        key = a,b,c.key
+        if key not in verified:
+            recommendation = result([a,b],[c], include_dj_notes=False).recommendations[0]
+            plan = recommendation.plan
+            ok = plan is not None and recommendation.compatibility_score >= MIN_PASSEND_PERCENT
+            if ok and isinstance(plan, TransitionPlan):
+                ok = _source_end_b(plan, pool[a], pool[b]) is not None
+            if ok and render_audio and not _renders_audibly(render_once, clip, plan, pool[a], pool[b]):
+                verified[key] = audio_rejected
+            else:
+                verified[key] = bool(ok)
+        return verified[key]
+
+    def best_edges(path, found, by_quality, allowed):
+        """Beste durchgehende Kette aus erlaubten Übergängen für eine feste Reihenfolge.
+
+        Zuerst zählt die Zahl der gespeicherten Wahlen. Danach zählt die
+        Qualität oder, ohne by_quality, die Nähe zur gefundenen Kette.
+        """
+        chains = {None: ((0, 0, 0), (), incoming_candidate)}
+        for i, pair in enumerate(zip(path, path[1:])):
+            source_bpm = pool[path[i-1]].bpm if i else incoming_bpm
+            previous, chains, before = tuple(chains.values()), {}, {}
+            for c in ranked[pair][0][0]:
+                if not allowed(i, c):
+                    continue
+                leave = getattr(c, 't_out', c.key)
+                if leave not in before:
+                    before[leave] = max((chain for chain in previous if chain[2] is None or
+                                         _candidate_link_consistent(chain[2], c, pool[pair[0]], source_bpm)),
+                                        key=lambda chain: chain[0], default=None)
+                if before[leave] is None:
+                    continue
+                merit, edges, _ = before[leave]
+                # Ganze Zahlen, damit gleich gute Ketten wirklich gleich zählen.
+                points, kept = round(getattr(c, 'score', 0.) * 1_000_000), c.key == found[i].key
+                own = _is_saved_choice(c), *((points, kept) if by_quality else (kept, points))
+                merit = tuple(a + b for a, b in zip(merit, own))
+                window = _entry_window(c)
+                if window not in chains or merit > chains[window][0]:
+                    chains[window] = merit, (*edges, c), c
+        return max(chains.values(), key=lambda chain: chain[0])[1]
+
+    def improve(path, edges, repeated):
+        """Setzt gespeicherte Wahlen und bei Wiederholung bessere Übergänge ein.
+
+        Die Suche nimmt den frühesten Einstieg, weil er den meisten Platz für
+        den nächsten Ausstieg lässt. Verbessert wird erst danach in der
+        gefundenen Reihenfolge. So kostet es keine Suchzustände. Reicht die
+        Zeit nicht, gilt die beste bis dahin vollständig geprüfte Kette.
+        """
+        nonlocal phase
+        pairs = tuple(zip(path, path[1:]))
+        if not repeated and not any(_is_saved_choice(c) for pair in pairs for c in ranked[pair][0][0]):
+            return edges
+        rejections = {}
+
+        def checked(i, c):
+            return verified.get((*pairs[i], c.key)) is True
+
+        def possible(i, c):
+            # Eine gespeicherte Wahl darf bis zum Zeitlimit weitersuchen, reine Qualität nicht.
+            return checked(i, c) or ((*pairs[i], c.key) not in verified and (
+                not by_quality or rejections.get(i, 0) < MAX_AUDIO_REJECTIONS_BEFORE_ROTATION))
+
+        phase = "verbessern"
+        try:
+            # Erst die Wahlen sichern, dann mit der restlichen Zeit die Qualität.
+            for by_quality in (False, True) if repeated else (False,):
+                unchecked = True
+                while unchecked:
+                    _check_cancel(cancel_check)
+                    wanted = best_edges(path, edges, by_quality, possible)
+                    unchecked = [(i, c) for i, c in enumerate(wanted) if not checked(i, c)]
+                    for i, c in unchecked:
+                        verdict = check(*pairs[i], c)
+                        if verdict is not True:
+                            rejections[i] = rejections.get(i, 0) + (verdict is audio_rejected)
+                            break
+        except InterruptedError:
+            raise
+        except Exception as error:
+            # Auch ein abgestürzter Renderer darf die fertige Kette nicht kosten.
+            logging.getLogger(__name__).warning(
+                "Gefundene Kette nicht vollständig verbessert: %s", error,
+                exc_info=not isinstance(error, TimeoutError))
+        return best_edges(path, edges, repeated, checked)
+
+    def finish(path, edges, repeated):
+        nonlocal phase
+        edges = improve(path, edges, repeated)
+        phase = "veröffentlichen"  # Die Kette steht. Nur ein Abbruch stoppt sie noch.
+        final = result(path, edges)
+        _check_cancel(cancel_check)
+        if final.path_stats.planned != length-1 or not transitions_fit(final):
+            raise RuntimeError("Geprüfte Übergangskette konnte nicht publiziert werden.")
+        logging.getLogger(__name__).info(
+            "Verifizierte Kette: %d Titel, %d aussichtslose Einstiege verworfen, "
+            "%d Paare bewertet, %d Suchzweige zeitweise zurückgestellt",
+            length, rejected_dead_ends, len(ranked), rotations)
+        return final
 
     def options(a, previous, visited, cost, previous_repeat, matches_last, source_bpm):
         nonlocal rejected_dead_ends
@@ -482,25 +601,15 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 if rotate_due():
                     yield deferred
                     slice_start = time.monotonic()
-                key = a,b,c.key
-                if key not in verified:
-                    recommendation = result([a,b],[c], include_dj_notes=False).recommendations[0]
-                    plan = recommendation.plan
-                    ok = plan is not None and recommendation.compatibility_score >= MIN_PASSEND_PERCENT
-                    if ok and isinstance(plan, TransitionPlan):
-                        ok = _source_end_b(plan, pool[a], pool[b]) is not None
-                    if ok and render_audio and not _renders_audibly(render_once, clip, plan, pool[a], pool[b]):
-                        verified[key] = audio_rejected
-                    else:
-                        verified[key] = ok
-                if verified[key] is audio_rejected:
+                verdict = check(a, b, c)
+                if verdict is audio_rejected:
                     audio_rejections += 1
                     if audio_rejections >= MAX_AUDIO_REJECTIONS_BEFORE_ROTATION:
                         # Andere Ziele prüfen, bevor dieses Paar erneut gerendert wird.
                         retries.append((b, candidates))
                         break
                     continue
-                if verified[key]:
+                if verdict:
                     audio_rejections = 0
                     yield b, c, next_cost, repeat, matches_next
                     # Während der Prüfung des Kindpfads ruhte dieser Iterator.
@@ -539,20 +648,14 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 if display:
                     display.update(pool[i] for i in path)
                 if len(path) == length:
-                    final = result(path, edges)
-                    _check_cancel(cancel_check)
-                    if final.path_stats.planned != length-1 or not transitions_fit(final):
-                        raise RuntimeError("Geprüfte Übergangskette konnte nicht publiziert werden.")
-                    logging.getLogger(__name__).info(
-                        "Verifizierte Kette: %d Titel, %d aussichtslose Einstiege verworfen, "
-                        "%d Paare bewertet, %d Suchzweige zeitweise zurückgestellt",
-                        length, rejected_dead_ends, len(ranked), rotations)
+                    # Weitere Treffer derselben Kosten haben dieselbe Reihenfolge.
+                    # Ihre Übergänge vergleicht improve nach der Suche.
                     if matches_last:
-                        identical_complete = final
+                        identical_complete = identical_complete or (path, edges)
                         continue
                     if not cost[0]:
-                        return final
-                    best_complete = cost, final
+                        return finish(path, edges, False)
+                    best_complete = cost, path, edges
                     deadline = time.monotonic() + MAX_SEARCH_SECONDS
                     continue
                 step = next(candidates, None)
@@ -588,10 +691,11 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     deadline = time.monotonic() + MAX_SEARCH_SECONDS
                 pending.appendleft((new_path, (*edges, c), used, next_cost, matches_next,
                                     options(b, c, used, next_cost, repeat, matches_next, pool[path[-1]].bpm)))
-    selected = best_complete[1] if best_complete is not None else identical_complete
-    if selected is not None:
-        if display:
-            display.update(selected.tracks)
-        _check_cancel(cancel_check)
-        return selected
+        selected = best_complete[1:] if best_complete is not None else identical_complete
+        if selected is not None:
+            selected = finish(*selected, True)
+            if display:
+                display.update(selected.tracks)
+            _check_cancel(cancel_check)
+            return selected
     raise ValueError(f"Keine vollständig geprüfte Kette mit {length} Titeln gefunden. Längste Kette: {best}.")

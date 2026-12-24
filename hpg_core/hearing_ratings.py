@@ -50,21 +50,26 @@ def _metadata(folder):
     return root
 
 
-def _rows(root):
+def rating_mode(schema):
     hs = _server()
-    path = root / "bewertung.csv"
-    schema = hs.bewertungsschema(path)
     modes = {hs.BEWERTUNG_SPALTEN: "einzel",
              hs.BEWERTUNG_KANDIDATEN_SPALTEN: "kandidaten",
              hs.BEWERTUNG_KANDIDATEN_CLUSTER_SPALTEN: "kandidaten",
              hs.BEWERTUNG_DREINOTEN_SPALTEN: "dreinoten",
              hs.BEWERTUNG_DREINOTEN_CLUSTER_SPALTEN: "dreinoten"}
-    if schema not in modes:
+    return modes.get(schema)
+
+
+def _rows(root):
+    hs = _server()
+    path = root / "bewertung.csv"
+    schema = hs.bewertungsschema(path)
+    mode = rating_mode(schema)
+    if mode is None:
         raise RatingError("Bewertungsschema ist ungueltig")
     rows = hs.lies_csv(path)
     if not rows:
         raise RatingError("Bewertungssatz ist leer")
-    mode = modes[schema]
     dimensions = ("bewertung",) if mode == "einzel" else (("note",) if mode == "kandidaten" else ("track_note", "technik_note", "gesamt_note"))
     ids = set()
     for row in rows:
