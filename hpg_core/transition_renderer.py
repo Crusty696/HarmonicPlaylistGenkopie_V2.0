@@ -15,7 +15,6 @@ import os
 import logging
 import math
 import tempfile
-from functools import lru_cache
 
 import numpy as np
 import soundfile as sf
@@ -63,36 +62,169 @@ class ReferenceDeckABeatSyncError(BeatSyncError):
     """Das Blendfenster von Deck A besteht die Referenz-Kickprüfung nicht."""
 
 
-def deck_a_window_key(spec):
-    """Alles, wovon die Referenzprüfung von Deck A abhängt, sonst None.
-
-    None, wenn der Renderer den relativen Messpfad nimmt: dort darf ein
-    früherer Fehlschlag desselben A-Fensters nichts ausschliessen. Die
-    Bedingungen spiegeln `reference_phases` in render_transition_clip.
-    """
+def _reference_branch(spec):
+    """Exactly the independent reference branch, never the relative fallback."""
     if not getattr(spec, "strict_beat_sync", False) or spec.bpm_a <= 0:
-        return None
+        return False
     if not (spec.downbeat_reliable_a and spec.downbeat_reliable_b):
+        return False
+    return (spec.bar_phase_reliable_a and spec.bar_phase_reliable_b
+            or spec.beatgrid_status_a == spec.beatgrid_status_b == "verified")
+
+
+def _source_state(path):
+    """Stable source snapshot; missing/unsupported state disables cross-render memo."""
+    from .caching import _file_snapshot, cache_path_identity
+    try:
+        canonical = cache_path_identity(os.path.realpath(path))
+        with open(path, "rb") as handle:
+            snap = _file_snapshot(handle)
+        if os.name == "nt" and snap[-1] is None:
+            return None
+        return canonical, snap
+    except (OSError, ValueError, TypeError):
         return None
-    on_bar = spec.bar_phase_reliable_a and spec.bar_phase_reliable_b
-    if not (on_bar or spec.beatgrid_status_a == spec.beatgrid_status_b == "verified"):
+
+
+def deck_a_window_key(spec):
+    """Reference geometry only; caller also binds stable source identity."""
+    if not _reference_branch(spec):
         return None
-    # Exakt dieselbe A-Phase wie im Renderer: bei Half-Time verdoppelt sich das
-    # Raster, und an den Bin-Grenzen entscheidet sonst ein Gleitkomma-Rest.
     grid = (60.0 / spec.bpm_a) * METER
     if _half_double_relation(spec.bpm_a, spec.bpm_b) == "half":
         grid *= 2.0
-    return (spec.track_a_path, spec.mix_out_sec, spec.pre_roll_sec, spec.crossfade_sec,
-            spec.bpm_a, (spec.first_downbeat_a - spec.mix_out_sec) % grid,
-            spec.phase_method_a, spec.target_sr)
+    start = max(0.0, spec.mix_out_sec - spec.pre_roll_sec)
+    pre_frames = int(round(max(0., spec.mix_out_sec-start) * spec.target_sr))
+    cf_frames = int(spec.crossfade_sec * spec.target_sr)
+    reference = (spec.first_downbeat_a - spec.mix_out_sec) % grid
+    period, window, starts = _reference_window_layout(cf_frames, spec.target_sr, spec.bpm_a)
+    return (spec.track_a_path, start, spec.pre_roll_sec + spec.crossfade_sec,
+            spec.mix_out_sec, pre_frames, cf_frames, spec.bpm_a, reference,
+            spec.phase_method_a, spec.target_sr, period, window, starts)
 
 
 class TransitionLoudnessError(RuntimeError):
     """Die gerenderte Lautheit liegt außerhalb der zulässigen Grenzen."""
 
 
+class TransitionHarmonyError(RuntimeError):
+    """Clear local harmonic conflict or missing measurement in a strict blend."""
+
+
 class TransitionSourceError(RuntimeError):
     """Eine Quelldatei konnte für den Übergang nicht gelesen werden."""
+
+
+_LOCAL_TONAL_CACHE = {}
+_LOCAL_TONAL_CACHE_LIMIT = 192
+
+
+def _measure_local_key(audio, sr):
+    """Measure raw and HPSS harmonic chroma on the exact blend window.
+
+    The existing HPG HPSS RMS-ratio and key-confidence estimators remain
+    separate measurements. A separated confident key is not manufactured by
+    boosting raw confidence. Cache only small evidence keyed by exact PCM,
+    never a track title, stale cache key or an audio sample array.
+    """
+    from hashlib import sha256
+    from .analysis import get_key_with_confidence, key_confidence_score
+    from .models import CAMELOT_MAP, camelot_relation_score
+    from .config import PERCUSSIVE_HOCH
+    from scipy.signal import resample_poly
+    mono = np.asarray(audio, dtype=np.float32).mean(axis=1)
+    if len(mono) < sr or not np.isfinite(mono).all() or np.max(np.abs(mono)) < 1e-5:
+        return dict(key=None, confidence=None, signal_status="unmeasurable")
+    if sr > 24000:
+        mono = resample_poly(mono, 1, 2)
+        sr = sr / 2
+    cache_key = (float(sr), mono.dtype.str, len(mono), sha256(mono.tobytes()).digest())
+    cached = _LOCAL_TONAL_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+
+    # One bounded STFT per deck/window. HPSS uses the production librosa
+    # separation and RMS ratio (same definition as analyze_rhythm_complexity).
+    # No model, GPU or full-track decode; only these actual blend samples.
+    spectrum = librosa.stft(mono, n_fft=2048, hop_length=512)
+    harmonic, percussive = librosa.decompose.hpss(spectrum)
+    h = librosa.istft(harmonic, hop_length=512, length=len(mono))
+    p = librosa.istft(percussive, hop_length=512, length=len(mono))
+    harmonic_rms = float(np.sqrt(np.mean(np.square(h), dtype=np.float64)))
+    percussive_rms = float(np.sqrt(np.mean(np.square(p), dtype=np.float64)))
+    percussive_ratio = percussive_rms / (harmonic_rms + percussive_rms + 1e-6)
+
+    def estimate(matrix):
+        power = np.square(np.abs(matrix))
+        if not np.isfinite(power).all() or np.max(power) <= 1e-12:
+            return None, None
+        chroma = librosa.feature.chroma_stft(S=power, sr=sr, n_fft=2048, hop_length=512)
+        note, mode, strength, margin, other_note, other_mode = get_key_with_confidence(np.mean(chroma, axis=1))
+        confidence = key_confidence_score(strength, margin, note, mode, other_note, other_mode)
+        return CAMELOT_MAP.get((note, mode)), confidence
+
+    raw_key, raw_confidence = estimate(spectrum)
+    harmonic_key, harmonic_confidence = estimate(harmonic)
+    raw_harmonic_relation = None
+    if raw_key and harmonic_key:
+        raw_harmonic_relation = camelot_relation_score(raw_key, harmonic_key, harmonic_strictness=7, allow_experimental=True)
+    coherent = not (raw_confidence is not None and raw_confidence >= .8
+                    and raw_harmonic_relation is not None and raw_harmonic_relation <= 15)
+    high_harmonic = harmonic_key is not None and harmonic_confidence is not None and harmonic_confidence >= .8
+    signal_status = ("harmonic_measured" if high_harmonic and coherent else
+                     "percussive_dominant_unconfirmed" if percussive_ratio >= PERCUSSIVE_HOCH else
+                     "tonality_unconfirmed")
+    # Decision uses the actual separated-chroma confidence, not the maximum
+    # of two estimates. High-confidence disagreement remains uncertain.
+    effective_key = harmonic_key if high_harmonic and coherent else None
+    effective_confidence = harmonic_confidence if effective_key is not None else None
+    result = dict(key=effective_key, confidence=effective_confidence,
+                  signal_status=signal_status, raw_key=raw_key, raw_confidence=raw_confidence,
+                  harmonic_key=harmonic_key, harmonic_confidence=harmonic_confidence,
+                  raw_harmonic_relation=raw_harmonic_relation, harmonic_rms=harmonic_rms,
+                  percussive_rms=percussive_rms, percussive_ratio=percussive_ratio)
+    if len(_LOCAL_TONAL_CACHE) >= _LOCAL_TONAL_CACHE_LIMIT:
+        _LOCAL_TONAL_CACHE.pop(next(iter(_LOCAL_TONAL_CACHE)))
+    _LOCAL_TONAL_CACHE[cache_key] = dict(result)
+    return result
+
+
+def measure_blend_harmony(a, b, sr, bpm, frames):
+    """Measure every actual blend interval on tempo-aligned decks.
+
+    Four-bar local windows with a merged short tail cover the complete blend.
+    The existing key-confidence estimator is a heuristic, not ground truth.
+    Low-confidence/percussive windows remain explicitly unconfirmed. Only
+    clear mutually confident incompatible keys are vetoed, not unknown keys.
+    """
+    from .models import camelot_relation_score
+    if frames <= 0 or len(a) < frames or len(b) < frames or bpm <= 0:
+        raise TransitionHarmonyError('Unvollstaendiger Blendbereich fuer lokale Harmoniepruefung')
+    width = max(1, round(4 * METER * 60.0 / bpm * sr))
+    boundaries = list(range(0, frames, width)) + [frames]
+    if len(boundaries) > 2 and boundaries[-1] - boundaries[-2] < sr:
+        del boundaries[-2]
+    report = []
+    for start, end in zip(boundaries, boundaries[1:]):
+        try:
+            evidence_a = _measure_local_key(a[start:end], sr)
+            evidence_b = _measure_local_key(b[start:end], sr)
+            ka, ca = evidence_a.get("key"), evidence_a.get("confidence")
+            kb, cb = evidence_b.get("key"), evidence_b.get("confidence")
+        except Exception as exc:
+            raise TransitionHarmonyError(f'Lokale Harmoniemessung ab {start/sr:.3f}s fehlgeschlagen') from exc
+        confidence_ok = ka is not None and kb is not None and ca is not None and cb is not None and min(ca, cb) >= .8
+        relation = camelot_relation_score(ka, kb, harmonic_strictness=7, allow_experimental=True) if confidence_ok else None
+        signal_states = (evidence_a["signal_status"], evidence_b["signal_status"])
+        status = ('conflict' if relation is not None and relation <= 15 else
+                  'measured_compatible' if relation is not None else
+                  'unmeasurable' if 'unmeasurable' in signal_states else
+                  'percussive_dominant_unconfirmed' if 'percussive_dominant_unconfirmed' in signal_states else
+                  'unconfirmed')
+        report.append(dict(start_s=start/sr, end_s=end/sr, key_a=ka, key_b=kb,
+                           confidence_a=ca, confidence_b=cb, relation=relation,status=status,
+                           deck_a=evidence_a, deck_b=evidence_b))
+    return report
 
 
 def _source_grid_b(bar_sec_b, relation, output_grid_sec):
@@ -106,7 +238,8 @@ def _source_grid_b(bar_sec_b, relation, output_grid_sec):
 # Oeffentliche Hauptfunktion
 # ---------------------------------------------------------------------------
 
-def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
+def render_transition_clip(spec: TransitionClipSpec, output_path: str, *, diagnostics: dict | None = None,
+                           weighted_harmony_scope: str = "off") -> str:
     """
     Rendert den Transition-Clip und speichert ihn als 16-bit PCM WAV.
 
@@ -117,6 +250,10 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
     Gibt den output_path zurueck.
     """
     validate_transition_clip_spec(spec)
+    if weighted_harmony_scope not in ("off", "unconfirmed", "all"):
+        raise ValueError("Unbekannter Umfang der gewichteten Harmonie-Diagnose")
+    if weighted_harmony_scope != "off" and diagnostics is None:
+        raise ValueError("Gewichtete Harmonie-Diagnose braucht einen Diagnose-Ausgang")
     sr = spec.target_sr
     # Der 64-s-Vertrag wird vor dem Rendering validiert. Die Dauer darf hier
     # nicht geklemmt werden, sonst wuerden Kandidat, Plan und Audio abweichen.
@@ -197,8 +334,36 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
     if rate != 1.0 or alignment_reserve:
         from .ai_models.native_audio_reader import MAX_SECONDS
         b_dur = min(MAX_SECONDS - b_start, b_dur + 2.0 / sr)
+    # Exact same A decoder and pre-roll/resampler context as the final render.
+    # A's reference phase is independent of B audio in this eligible branch.
+    cf_frames = int(cf_sec * sr)
+    pre_frames = int(round(max(0.0, spec.mix_out_sec - a_start) * sr))
+    post_frames = int(post_roll * sr)
+    reference_a_preflight = None
+    capture_proof = diagnostics is not None and spec.strict_beat_sync
+    source_state_before = _source_state(spec.track_a_path) if _reference_branch(spec) or capture_proof else None
+    source_b_before = _source_state(spec.track_b_path) if capture_proof else None
     seg_a = _load_segment(spec.track_a_path, a_start, a_dur, sr)
+    a_decoded_frames = len(seg_a)
+    if source_state_before is not None and _reference_branch(spec):
+        if _source_state(spec.track_a_path) != source_state_before:
+            raise TransitionSourceError('Audioquelle waehrend A-Messung geaendert')
+        if len(seg_a) < pre_frames + cf_frames:
+            raise TransitionSourceError('Originalaudio deckt die geplante Blende nicht vollstaendig ab')
+        if spec.phase_method_a in ('bass_fold', 'native_attack_v1') and spec.phase_method_b in ('bass_fold', 'native_attack_v1'):
+            reference_a = (spec.first_downbeat_a - spec.mix_out_sec) % output_grid_sec
+            a_crop = seg_a[pre_frames:pre_frames + cf_frames]
+            reference_a_preflight = _preflight_reference_a(
+                a_crop, sr, spec.bpm_a, cf_frames, reference_a, spec.phase_method_a,
+                source_state_before, deck_a_window_key(spec),
+            )
+            if diagnostics is not None:
+                diagnostics['deck_a_preflight'] = {
+                    'stage': 'independent_reference_A', 'checked_windows': len(reference_a_preflight['phases']),
+                    'cached': reference_a_preflight['cached'], 'status': 'passed_A_only',
+                }
     seg_b = _load_segment(spec.track_b_path, b_start, b_dur, sr)
+    b_decoded_frames = len(seg_b)
 
     applied_stretch_rate = 1.0
     if adjust_tempo:
@@ -220,17 +385,6 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
                 raise BeatSyncError("BPM-Time-Stretching fehlgeschlagen") from ts_err
             logger.warning(f"BPM Time-Stretching fehlgeschlagen: {ts_err}")
 
-    # Soll-Laengen in Frames
-    cf_frames   = int(cf_sec * sr)
-    # C1-Fix: pre_frames muss die TATSAECHLICH geladene Vorlaufzeit abbilden.
-    # Bei mix_out_sec < pre_roll wird a_start (Zeile 126) auf 0.0 geklemmt — das
-    # Segment beginnt dann bei t=0 statt pre_roll Sekunden vor dem Mix-Out. Nutzt
-    # man hier weiter das ungeklemmte spec.pre_roll_sec, greift der Crossfade
-    # (seg_a[pre_frames:]) pre_roll Sekunden hinter dem echten Mix-Out — bei kurzen
-    # Tracks komplett im Null-Padding (stilles/falsches Audio, kein Crash).
-    pre_frames  = int(round(max(0.0, spec.mix_out_sec - a_start) * sr))
-    post_frames = int(post_roll * sr)
-
     # H2-Fix: Beat-Phase-Alignment — Track B wird um den Phasenversatz
     # (< 1 Beat) verschoben, damit die Kicks im Crossfade uebereinander liegen.
     # Downbeat-Feature 2026-07-17: sind die ersten Downbeats beider Tracks
@@ -244,6 +398,7 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
     # unverändert. Erst die ermittelte Phase wird in Ausgabezeit umgerechnet.
     source_grid_b_sec = _source_grid_b(bar_sec_b, half_double, output_grid_sec)
     reference_phases = None
+    b_stretched_frames = len(seg_b)
     if spec.bpm_a > 0 and len(seg_a) > pre_frames:
         try:
             known_a = known_b = None
@@ -271,6 +426,7 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
                 seg_a[pre_frames:], seg_b, spec.bpm_a, sr,
                 known_first_beat_a=known_a, known_first_beat_b=known_b,
                 lead_frames=b_lead_frames, bar_aligned=bar_aligned,
+                preserve_cue=spec.strict_beat_sync,
                 bar_grid_frames=(
                     int(round(output_grid_sec * sr)) if half_double else None
                 ),
@@ -293,16 +449,70 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
         # Kein Alignment moeglich -> Vorlauf verwerfen (altes Verhalten)
         seg_b = seg_b[min(b_lead_frames, len(seg_b)):]
 
+    b_alignment_cut = b_stretched_frames - len(seg_b)
+    phase_evidence = {} if capture_proof else None
+    # The overlap itself must contain decoded source samples; padding a short
+    # source must never make a strict blend look verified.
+    if spec.strict_beat_sync and (len(seg_a) < pre_frames + cf_frames or len(seg_b) < cf_frames):
+        raise TransitionSourceError('Originalaudio deckt die geplante Blende nicht vollstaendig ab')
     # Sicherstellen dass Segmente lang genug sind (Null-Padding falls noetig)
     seg_a = _ensure_len(seg_a, pre_frames + cf_frames)
     seg_b = _ensure_len(seg_b, cf_frames + post_frames)
 
     if spec.strict_beat_sync:
+        if reference_a_preflight is not None and _source_state(spec.track_a_path) != source_state_before:
+            raise TransitionSourceError('Audioquelle waehrend A-Messung geaendert')
         seg_b = _synchronize_and_verify_kicks(
             seg_a[pre_frames:pre_frames + cf_frames], seg_b, sr, spec.bpm_a,
             cf_frames, reference_phases=reference_phases,
             reference_methods=(spec.phase_method_a, spec.phase_method_b),
+            preserve_cue=True, reference_a_preflight=reference_a_preflight, phase_evidence=phase_evidence,
         )
+    local_proof = None
+    if capture_proof:
+        # Hash only exact aligned real blend PCM seen by the strict checks.
+        # Source time mapping is nominal under decoder seek/resampling and
+        # time stretch; do not advertise sample-exact original correspondence.
+        def describe_blend(crop, source_before, start, duration, cut, decoded_frames, stretch_rate, cue):
+            shape, dtype, digest = _pcm_reference_digest(crop)
+            return {
+                "source_before": source_before,
+                "pcm_sha256": digest.hex(), "pcm_shape": list(shape), "pcm_dtype": dtype,
+                "sample_rate": sr, "overlap_frames": cf_frames,
+                "decode_request_start_s": start, "decode_request_duration_s": duration,
+                "decoded_target_rate_frames": decoded_frames,
+                "alignment_cut_frames": cut, "applied_stretch_rate": stretch_rate,
+                "nominal_cue_s": cue,
+                "nominal_source_range_s": [start + cut/sr*stretch_rate,
+                    start + (cut+cf_frames)/sr*stretch_rate],
+                "mapping_basis": "nominal_decoder_request_and_applied_rate_not_sample_exact_source",
+            }
+        local_proof = {
+            "basis": "strict_aligned_pre_gain_eq_target_rate_pcm",
+            "a": describe_blend(seg_a[pre_frames:pre_frames+cf_frames], source_state_before,
+                a_start, a_dur, pre_frames, a_decoded_frames, 1.0, spec.mix_out_sec),
+            "b": describe_blend(seg_b[:cf_frames], source_b_before,
+                b_start, b_dur, b_alignment_cut, b_decoded_frames, applied_stretch_rate, spec.mix_in_sec),
+            "kick_measurement": phase_evidence,
+        }
+        local_proof["b"]["stretched_target_rate_frames"] = b_stretched_frames
+        local_proof["b"]["requested_lead_s"] = b_lead_sec
+        local_proof["b"]["nominal_lead_frames"] = b_lead_frames
+    harmony_windows = []
+    if spec.strict_beat_sync:
+        harmony_windows = measure_blend_harmony(seg_a[pre_frames:pre_frames + cf_frames], seg_b, sr, spec.bpm_a, cf_frames)
+        if diagnostics is not None:
+            diagnostics["local_blend_harmony"] = harmony_windows
+            diagnostics["harmony_basis"] = "raw_aligned_pre_gain_eq"
+        for window in harmony_windows:
+            if window['status'] == 'unmeasurable':
+                raise TransitionHarmonyError(f"Lokale Harmonie ab {window['start_s']:.3f}s nicht messbar")
+            if window['status'] == 'conflict':
+                raise TransitionHarmonyError(
+                    f"Lokaler Konflikt ab {window['start_s']:.3f}s: {window['key_a']} / {window['key_b']}"
+                )
+        logger.info('Lokale Blendharmonie: %d/%d Fenster mit sicherer Relation; Rest unbestaetigt',
+                    sum(w['status'] == 'measured_compatible' for w in harmony_windows), len(harmony_windows))
     seg_b = seg_b[:cf_frames + post_frames]
 
     # Lautheits-Normalisierung: absolute Pegel ausschliesslich aus dem
@@ -346,7 +556,37 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
         bpm_a=float(spec.bpm_a or 120.0),
         bass_swap_fraction=spec.bass_swap_fraction,
     )
-    part_cf   = _apply_eq_crossfade(a_cf, b_cf, config)
+    if weighted_harmony_scope == "off":
+        part_cf = _apply_eq_crossfade(a_cf, b_cf, config)
+    elif spec.transition_type != "pro_eq_swap" or min(len(a_cf), len(b_cf)) < 64:
+        diagnostics["weighted_blend_harmony"] = {
+            "scope": weighted_harmony_scope, "status": "unavailable_for_transition_type_or_length",
+            "stage": "actual_eq_weighted_pre_global_dynamics", "musical_clearance": False,
+        }
+        part_cf = _apply_eq_crossfade(a_cf, b_cf, config)
+    elif not harmony_windows:
+        diagnostics["weighted_blend_harmony"] = {
+            "scope": weighted_harmony_scope, "status": "unavailable_no_strict_raw_evidence",
+            "stage": "actual_eq_weighted_pre_global_dynamics", "musical_clearance": False,
+        }
+        part_cf = _apply_eq_crossfade(a_cf, b_cf, config)
+    else:
+        def observe_weighted(mixed, eq_bands, eq_envelopes, phase_boundaries):
+            try:
+                diagnostics["weighted_blend_harmony"] = _weighted_blend_diagnostics(
+                    config, mixed, eq_bands, eq_envelopes, phase_boundaries,
+                    harmony_windows, weighted_harmony_scope,
+                )
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                # Optional inspection cannot silently certify or change audio.
+                diagnostics["weighted_blend_harmony"] = {
+                    "scope": weighted_harmony_scope, "status": "unavailable_measurement_failed",
+                    "stage": "actual_eq_weighted_pre_global_dynamics", "musical_clearance": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+        part_cf = _apply_eq_crossfade(a_cf, b_cf, config, weighted_observer=observe_weighted)
     part_post = seg_b[cf_frames:]              # Nur Track B nach dem Mix
 
     # Zusammenfuegen
@@ -378,8 +618,29 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str) -> str:
                 mixed, sr, pre_frames, cf_frames, strict=spec.strict_beat_sync,
             )
 
+    if local_proof is not None:
+        a_before_write = _source_state(spec.track_a_path)
+        b_before_write = _source_state(spec.track_b_path)
+        for before, current in ((source_state_before, a_before_write), (source_b_before, b_before_write)):
+            if before is not None and current != before:
+                raise TransitionSourceError("Audioquelle waehrend Uebergangsmessung geaendert oder nicht mehr verfuegbar")
+
     # Als 16-bit PCM WAV exportieren
     sf.write(output_path, mixed.astype(np.float32), samplerate=sr, subtype='PCM_16')
+    if local_proof is not None:
+        a_after = _source_state(spec.track_a_path)
+        b_after = _source_state(spec.track_b_path)
+        for side, before, after in (("a", source_state_before, a_after), ("b", source_b_before, b_after)):
+            if before is not None and after != before:
+                raise TransitionSourceError("Audioquelle waehrend Uebergangsmessung geaendert oder nicht mehr verfuegbar")
+            local_proof[side]["source_after"] = after
+        local_proof["source_binding"] = ("current" if
+            source_state_before is not None and source_state_before == a_after
+            and source_b_before is not None and source_b_before == b_after
+            else "unconfirmed")
+    if local_proof is not None:
+        local_proof["technical_audio_gate_passed"] = bool(phase_evidence and harmony_windows)
+        diagnostics["local_proof"] = local_proof
     return output_path
 
 
@@ -393,7 +654,21 @@ def _render_clip_subprocess_wrapper(args):
     (AttributeError). Aus hpg_core.transition_renderer laedt der Child sauber
     ohne Qt/Audio-Stack.
     """
-    spec, out_path = args
+    if len(args) == 4:
+        spec, out_path, capture_diagnostics, weighted_scope = args
+        if not capture_diagnostics:
+            raise ValueError("Detail-Diagnose braucht Diagnose-Ausgang")
+        diagnostics = {}
+        render_transition_clip(spec, out_path, diagnostics=diagnostics, weighted_harmony_scope=weighted_scope)
+        return {"path": out_path, "diagnostics": diagnostics}
+    if len(args) == 3:
+        spec, out_path, capture_diagnostics = args
+        if capture_diagnostics:
+            diagnostics = {}
+            render_transition_clip(spec, out_path, diagnostics=diagnostics)
+            return {"path": out_path, "diagnostics": diagnostics}
+    else:
+        spec, out_path = args
     render_transition_clip(spec, out_path)
     return out_path
 
@@ -495,12 +770,13 @@ def _synchronize_and_verify_kicks(
     sr: int,
     bpm: float,
     cf_frames: int,
-    *, reference_phases=None, reference_methods=('bass_fold', 'bass_fold'),
+    *, reference_phases=None, reference_methods=('bass_fold', 'bass_fold'), preserve_cue=False, reference_a_preflight=None, phase_evidence=None,
 ) -> np.ndarray:
     """Korrigiert globalen Kickversatz und lehnt Restfehler/Drift hart ab."""
     if reference_phases is not None:
         return _synchronize_reference_kicks(ref_segment, segment_b, sr, bpm,
-                                            cf_frames, reference_phases, reference_methods)
+                                            cf_frames, reference_phases, reference_methods, preserve_cue=preserve_cue,
+                                            reference_a_preflight=reference_a_preflight, phase_evidence=phase_evidence)
     before = _kick_lags_across_overlap(ref_segment, segment_b, sr, bpm, cf_frames)
     if len(before) != 3 or any(value is None for value in before):
         raise BeatSyncError(
@@ -508,7 +784,11 @@ def _synchronize_and_verify_kicks(
             f"vor Korrektur: {_fehlende_kickregionen(before)}"
         )
     measured_before = [float(value) for value in before if value is not None]
-    correction_frames = int(round(float(np.median(measured_before)) * sr))
+    # A playlist plan's audible cue must stay exact. With preserve_cue we
+    # verify the original onset (not a silently shifted source position).
+    if preserve_cue and max(abs(value) for value in measured_before) > KICK_SYNC_MAX_ERROR_SECONDS:
+        raise BeatSyncError('Geplanter Mix-In verfehlt die Kickphase um mehr als 6 ms')
+    correction_frames = 0 if preserve_cue else int(round(float(np.median(measured_before)) * sr))
     corrected = _shift_segment(segment_b, correction_frames)
     corrected = _ensure_len(corrected, len(segment_b))
     after = _kick_lags_across_overlap(ref_segment, corrected, sr, bpm, cf_frames)
@@ -529,6 +809,7 @@ def _synchronize_and_verify_kicks(
     starts = list(range(0, cf_frames - window + 1, window))
     if starts[-1] != cf_frames - window:
         starts.append(cf_frames - window)
+    evidence_windows = [] if phase_evidence is not None else None
     for start in starts:
         stop = start + window
         measured = _relative_kick_lag(ref_segment[start:stop], corrected[start:stop], sr, bpm)
@@ -536,6 +817,13 @@ def _synchronize_and_verify_kicks(
             raise BeatSyncError(f'Kickphase im Blendenabschnitt ab {start / sr:.3f} s nicht messbar')
         if abs(measured[0]) > KICK_SYNC_MAX_ERROR_SECONDS:
             raise BeatSyncError(f'Kickphasenfehler im Blendenabschnitt ab {start / sr:.3f} s ueber 6 ms')
+        if evidence_windows is not None:
+            evidence_windows.append({"start_frame": start, "frames": window,
+                "relative_lag_s": float(measured[0]), "correlation": float(measured[1])})
+    if phase_evidence is not None:
+        phase_evidence.update({"basis": "relative_lowpass_envelope",
+            "window_frames": window, "period_s": 60./bpm, "tolerance_s": KICK_SYNC_MAX_ERROR_SECONDS,
+            "correction_frames": correction_frames, "windows": evidence_windows})
     return corrected
 
 
@@ -547,53 +835,107 @@ def _measure_reference_window(mono, sr, period, expected, method):
     return _beat_phase_from_fold(mono, sr, period, expected_phase=expected, minimum_beats=4)
 
 
-@lru_cache(maxsize=32)
-def _measure_reference_a(samples, dtype, sr, period, expected, method):
-    mono = np.frombuffer(samples, dtype=dtype)
-    return _measure_reference_window(mono, sr, period, expected, method)
+# Store only measurement summaries keyed to exact decoded PCM. No audio
+# arrays or raw byte buffers survive the call. Different source contexts,
+# blend lengths, methods, periods and window geometry cannot alias.
+_REFERENCE_A_CACHE = {}
+_REFERENCE_A_CACHE_LIMIT = 128
 
 
-def _synchronize_reference_kicks(a, b, sr, bpm, frames, phases, methods=('bass_fold', 'bass_fold')):
-    """Bekannte Beatphasen an den lokalen Audio-Attacks beider Decks prüfen."""
-    from .downbeat import BEATGRID_MIN_FOLD_LOCK
-    period = 60./bpm
-    if len(methods) != 2 or any(m not in ('bass_fold', 'native_attack_v1') for m in methods):
-        raise BeatSyncError('Unbekannte Referenz-Phasenmessung')
-    window = math.ceil(4*period*sr)
-    if frames < window or len(phases) != 2 or not all(math.isfinite(x) for x in phases):
+def _reference_window_layout(frames, sr, bpm):
+    period = 60. / bpm
+    window = math.ceil(4 * period * sr)
+    if frames < window:
         raise BeatSyncError('Referenz-Kickprüfung hat zu wenig Audio oder ungültige Phasen')
     starts = list(range(0, frames-window+1, window))
     if starts[-1] != frames-window:
         starts.append(frames-window)
-    def difference(x, y):
-        return (x-y+period/2) % period-period/2
-    def measured(segment, reference, method, *, deck_a=False):
-        deck = 'A' if deck_a else 'B'
-        error = ReferenceDeckABeatSyncError if deck_a else BeatSyncError
-        values = []
-        for start in starts:
-            expected = (reference-start/sr) % period
-            mono = np.asarray(segment[start:start+window]).mean(axis=1)
-            # Der Suchprozess rendert mehrere Paare. Gleiche Mono-Bytes
-            # belegen dieselbe Messung auch bei wechselndem Deck B.
-            if deck_a and mono.nbytes <= 1024 * 1024:
-                phase, lock = _measure_reference_a(
-                    mono.tobytes(), mono.dtype, sr, period, expected, method)
-            else:
-                phase, lock = _measure_reference_window(mono, sr, period, expected, method)
-            if phase is None or lock < BEATGRID_MIN_FOLD_LOCK:
-                raise error(f'Referenz-Kickphase ab {start/sr:.3f} s nicht messbar (Deck {deck})')
-            if abs(difference(phase, expected)) > KICK_SYNC_MAX_ERROR_SECONDS:
-                raise error(f'Referenz-Kickphase ab {start/sr:.3f} s über 6 ms (Deck {deck})')
-            values.append(phase)
-        return values
-    phases_a = measured(a, phases[0], methods[0], deck_a=True)
-    phases_b = measured(b, phases[1], methods[1])
-    shift = round(float(np.median([difference(y, x) for x, y in zip(phases_a, phases_b)]))*sr)
-    corrected = _ensure_len(_shift_segment(b, shift), len(b))
-    after = measured(corrected, phases[1]-shift/sr, methods[1])
-    if any(abs(difference(y, x)) > KICK_SYNC_MAX_ERROR_SECONDS for x, y in zip(phases_a, after)):
+    return period, window, tuple(starts)
+
+
+def _reference_difference(x, y, period):
+    return (x-y+period/2) % period-period/2
+
+
+def _measure_reference_deck(segment, sr, period, window, starts, reference, method, *, deck_a=False):
+    from .downbeat import BEATGRID_MIN_FOLD_LOCK
+    deck = 'A' if deck_a else 'B'
+    error = ReferenceDeckABeatSyncError if deck_a else BeatSyncError
+    values = []
+    for start in starts:
+        expected = (reference-start/sr) % period
+        mono = np.asarray(segment[start:start+window]).mean(axis=1)
+        phase, lock = _measure_reference_window(mono, sr, period, expected, method)
+        if phase is None or lock < BEATGRID_MIN_FOLD_LOCK:
+            raise error(f'Referenz-Kickphase ab {start/sr:.3f} s nicht messbar (Deck {deck})')
+        if abs(_reference_difference(phase, expected, period)) > KICK_SYNC_MAX_ERROR_SECONDS:
+            raise error(f'Referenz-Kickphase ab {start/sr:.3f} s über 6 ms (Deck {deck})')
+        values.append(phase)
+    return tuple(values)
+
+
+def _pcm_reference_digest(segment):
+    from hashlib import sha256
+    arr = np.ascontiguousarray(segment)
+    return arr.shape, arr.dtype.str, sha256(memoryview(arr).cast('B')).digest()
+
+
+def _preflight_reference_a(segment, sr, bpm, frames, reference, method, source_state, geometry):
+    if not math.isfinite(reference):
+        raise BeatSyncError('Referenz-Kickprüfung hat zu wenig Audio oder ungültige Phasen')
+    period, window, starts = _reference_window_layout(frames, sr, bpm)
+    pcm = _pcm_reference_digest(segment)
+    phase_key = (pcm, sr, period, window, starts, reference, method)
+    key = (source_state, geometry, phase_key)
+    cached = _REFERENCE_A_CACHE.get(key)
+    if cached is None:
+        phases = _measure_reference_deck(segment, sr, period, window, starts, reference, method, deck_a=True)
+        if len(_REFERENCE_A_CACHE) >= _REFERENCE_A_CACHE_LIMIT:
+            _REFERENCE_A_CACHE.pop(next(iter(_REFERENCE_A_CACHE)))
+        _REFERENCE_A_CACHE[key] = phases
+    else:
+        phases = cached
+    return {'key': phase_key, 'phases': phases, 'cached': cached is not None}
+
+
+def _synchronize_reference_kicks(a, b, sr, bpm, frames, phases, methods=('bass_fold', 'bass_fold'), *, preserve_cue=False, reference_a_preflight=None, phase_evidence=None):
+    """Known reference checks with optional exact-content A evidence."""
+    if len(methods) != 2 or any(m not in ('bass_fold', 'native_attack_v1') for m in methods):
+        raise BeatSyncError('Unbekannte Referenz-Phasenmessung')
+    if len(phases) != 2 or not all(math.isfinite(x) for x in phases):
+        raise BeatSyncError('Referenz-Kickprüfung hat zu wenig Audio oder ungültige Phasen')
+    period, window, starts = _reference_window_layout(frames, sr, bpm)
+    if reference_a_preflight is not None:
+        actual_key = (_pcm_reference_digest(a), sr, period, window, starts, phases[0], methods[0])
+        phases_a = reference_a_preflight['phases'] if reference_a_preflight['key'] == actual_key else None
+    else:
+        phases_a = None
+    if phases_a is None:
+        phases_a = _measure_reference_deck(a, sr, period, window, starts, phases[0], methods[0], deck_a=True)
+    phases_b = _measure_reference_deck(b, sr, period, window, starts, phases[1], methods[1])
+    shift = 0 if preserve_cue else round(float(np.median([_reference_difference(y, x, period) for x, y in zip(phases_a, phases_b)]))*sr)
+    if shift == 0:
+        # Exact same source, crop, reference, PCM and window layout: measuring
+        # the unchanged B again cannot add independent evidence. Still compare
+        # every relative A/B phase below. Nonzero legacy correction remeasures.
+        corrected = b
+        after = phases_b
+    else:
+        corrected = _ensure_len(_shift_segment(b, shift), len(b))
+        after = _measure_reference_deck(corrected, sr, period, window, starts, phases[1]-shift/sr, methods[1])
+    if any(abs(_reference_difference(y, x, period)) > KICK_SYNC_MAX_ERROR_SECONDS for x, y in zip(phases_a, after)):
         raise BeatSyncError('Relative Referenz-Kickphasen überschreiten 6 ms')
+    if phase_evidence is not None:
+        phase_evidence.update({"basis": "independent_reference_phase",
+            "window_frames": window, "period_s": period, "tolerance_s": KICK_SYNC_MAX_ERROR_SECONDS,
+            "methods": list(methods), "correction_frames": shift,
+            "windows": [
+                {"start_frame": start, "frames": window,
+                 "phase_a_s": float(x), "phase_b_s": float(y),
+                 "reference_a_s": float((phases[0]-start/sr)%period),
+                 "reference_b_s": float((phases[1]-shift/sr-start/sr)%period),
+                 "relative_lag_s": float(_reference_difference(y, x, period))}
+                for start, x, y in zip(starts, phases_a, after)]})
     return corrected
 
 
@@ -616,7 +958,8 @@ def _align_beat_phase(ref_seg: np.ndarray, seg_b: np.ndarray,
                       known_first_beat_b: float | None = None,
                       lead_frames: int = 0,
                       bar_aligned: bool = False,
-                      bar_grid_frames: int | None = None) -> np.ndarray:
+                      bar_grid_frames: int | None = None,
+                      *, preserve_cue: bool = False) -> np.ndarray:
     """
     Verschiebt seg_b, sodass sein Beat-Raster auf das von ref_seg (Track A im
     Crossfade-Bereich) faellt.
@@ -645,6 +988,16 @@ def _align_beat_phase(ref_seg: np.ndarray, seg_b: np.ndarray,
     """
     lead_frames = max(0, min(int(lead_frames), len(seg_b)))
     if bpm <= 0 or len(ref_seg) < sr or len(seg_b) < sr:
+        return seg_b[lead_frames:]
+    if preserve_cue:
+        # The plan and the exported cue name the same source position. Never
+        # select an earlier period to repair a few ms of phase error. Strict
+        # DSP verifies the nominal blend and performs only local correction.
+        if bar_aligned and known_first_beat_a is not None and known_first_beat_b is not None:
+            period = (bar_grid_frames / sr if bar_grid_frames is not None else METER * 60.0 / bpm)
+            delta = (known_first_beat_b - lead_frames / sr - known_first_beat_a + period / 2) % period - period / 2
+            if abs(delta) > KICK_SYNC_MAX_ERROR_SECONDS + 1.0 / sr:
+                raise BeatSyncError('Musikalischer Mix-In liegt nicht auf der bestaetigten Taktphase')
         return seg_b[lead_frames:]
     beat_len = int(round(60.0 / bpm * sr))
     if beat_len <= 0:
@@ -1205,10 +1558,96 @@ def _bass_handover_envelopes(
     return half, bass_a_env, bass_b_env
 
 
+def _weighted_signal_level(signal):
+    rms = float(np.sqrt(np.mean(np.square(signal, dtype=np.float64))))
+    peak = float(np.max(np.abs(signal)))
+    return {"rms": rms, "peak": peak,
+            "dbfs_rms": 20 * math.log10(rms) if rms > 0 else None,
+            "exact_zero": peak == 0.0}
+
+
+def _weighted_blend_diagnostics(config, mixed, bands, envelopes, phase_boundaries,
+                                raw_windows, scope):
+    """Inspect actual EQ contributions without changing the mixed signal.
+
+    This is exact pre-global sum evidence, not independent perceptual audibility
+    or a new harmonic acceptance gate. Never promote uncertain raw harmony.
+    """
+    from .models import camelot_relation_score
+    sr, frames = config.sr, config.cf_frames
+    wanted = []
+    for raw in raw_windows:
+        if scope == "all" or raw['status'] != 'measured_compatible':
+            wanted.append((round(raw['start_s'] * sr), round(raw['end_s'] * sr)))
+    base = {"scope": scope, "stage": "actual_eq_weighted_pre_global_dynamics",
+            "musical_clearance": False, "independent_tuning": "not_measured",
+            "total_frames": frames, "requested_frames": sum(b-a for a,b in wanted)}
+    if not wanted:
+        return dict(base, status="not_needed_no_raw_uncertain_windows", covered_frames=0, windows=[])
+    if any(not (0 <= lo < hi <= frames) for lo, hi in wanted) or len(mixed) != frames:
+        raise ValueError("Ungültiger gewichteter Diagnosebereich")
+    step = max(1, round(2 * METER * 60.0 / config.bpm_a * sr))
+    special = {0, frames, *phase_boundaries, *(i for pair in wanted for i in pair)}
+    cuts = sorted(special | {i for i in range(step,frames,step)
+                             if all(abs(i-j)>2 for j in special)})
+    report = []
+    covered = 0
+    maximum_error = 0.0
+    for lo, hi in zip(cuts, cuts[1:]):
+        if hi <= lo or not any(lo >= a and hi <= b for a,b in wanted):
+            continue
+        def contribution(side):
+            out, levels = None, {}
+            for band in ('bass','mids','highs'):
+                part = bands[side][band][lo:hi] * envelopes[side][band][lo:hi]
+                levels[band] = _weighted_signal_level(part)
+                out = part.copy() if out is None else out + part
+            return out, levels
+        a, levels_a = contribution('a')
+        b, levels_b = contribution('b')
+        expected = mixed[lo:hi]
+        reconstructed = (a+b).astype(expected.dtype)
+        error = float(np.max(np.abs(reconstructed - expected)))
+        bound = float(np.finfo(expected.dtype).eps*8*max(1.0,float(np.max(np.abs(expected)))))
+        if not math.isfinite(error) or error > bound:
+            raise ValueError("Gewichtete Beiträge stimmen nicht mit EQ-Summe überein")
+        maximum_error=max(maximum_error,error)
+        covered += hi-lo
+        def inspect(signal):
+            level = _weighted_signal_level(signal)
+            if level['exact_zero']:
+                return {"level":level, "status":"exact_zero", "tonal":None}
+            if len(signal) < sr:
+                return {"level":level, "status":"too_short_for_tonal_estimate", "tonal":None}
+            tonal = _measure_local_key(signal,sr)
+            return {"level":level, "status":tonal['signal_status'], "tonal":tonal}
+        ma, mb = inspect(a), inspect(b)
+        ra, rb = ma['level']['rms'], mb['level']['rms']
+        ta, tb = ma['tonal'], mb['tonal']
+        relation=None
+        if ta and tb and ta.get('key') and tb.get('key'):
+            relation=camelot_relation_score(ta['key'],tb['key'],harmonic_strictness=7,allow_experimental=True)
+        status = ('one_deck_absent_exact' if ra==0 or rb==0 else
+                  'weighted_possible_clash' if relation is not None and relation<=15 else
+                  'weighted_candidate_relation_unconfirmed' if relation is not None else
+                  'weighted_percussive_dominance_unconfirmed' if 'percussive_dominant_unconfirmed' in (ma['status'],mb['status']) else
+                  'dual_contribution_unconfirmed')
+        report.append(dict(start_s=lo/sr,end_s=hi/sr,frames=hi-lo,deck_a=ma,deck_b=mb,
+                           a_bands=levels_a,b_bands=levels_b,
+                           relative_b_minus_a_db=20*math.log10(rb/ra) if ra>0 and rb>0 else None,
+                           candidate_relation=relation,status=status,
+                           reconstruction_max_abs_error=error,reconstruction_roundoff_bound=bound))
+    if covered != base['requested_frames']:
+        raise ValueError("Gewichtete Diagnose deckt nicht den angeforderten Bereich ab")
+    return dict(base,status="diagnostic_only_unconfirmed",covered_frames=covered,
+                max_abs_reconstruction_error=maximum_error,windows=report)
+
+
 def _apply_eq_crossfade(
     seg_a: np.ndarray,       # (cf_frames, 2) float32 — Track A im Crossfade
     seg_b: np.ndarray,       # (cf_frames, 2) float32 — Track B im Crossfade
     config: EqCrossfadeConfig,
+    *, weighted_observer=None,
 ) -> np.ndarray:
     """
     Wendet hochpraezise, echt verdrahtete EQ- und DSP-Effekte fuer DJ-Übergänge an.
@@ -1395,7 +1834,19 @@ def _apply_eq_crossfade(
         # Standard-Fallback bei unkonfigurierten Typen: linearer Crossfade
         mixed = seg_a * fo + seg_b * fi
 
-    return mixed.astype(np.float32)
+    result = mixed.astype(np.float32)
+    if weighted_observer is not None and t_type == "pro_eq_swap":
+        # Reuse this actual EQ's arrays and exact gain envelopes; no second
+        # filter/render or whole-deck copy. Observer never modifies audio.
+        weighted_observer(
+            result,
+            {'a':{'bass':bass_a,'mids':mids_a,'highs':highs_a},
+             'b':{'bass':bass_b,'mids':mids_b,'highs':highs_b}},
+            {'a':{'bass':bass_a_env,'mids':mids_a_env,'highs':highs_a_env},
+             'b':{'bass':bass_b_env,'mids':mids_b_env,'highs':highs_b_env}},
+            (quarter, half, min(half+max(1,int(.05*config.sr)),config.cf_frames), three_quarters),
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------

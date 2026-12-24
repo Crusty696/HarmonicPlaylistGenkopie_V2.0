@@ -48,6 +48,7 @@ def _validated_timeline_plan(
     edge_index: int,
     duration_a: float,
     duration_b: float,
+    source_b_rate: float = 1.0,
 ) -> tuple[float, float, float]:
     """Validiert den unveraendert zu uebernehmenden Plan einer Kante."""
     edge = f"Kante {edge_index + 1}->{edge_index + 2}"
@@ -64,7 +65,7 @@ def _validated_timeline_plan(
         raise ValueError(f"{edge}: Overlap muss positiv sein")
     if not (0.0 <= mix_out and mix_out + overlap <= duration_a):
         raise ValueError(f"{edge}: Mix-Out oder Overlap liegt ausserhalb von Track A")
-    if not (0.0 <= mix_in and mix_in + overlap <= duration_b):
+    if not (0.0 <= mix_in and mix_in + overlap * source_b_rate <= duration_b):
         raise ValueError(f"{edge}: Mix-In oder Overlap liegt ausserhalb von Track B")
     return mix_out, mix_in, overlap
 
@@ -86,6 +87,7 @@ def _calculate_timeline_entries(
     durations = [
         _timeline_track_duration(track, i) for i, track in enumerate(tracks)
     ]
+    rates = [1.0] * max(0, n - 1)
     plans: list[Optional[tuple[float, float, float]]] = [None] * max(0, n - 1)
 
     for edge_index in range(n - 1):
@@ -95,8 +97,10 @@ def _calculate_timeline_entries(
             else None
         )
         if plan is not None:
+            from .verified_playlist import _source_b_rate
+            rates[edge_index] = _source_b_rate(tracks[edge_index], tracks[edge_index + 1])
             plans[edge_index] = _validated_timeline_plan(
-                plan, edge_index, durations[edge_index], durations[edge_index + 1]
+                plan, edge_index, durations[edge_index], durations[edge_index + 1], rates[edge_index]
             )
 
     for index in range(1, n - 1):
@@ -105,9 +109,10 @@ def _calculate_timeline_entries(
         if incoming is not None and outgoing is not None:
             incoming_mix_in = incoming[1]
             outgoing_mix_out = outgoing[0]
-            if not incoming_mix_in < outgoing_mix_out:
+            incoming_end = incoming_mix_in + incoming[2] * rates[index - 1]
+            if outgoing_mix_out < incoming_end - 1e-9:
                 raise ValueError(
-                    f"Track {index + 1}: eingehender Mix-In muss vor "
+                    f"Track {index + 1}: eingehende Blende muss vor "
                     "ausgehendem Mix-Out liegen"
                 )
 
@@ -118,17 +123,21 @@ def _calculate_timeline_entries(
         mix_in = plan_in[1] if plan_in is not None else 0.0
         mix_out = plan_out[0] if plan_out is not None else track_dur
 
+        # B is stretched only during its incoming blend. After the blend
+        # the remaining source plays at native rate; account for the delta
+        # between source consumed and elapsed output time exactly once.
+        incoming_delta = plan_in[2] * (1.0 - rates[i - 1]) if plan_in is not None else 0.0
         if plan_out is not None:
             overlap = plan_out[2]
-            playing_duration = mix_out - mix_in + overlap
+            playing_duration = mix_out - mix_in + overlap + incoming_delta
             transition_planned: Optional[bool] = True
         else:
             overlap = 0.0
-            playing_duration = track_dur - mix_in
+            playing_duration = track_dur - mix_in + incoming_delta
             transition_planned = False if i < n - 1 else None
 
         end_time = current_time + playing_duration
-        next_start = current_time + mix_out - mix_in
+        next_start = current_time + mix_out - mix_in + incoming_delta
 
         entries.append(
             SetTimelineEntry(

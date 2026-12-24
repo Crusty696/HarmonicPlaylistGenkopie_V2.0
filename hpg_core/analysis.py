@@ -3,7 +3,7 @@ from __future__ import annotations  # Python 3.9 compatibility for | type hints
 import json
 import logging
 import math
-from .mix_analyser_metadata import collection_key, read_collection_metadata
+from .mix_analyser_metadata import collection_key, metadata_signature, read_collection_metadata
 import os
 import time
 from bisect import bisect_left
@@ -16,6 +16,8 @@ from .track_metadata import (
     _mutagen_text_value as _mutagen_text_value,
     extract_bpm_from_tags,
     extract_metadata,
+    collection_metadata_snapshot,
+    collection_name_provenance,
     mutagen as mutagen,
     parse_filename_for_metadata as parse_filename_for_metadata,
 )
@@ -294,6 +296,7 @@ def _validate_track_beatgrid(
     diagnostics: dict | None = None,
     window_starts=None,
     phase_method='bass_fold',
+    require_attack=False,
 ) -> BeatgridValidation:
     """Laedt bis zu drei getrennte Fenster und prueft deren reale Kickphase."""
     if diagnostics is not None:
@@ -333,10 +336,19 @@ def _validate_track_beatgrid(
         [float(point["time"]) for point in grid_points]
         if grid_points is not None else None
     )
-    return validate_beatgrid_windows(
+    validation = validate_beatgrid_windows(
         windows, sample_rate, bpm, anchor=anchor, grid_times=grid_times,
         collect_diagnostics=True, phase_method=phase_method,
     )
+    if require_attack and validation.status == 'verified':
+        # Der Fallback muss denselben Anker auf denselben Samples doppelt belegen.
+        attack = validate_beatgrid_windows(
+            windows, sample_rate, bpm, anchor=anchor, grid_times=grid_times,
+            collect_diagnostics=True, phase_method='native_attack_v1',
+        )
+        if attack.status != 'verified':
+            return attack
+    return validation
 
 def _check_audio_phase_evidence(file_path, duration, bpm, anchor, head, sr, baseline):
     """Prüfe widersprüchliche DSP-Fenster ohne das Raster zu verschieben.
@@ -2263,7 +2275,7 @@ def _apply_kick_evidence(file_path, duration, bpm, y, sr, grid, reference_bpm):
     return result
 
 
-def _build_model_grid(file_path, duration, y, sr):
+def _build_model_grid(file_path, duration, y, sr, *, diagnostics=None):
     """Eigenes Raster fuer Tracks ohne Rekordbox-Raster, ohne rekordbox.exe.
 
     Beatmodelle nur an kickreichen Fenstern; ein gemeinsames Raster wird erst
@@ -2274,14 +2286,21 @@ def _build_model_grid(file_path, duration, y, sr):
     from .ai_models.native_evidence_energy import source_energy
     from .grid_evidence import evaluate_grid, pick_kick_rich_starts
     from .model_grid import fit_model_grid
+    diag = diagnostics if isinstance(diagnostics, dict) else {}
+    diag.clear()
+    diag.update(reason='not_started', starts=None, beat_windows=None)
     try:
         energy = source_energy(file_path, duration, y, sr, _load_analysis_audio)
         starts = pick_kick_rich_starts(energy, _BEATGRID_WINDOW_SECONDS)
         if not starts:
+            diag['reason'] = 'no_kick_rich_starts'
             return None
+        diag['starts'] = tuple(float(start) for start in starts)
         beat_windows = _collect_beat_windows(file_path, duration, y, sr, window_starts=starts)
+        diag['beat_windows'] = beat_windows
         grid = fit_model_grid(beat_windows)
         if grid is None:
+            diag['reason'] = 'fit_model_grid_rejected'
             return None
         clips, rate = [], None
         for start in starts:
@@ -2291,6 +2310,9 @@ def _build_model_grid(file_path, duration, y, sr):
             clips.append((float(start), np.asarray(audio)))
         evidence = evaluate_grid(clips, rate, grid.bpm, grid.anchor_s)
         if evidence.method != 'native_attack_v1' or evidence.verdict not in {'aligned', 'constant_offset'}:
+            diag['reason'] = 'attack_evidence_rejected'
+            diag['evidence_method'] = evidence.method
+            diag['evidence_verdict'] = evidence.verdict
             return None
         anchor = grid.anchor_s
         if evidence.verdict == 'constant_offset':
@@ -2300,10 +2322,15 @@ def _build_model_grid(file_path, duration, y, sr):
             file_path, duration, grid.bpm, anchor, head_audio=y, head_sr=sr,
             diagnostics=details, window_starts=starts, phase_method='native_attack_v1')
     except (OSError, RuntimeError, ValueError, sf.LibsndfileError) as error:
+        diag['reason'] = f'error:{type(error).__name__}'
         logger.warning('Eigenes Modellraster nicht moeglich: %s', type(error).__name__)
         return None
     if validation.status != 'verified' or details.get('decode_failures'):
+        diag['reason'] = 'final_validation_rejected'
+        diag['validation_status'] = validation.status
+        diag['decode_failures'] = len(details.get('decode_failures') or ())
         return None
+    diag['reason'] = 'adopted'
     decision = dict(
         source='audio', method='model_grid', anchor_s=float(anchor),
         confidence=grid.confidence, reference=None,
@@ -2949,7 +2976,8 @@ def _phrase_phase_usable(source, status, usage_blocked, grid_usable):
 
 def _resolve_track_anchor(file_path, duration, bpm, y, sr, rekordbox_grid,
                           beat_windows, *, reference_bpm=None, reference_attempt=None,
-                          phrase_unit=None, reference_path_match="unknown", native_context=None):
+                          phrase_unit=None, reference_path_match="unknown", native_context=None,
+                          window_starts=None):
     """Importiertes Grid bevorzugen; bestätigte native Analyse als Kandidat nutzen."""
     if native_context is not None and native_context.get('accepted'):
         native = native_context['analysis']
@@ -3054,9 +3082,11 @@ def _resolve_track_anchor(file_path, duration, bpm, y, sr, rekordbox_grid,
     diagnostic, details = {}, {}
     anchor, confidence = _estimate_audio_downbeat(y, sr, bpm, file_path=file_path,
                                                  duration=duration, diagnostics=diagnostic)
+    grid_kwargs = {'window_starts': window_starts} if window_starts is not None and not rekordbox_grid else {}
     validation = _validate_track_beatgrid(file_path, duration, bpm, anchor,
-                                         head_audio=y, head_sr=sr, diagnostics=details)
-    if not rekordbox_grid and reference is None and not details.get('decode_failures'):
+                                         head_audio=y, head_sr=sr, diagnostics=details,
+                                         **(dict(grid_kwargs, require_attack=True) if grid_kwargs else {}))
+    if not grid_kwargs and not rekordbox_grid and reference is None and not details.get('decode_failures'):
         validation = _check_audio_phase_evidence(
             file_path, duration, bpm, anchor, y, sr, validation)
     neural = dict(reason='no_candidates', transient=bool(details.get('decode_failures') or
@@ -3153,11 +3183,13 @@ def _resolve_track_anchor(file_path, duration, bpm, y, sr, rekordbox_grid,
             return (*baseline, baseline_phrase)
 
     return _resolve_model_audio_anchor(
-        file_path, duration, bpm, y, sr, beat_windows, baseline, baseline_phrase)
+        file_path, duration, bpm, y, sr, beat_windows, baseline, baseline_phrase,
+        **grid_kwargs)
 
 
 def _resolve_model_audio_anchor(file_path, duration, bpm, y, sr, beat_windows,
-                                baseline, baseline_phrase, *, phase_method='bass_fold'):
+                                baseline, baseline_phrase, *, phase_method='bass_fold',
+                                window_starts=None):
     """Gemeinsame sechs Modell-/Audiobelege für native und bisherige Anker."""
     decision = baseline[6]
     neural = decision['neural']
@@ -3264,7 +3296,9 @@ def _resolve_model_audio_anchor(file_path, duration, bpm, y, sr, beat_windows,
     final_details = {}
     try:
         final = _validate_track_beatgrid(file_path, duration, bpm, selected_anchor,
-            head_audio=y, head_sr=sr, diagnostics=final_details, phase_method=phase_method)
+            head_audio=y, head_sr=sr, diagnostics=final_details, phase_method=phase_method,
+            **({'window_starts': window_starts, 'require_attack': phase_method == 'bass_fold'}
+               if window_starts is not None else {}))
     except Exception as error:
         neural.update(reason='final_grid_error', transient=True)
         logger.warning('Neuronale Gesamtgridprüfung: %s', type(error).__name__)
@@ -3449,6 +3483,33 @@ def _finalize_analyzed_track(track, *, cache_key, cache_policy,
     )
 
 
+def _needs_grid_evidence_repair(track: Track) -> bool:
+    """Target old verified rows whose recorded windows were not independent."""
+    if track.beatgrid_status != "verified":
+        return False
+    grid = track.measurement_diagnostics.get("grid", {})
+    windows = grid.get("window_diagnostics")
+    if not windows:
+        # Older diagnostics may be absent. Do not declare them proven faulty
+        # or trigger blanket reanalysis; strict transition verification remains.
+        return False
+    measured = []
+    for row in windows:
+        start, length = row.get("offset_seconds"), row.get("duration_seconds")
+        if (row.get("reason") == "measured" and isinstance(start, (int, float))
+                and isinstance(length, (int, float)) and length > 0
+                and np.isfinite(start) and np.isfinite(length)):
+            measured.append((start + length, start))
+    # Greedy by end time finds the maximum cardinality of disjoint intervals.
+    end = -float("inf")
+    checked = 0
+    for stop, start in sorted(measured):
+        if start >= end:
+            checked += 1
+            end = stop
+    return checked < 3
+
+
 @cue_service.track_session
 def analyze_track(file_path: str, *, cache_policy: str = "reuse",
                   native_snapshot=None, refresh_cached_features: bool = False) -> Track | None:
@@ -3523,6 +3584,17 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
                 )
                 rekordbox_data = None
 
+    # Read external fallback once, bind the very same metadata to analysis and
+    # the cache key. Metadata changes independently from the audio timestamps.
+    external_metadata = read_collection_metadata(file_path)
+    preferred_artist = getattr(rekordbox_data, "artist", None)
+    preferred_title = getattr(rekordbox_data, "title", None)
+    metadata_values, consumed_names = collection_name_provenance(
+        file_path, external_metadata, preferred_artist=preferred_artist,
+        preferred_title=preferred_title)
+    external_tempo_and_key = {} if rekordbox_data and rekordbox_data.bpm else external_metadata
+    external_provenance = metadata_signature(external_tempo_and_key, consumed_names=consumed_names)
+    rekordbox_signature += external_provenance
     cue_source_signature = _cue_source_signature(file_path, rekordbox_signature)
     try:
         neural_identity = cue_service.core_fingerprint()
@@ -3548,6 +3620,10 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
             connection = sqlite3.connect(
                 Path(caching.CACHE_FILE).resolve().as_uri() + "?mode=ro", uri=True)
             try:
+                marker = connection.execute(
+                    "SELECT filepath, version, data FROM cache WHERE key = 'version'").fetchone()
+                if not caching._cache_marker_is_current(marker):
+                    return None
                 row = connection.execute(
                     "SELECT filepath, data FROM cache WHERE key = ? AND version = ?",
                     (cache_key, caching.CACHE_VERSION),
@@ -3562,7 +3638,8 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
                     or caching.cache_path_identity(stored_path) != caching.cache_path_identity(file_path)
                     or generate_cache_key(file_path, track.rekordbox_signature) != cache_key
                     or track.analysis_mode not in VALID_ANALYSIS_MODES
-                    or needs_refiner_repair(track.native_beat_analysis)):
+                    or needs_refiner_repair(track.native_beat_analysis)
+                    or _needs_grid_evidence_repair(track)):
                 return None
             track.analysis_origin = "cache"
             return track
@@ -3580,10 +3657,12 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
 
     preserved_features = None
     from .ai_models.native_track_beats import needs_refiner_repair
-    if cached_track is not None and needs_refiner_repair(cached_track.native_beat_analysis):
+    if cached_track is not None and (
+            needs_refiner_repair(cached_track.native_beat_analysis)
+            or _needs_grid_evidence_repair(cached_track)):
         preserved_features = _preserve_repair_features(cached_track)
         cached_track = None
-        logger.info('Alte native Refinerablehnung wird einmal gezielt neu analysiert: %s',
+        logger.info('Alte unzureichende Refiner-/Grid-Evidenz wird gezielt neu analysiert: %s',
                     os.path.basename(file_path))
 
     if cached_track:
@@ -3629,7 +3708,7 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
     logger.info(f"Analysiere: {os.path.basename(file_path)}")
 
     if rekordbox_data and rekordbox_data.bpm:
-        return _analyze_rekordbox_path(
+        result = _analyze_rekordbox_path(
             cache_key=cache_key,
             cache_policy=cache_policy,
             cue_source_signature=cue_source_signature,
@@ -3641,26 +3720,43 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
             rekordbox_importer=rekordbox_importer,
             rekordbox_signature=rekordbox_signature,
             preserved_features=preserved_features,
+            metadata_values=metadata_values, external_metadata=external_metadata,
         )
-    return _analyze_audio_path(
-        cache_key=cache_key,
-        cache_policy=cache_policy,
-        cue_source_signature=cue_source_signature,
-        file_duration=file_duration,
-        file_path=file_path,
-        native_snapshot=native_snapshot,
-        neural_identity=neural_identity,
-        rekordbox_data=rekordbox_data,
-        rekordbox_importer=rekordbox_importer,
-        rekordbox_signature=rekordbox_signature,
-        preserved_features=preserved_features,
-    )
+    else:
+        result = _analyze_audio_path(
+            cache_key=cache_key,
+            cache_policy=cache_policy,
+            cue_source_signature=cue_source_signature,
+            file_duration=file_duration,
+            file_path=file_path,
+            native_snapshot=native_snapshot,
+            neural_identity=neural_identity,
+            rekordbox_data=rekordbox_data,
+            rekordbox_importer=rekordbox_importer,
+            rekordbox_signature=rekordbox_signature,
+            preserved_features=preserved_features,
+            external_metadata=external_metadata, metadata_values=metadata_values,
+        )
+    if result is not None:
+        if generate_cache_key(file_path, rekordbox_signature) != cache_key:
+            logger.warning("Source changed during analysis; result rejected: %s", file_path)
+            return None
+        current_external = read_collection_metadata(file_path)
+        if current_external != external_metadata:
+            _, current_names = collection_name_provenance(
+                file_path, current_external, preferred_artist=preferred_artist,
+                preferred_title=preferred_title)
+            current_tempo_and_key = {} if rekordbox_data and rekordbox_data.bpm else current_external
+            if metadata_signature(current_tempo_and_key, consumed_names=current_names) != external_provenance:
+                logger.warning("External metadata changed during analysis; result rejected: %s", file_path)
+                return None
+    return result
 
 
 def _analyze_rekordbox_path(
     *, cache_key, cache_policy, cue_source_signature, file_duration, file_path,
     native_snapshot, neural_identity, rekordbox_data, rekordbox_importer,
-    rekordbox_signature, preserved_features=None,
+    rekordbox_signature, preserved_features=None, metadata_values=None, external_metadata=None,
 ):
     # Rekordbox data available - use it!
     analysis_degraded = False  # AUDIT-FIX A-02: markiert Load-Fehlschlag
@@ -3668,8 +3764,14 @@ def _analyze_rekordbox_path(
         f"Rekordbox-Daten: BPM={rekordbox_data.bpm}, Key={rekordbox_data.camelot_code}"
     )
 
-    # Still extract ID3 tags (Rekordbox might have different metadata)
-    artist_id3, title_id3, genre_id3 = extract_metadata(file_path)
+    # Still extract ID3 tags (Rekordbox might have different metadata).
+    if metadata_values is None:
+        if external_metadata is None:
+            metadata_values = extract_metadata(file_path)
+        else:
+            with collection_metadata_snapshot(file_path, external_metadata):
+                metadata_values = extract_metadata(file_path)
+    artist_id3, title_id3, genre_id3 = metadata_values
 
     # Prefer Rekordbox metadata, fallback to ID3
     artist = rekordbox_data.artist or artist_id3
@@ -4167,13 +4269,19 @@ def _analyze_rekordbox_path(
 def _analyze_audio_path(
     *, cache_key, cache_policy, cue_source_signature, file_duration, file_path,
     native_snapshot, neural_identity, rekordbox_data, rekordbox_importer,
-    rekordbox_signature, preserved_features=None,
+    rekordbox_signature, preserved_features=None, external_metadata=None, metadata_values=None,
 ):
     # Kein Rekordbox-Tempo: BPM kommt aus dem Audio. Ein vorhandener, aber in
     # Rekordbox noch nicht analysierter Datensatz bleibt fuer unabhaengige
     # Metadaten (Artist/Title/Genre, validierter Key, Cues/ANLZ) nutzbar.
     logger.info("Volle Librosa-Analyse (kein nutzbares Rekordbox-Tempo)")
-    artist_id3, title_id3, genre_id3 = extract_metadata(file_path)
+    if metadata_values is None:
+        if external_metadata is None:
+            metadata_values = extract_metadata(file_path)
+        else:
+            with collection_metadata_snapshot(file_path, external_metadata):
+                metadata_values = extract_metadata(file_path)
+    artist_id3, title_id3, genre_id3 = metadata_values
     if rekordbox_data is not None:
         artist = rekordbox_data.artist or artist_id3
         title = rekordbox_data.title or title_id3
@@ -4209,7 +4317,8 @@ def _analyze_audio_path(
         # Nachkommastellen genau), aber der FAKTOR wird gegen das Audio
         # geprueft. Nur wenn ein einfaches Vielfaches des Tags das gemessene
         # Tempo deutlich besser trifft, wird korrigiert.
-        external = read_collection_metadata(file_path)
+        external = (read_collection_metadata(file_path) if external_metadata is None
+                    else external_metadata)
         tag_bpm = extract_bpm_from_tags(file_path) or external.get('bpm')
         if tag_bpm is not None:
             bpm = tag_bpm
@@ -4304,6 +4413,7 @@ def _analyze_audio_path(
         native_context = _prepare_native_beats(file_path, duration, y, sr,
             **({'snapshot': native_snapshot} if native_snapshot is not None else {}))
         own_grid = None
+        fallback_window_starts = None
         if native_context['accepted']:
             bpm = native_context['analysis']['bpm']
             reference_attempt, beat_windows = _native_reference_candidate_windows(
@@ -4314,13 +4424,25 @@ def _analyze_audio_path(
             )
             tempo_transient, tempo_diagnostic = False, None
         else:
+            model_grid_diag = {}
             own_grid = (None if rekordbox_grid
-                        else _build_model_grid(file_path, duration, y, sr))
+                        else _build_model_grid(file_path, duration, y, sr,
+                                               diagnostics=model_grid_diag))
             if own_grid is not None:
                 bpm, beat_windows = own_grid['bpm'], own_grid['beat_windows']
                 reference_attempt, tempo_transient, tempo_diagnostic = None, False, None
             else:
-                beat_windows = _collect_beat_windows(file_path, duration, y, sr)
+                if model_grid_diag:
+                    logger.info(
+                        'Eigenes Modellraster verworfen (reason=%s, starts=%s)',
+                        model_grid_diag.get('reason'), model_grid_diag.get('starts'),
+                    )
+                reused_windows = model_grid_diag.get('beat_windows')
+                if reused_windows:
+                    beat_windows = reused_windows
+                    fallback_window_starts = model_grid_diag.get('starts')
+                else:
+                    beat_windows = _collect_beat_windows(file_path, duration, y, sr)
                 bpm, reference_attempt, tempo_transient, tempo_diagnostic = _resolve_track_tempo(
                     file_path, duration, bpm, y, sr, rekordbox_grid, beat_windows,
                     reference_bpm=rekordbox_data.bpm if rekordbox_data is not None else None,
@@ -4393,7 +4515,8 @@ def _analyze_audio_path(
                 file_path, duration, bpm, y, sr, rekordbox_grid, beat_windows,
                 reference_bpm=rekordbox_data.bpm if rekordbox_data is not None else None,
                 reference_attempt=reference_attempt, phrase_unit=phrase_unit, native_context=native_context,
-                reference_path_match=getattr(rekordbox_data, "path_match", "unknown")))
+                reference_path_match=getattr(rekordbox_data, "path_match", "unknown"),
+                **({'window_starts': fallback_window_starts} if fallback_window_starts is not None else {})))
         anchor_decision["neural"]["transient"] |= tempo_transient or native_context.get('transient', False)
         phrase_usage_blocked = bar_position_usage_blocked(anchor_decision)
         bar_position_status = _classify_bar_position_status(

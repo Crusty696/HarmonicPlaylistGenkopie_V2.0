@@ -545,11 +545,34 @@ def _cache_marker_is_current(marker) -> bool:
     return marker == ("system", CACHE_VERSION, "metadata")
 
 
+def _archive_stale_rows(conn, where, params, reason):
+    """Retain exact old rows before removing them from the active index."""
+    conn.execute("CREATE TABLE IF NOT EXISTS cache_history ("
+                 "key TEXT, filepath TEXT, version INTEGER, data TEXT, reason TEXT, archived_at TEXT)")
+    conn.execute("INSERT INTO cache_history SELECT key, filepath, version, data, ?, ? "
+                 "FROM cache WHERE " + where,
+                 (reason, datetime.now(timezone.utc).isoformat(), *params))
+    conn.execute("DELETE FROM cache WHERE " + where, params)
+
+
 def _reset_cache_rows(conn: sqlite3.Connection) -> None:
-    """Ersetzt alle Cache-Zeilen atomar durch den kanonischen Marker."""
-    conn.execute("DELETE FROM cache")
+    """Recover valid current rows; archive incompatible rows, never discard them."""
+    _archive_stale_rows(conn,
+                        "key <> 'version' AND (version IS NULL OR version <> ?)",
+                        (CACHE_VERSION,), "obsolete_cache_version")
+    rows = conn.execute("SELECT key, filepath, data FROM cache WHERE key <> 'version'")
+    invalid = []
+    for key, filepath, raw in rows:
+        try:
+            data = validate_track_dict(json.loads(raw))
+            if data["filePath"] != filepath:
+                raise CacheValidationError("inconsistent file path")
+        except (ValueError, TypeError, OverflowError, KeyError, CacheValidationError):
+            invalid.append(key)
+    for key in invalid:
+        _archive_stale_rows(conn, "key = ?", (key,), "invalid_cache_marker_record")
     conn.execute(
-        "INSERT INTO cache (key, filepath, version, data) "
+        "INSERT OR REPLACE INTO cache (key, filepath, version, data) "
         "VALUES ('version', 'system', ?, 'metadata')",
         (CACHE_VERSION,),
     )
@@ -585,10 +608,9 @@ def init_cache() -> None:
                 conn.commit()
                 logger.info(f"Cache-Marker initialisiert (Version {CACHE_VERSION})")
             else:
-                cursor.execute(
-                    "DELETE FROM cache WHERE key <> 'version' AND (version IS NULL OR version <> ?)",
-                    (CACHE_VERSION,),
-                )
+                _archive_stale_rows(
+                    conn, "key <> 'version' AND (version IS NULL OR version <> ?)",
+                    (CACHE_VERSION,), "obsolete_cache_version")
                 conn.commit()
 
         conn.close()
@@ -610,12 +632,55 @@ def cache_path_identity(file_path: str) -> str:
     return os.path.normcase(os.path.abspath(os.path.normpath(str(file_path))))
 
 
+def _windows_change_ns(handle) -> int | None:
+    """NTFS ChangeTime, unlike Python's Windows st_ctime (creation time)."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class FileBasicInfo(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_longlong) for name in
+                    ("creation", "access", "write", "change")] + [
+                    ("attributes", wintypes.DWORD)]
+    query = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandleEx
+    query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    query.restype = wintypes.BOOL
+    info = FileBasicInfo()
+    if not query(msvcrt.get_osfhandle(handle.fileno()), 0, ctypes.byref(info),
+                 ctypes.sizeof(info)) or info.change <= 0:
+        return None
+    return (info.change - 116444736000000000) * 100
+
+
+def _file_snapshot(handle):
+    stat = os.fstat(handle.fileno())
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
+            stat.st_ctime_ns, _windows_change_ns(handle))
+
+
+def audio_content_identity(file_path: str) -> str | None:
+    """SHA256 of stable file bytes, independent of the pathname; never writes audio."""
+    try:
+        with open(file_path, "rb") as handle:
+            before = _file_snapshot(handle)
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            if before != _file_snapshot(handle):
+                return None
+            with open(file_path, "rb") as current:
+                if before != _file_snapshot(current):
+                    return None
+        return digest
+    except (OSError, ValueError):
+        return None
+
+
 def cached_folder_tracks(folder: str) -> list | None:
     """Genre und BPM der analysierten, noch vorhandenen Titel eines Ordners.
 
-    Nur lesend. Je Datei zaehlt genau eine Zeile: zuerst die, deren Key zum
-    jetzigen Dateistand passt, sonst bzw. bei Gleichstand die zuletzt
-    geschriebene. Zeilen mit unbrauchbaren Anzeigefeldern zaehlen nicht.
+    Nur lesend. Je Datei zaehlt nur eine Zeile mit aktuellem Quell-Key.
+    Stale Daten werden nicht als aktuelle Analyse angezeigt. Zeilen mit unbrauchbaren Anzeigefeldern zaehlen nicht.
     None bedeutet Lesefehler, eine leere Liste bedeutet keine Treffer.
     """
     prefix = os.path.join(os.path.normcase(os.path.abspath(folder)), "")
@@ -628,6 +693,9 @@ def cached_folder_tracks(folder: str) -> list | None:
         # Bei einer Sperre soll die Vorschau nicht auf Wiederholungen warten.
         conn = sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=2.0)
         try:
+            marker = conn.execute("SELECT filepath, version, data FROM cache WHERE key = 'version'").fetchone()
+            if not _cache_marker_is_current(marker):
+                return []
             rows = conn.execute(
                 "SELECT key, json_extract(data, '$.filePath'),"
                 " json_extract(data, '$.detected_genre'), json_extract(data, '$.genre'),"
@@ -647,19 +715,49 @@ def cached_folder_tracks(folder: str) -> list | None:
         logger.warning("Zusatzliste nicht lesbar: %s", error)
         extras = set()
     tracks = {}
+    # One source observation per normalized path and signature for this scan.
+    # Keep the memo local so a subsequent refresh sees source changes.
+    keys_seen = {}
+    metadata_seen = {}
+    producer_checked = False
+    current_producer = None
     for key, path, detected, tag, bpm, signature in rows:
         if not (isinstance(path, str) and isinstance(detected, str) and isinstance(tag, str)
                 and isinstance(bpm, (int, float)) and math.isfinite(bpm) and bpm >= 0):
             continue
         identity = cache_path_identity(path)
-        if not (identity.startswith(prefix) or identity in extras) or not os.path.isfile(identity):
+        if not (identity.startswith(prefix) or identity in extras) or not os.path.isfile(path):
             continue
-        current = key == generate_cache_key(path, signature or "")
-        # Zeilen kommen nach rowid: bei gleichem Rang gewinnt die juengere.
-        if identity not in tracks or current >= tracks[identity][0]:
-            tracks[identity] = (current, SimpleNamespace(
-                filePath=path, detected_genre=detected, genre=tag, bpm=bpm))
-    return [track for _, track in tracks.values()]
+        if isinstance(signature, str) and "|neural:" in signature:
+            if not producer_checked:
+                producer_checked = True
+                try:
+                    from .ai_models import cue_service
+                    current_producer = cue_service.core_fingerprint()
+                except Exception as error:
+                    logger.warning("Cache preview producer unavailable: %s", error)
+            if signature.rpartition("|neural:")[2] != current_producer:
+                continue
+        memo_key = (identity, signature or "")
+        if memo_key not in keys_seen:
+            keys_seen[memo_key] = generate_cache_key(path, signature or "")
+        current = key == keys_seen[memo_key]
+        if current:
+            # Source-only analyses may use external fallback metadata. A
+            # current filesystem key alone cannot certify its provenance.
+            prefix_signature = (signature or "").partition("|neural:")[0]
+            if not prefix_signature or prefix_signature.startswith(("|mixdb:", "|mixnames:")):
+                from .mix_analyser_metadata import metadata_signature, read_collection_metadata
+                from .track_metadata import collection_name_provenance
+                if identity not in metadata_seen:
+                    external = read_collection_metadata(path)
+                    _, consumed_names = collection_name_provenance(path, external)
+                    metadata_seen[identity] = metadata_signature(external, consumed_names=consumed_names)
+                if metadata_seen[identity] != prefix_signature:
+                    continue
+            tracks[identity] = SimpleNamespace(
+                filePath=path, detected_genre=detected, genre=tag, bpm=bpm)
+    return list(tracks.values())
 
 
 def generate_cache_key(file_path: str, source_signature: str = "") -> str | None:
@@ -671,11 +769,41 @@ def generate_cache_key(file_path: str, source_signature: str = "") -> str | None
     # verfehlt vorhandene Analysen (Cache-Miss trotz identischer Datei)
     identifier = cache_path_identity(file_path)
     try:
-        stat = os.stat(identifier)
+        stat = os.stat(file_path)
+        change_ns = None
+        if os.name == "nt":
+            try:
+                with open(file_path, "rb") as handle:
+                    # The opened file is authoritative. Path stat and handle
+                    # stat can briefly differ while Windows flushes timestamps.
+                    opened = os.fstat(handle.fileno())
+                    change_ns = _windows_change_ns(handle)
+                    # Windows fstat can expose ChangeTime as st_ctime, while
+                    # os.stat exposes CreationTime. Preserve the legacy path-stat
+                    # creation field and compare actual size/write time only.
+                    if (opened.st_size, opened.st_mtime_ns) != (stat.st_size, stat.st_mtime_ns):
+                        stat = os.stat(file_path)
+                        if (opened.st_size, opened.st_mtime_ns) != (stat.st_size, stat.st_mtime_ns):
+                            return None
+            except OSError:
+                return None
         key = (
             f"{identifier}-{stat.st_size}-{stat.st_mtime}-"
             f"{stat.st_mtime_ns}-{stat.st_ctime_ns}"
         )
+        if os.name == "nt":
+            if change_ns is None:
+                digest = audio_content_identity(file_path)
+                if digest is None:
+                    return None
+                key += f"-sha256-{digest}"
+            elif (change_ns > max(stat.st_mtime_ns, stat.st_ctime_ns)
+                  or max(stat.st_mtime_ns, stat.st_ctime_ns) > time.time_ns()):
+                # Keep a legacy key only if native change evidence is no newer
+                # than the stored timestamps (and timestamps aren't in the future).
+                # Restoring a past mtime after content edits advances ChangeTime.
+                # Never blindly rebind stale keys.
+                key += f"-change-{change_ns}"
         if source_signature:
             key = f"{key}-source-{source_signature}"
         return key
@@ -705,6 +833,9 @@ def get_cached_track(cache_key: str, file_path: str = None) -> Track | None:
             _ensure_cache_schema(conn)
             conn.commit()
             cursor = conn.cursor()
+            marker = cursor.execute("SELECT filepath, version, data FROM cache WHERE key = 'version'").fetchone()
+            if not _cache_marker_is_current(marker):
+                return None
             cursor.execute(
                 "SELECT filepath, data FROM cache WHERE key = ? AND version = ?",
                 (cache_key, CACHE_VERSION),
@@ -780,7 +911,7 @@ def _load_current_cache_row(
         _quarantine_cache_row_on_connection(conn, cache_key, data_json, error)
         logger.warning("Ungueltiger Cache-Record %s quarantinisiert: %s", cache_key, error)
         return None
-    if stored_path != file_path:
+    if cache_path_identity(stored_path) != cache_path_identity(file_path):
         return None
     return data_json, data
 
@@ -804,6 +935,9 @@ def merge_cached_ai_metadata(
         with file_lock(LOCK_FILE, timeout=CACHE_LOCK_TIMEOUT):
             conn = _connect_cache()
             _ensure_cache_schema(conn)
+            marker = conn.execute("SELECT filepath, version, data FROM cache WHERE key = 'version'").fetchone()
+            if not _cache_marker_is_current(marker):
+                return False
             current = _load_current_cache_row(conn, cache_key, file_path)
             if current is None:
                 return False
@@ -826,7 +960,7 @@ def merge_cached_ai_metadata(
             cursor = conn.execute(
                 "UPDATE cache SET data = ? WHERE key = ? AND filepath = ? "
                 "AND version = ? AND data = ?",
-                (new_json, cache_key, file_path, CACHE_VERSION, old_json),
+                (new_json, cache_key, data["filePath"], CACHE_VERSION, old_json),
             )
             if cursor.rowcount != 1:
                 conn.rollback()
@@ -913,10 +1047,9 @@ def cache_track(cache_key: str, track: Track) -> bool:
             if not _cache_marker_is_current(marker):
                 _reset_cache_rows(conn)
             else:
-                conn.execute(
-                    "DELETE FROM cache WHERE key <> 'version' AND (version IS NULL OR version <> ?)",
-                    (CACHE_VERSION,),
-                )
+                _archive_stale_rows(
+                    conn, "key <> 'version' AND (version IS NULL OR version <> ?)",
+                    (CACHE_VERSION,), "obsolete_cache_version")
             current = _load_current_cache_row(
                 conn, cache_key, filtered["filePath"]
             )
@@ -926,7 +1059,32 @@ def cache_track(cache_key: str, track: Track) -> bool:
                     current_data["ai_metadata"]
                 )
                 filtered = validate_track_dict(filtered)
+            signature = filtered.get("rekordbox_signature", "")
+            source_path = filtered["filePath"]
+            if cache_key.startswith(cache_path_identity(source_path) + "-"):
+                # Revalidate a real generated source key under the write lock.
+                # An analysis interrupted by a source replacement must not
+                # overwrite the formerly valid row with mixed measurements.
+                if generate_cache_key(source_path, signature) != cache_key:
+                    logger.warning("Cache source changed before persistence: %s", source_path)
+                    return False
             data_json = json.dumps(filtered, allow_nan=False)
+            if ("|mixdb:" in signature or "|mixnames:" in signature) and cache_key.endswith("-source-" + signature):
+                # Preserve precisely the old unbound keys in history. A name-
+                # bound key must also retire the matching old tempo/key-bound
+                # but name-unbound row, or deleting the external name could
+                # resurface its stale artist/title.
+                import re
+                variants = {
+                    re.sub(r"\|mix(?:db|names):[0-9a-f]{64}", "", signature),
+                    re.sub(r"\|mixnames:[0-9a-f]{64}", "", signature),
+                    re.sub(r"\|mixdb:[0-9a-f]{64}", "", signature),
+                } - {signature}
+                key_prefix = cache_key.removesuffix("-source-" + signature)
+                for legacy_signature in variants:
+                    legacy_key = key_prefix + ("-source-" + legacy_signature if legacy_signature else "")
+                    _archive_stale_rows(conn, "key = ? AND version = ?",
+                                        (legacy_key, CACHE_VERSION), "external_provenance_unbound")
             conn.execute(
                 "INSERT OR REPLACE INTO cache (key, filepath, version, data) VALUES (?, ?, ?, ?)",
                 (cache_key, filtered["filePath"], CACHE_VERSION, data_json)

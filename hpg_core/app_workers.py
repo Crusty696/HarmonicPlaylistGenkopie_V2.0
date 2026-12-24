@@ -18,7 +18,7 @@ from .resource_limits import filter_library_tracks as apply_resource_limits
 from .error_reporter import get_error_reporter
 from .run_state import AnalysisIssue
 from .transition_renderer import (
-    BeatSyncError, TransitionClipSpec, TransitionLoudnessError,
+    BeatSyncError, TransitionClipSpec, TransitionLoudnessError, TransitionHarmonyError,
     _render_clip_subprocess_wrapper,
 )
 
@@ -731,6 +731,7 @@ class PlaylistGenerationWorker(QThread):
         verify_audio=False,
         selection_length=0,
         selection_history=None,
+        previous_generation=None,
         transition_history_path=None,
         parent=None,
     ):
@@ -746,10 +747,17 @@ class PlaylistGenerationWorker(QThread):
         self.verify_audio = verify_audio
         self.selection_length = selection_length
         self.selection_history = deepcopy(selection_history)
+        self.previous_generation = deepcopy(previous_generation)
+        self.generated_membership = None
+        self.audio_diagnostics = []
+        self.audio_evidence = None
+        self.search_diagnostics = {}
+        self.generation_identity = None
         self.transition_history_path = transition_history_path
         self.transition_repeats = (0, 0)
         self.selection_report = None
         self.invalid_bpm_excluded = 0
+        self.missing_source_excluded = 0
 
     def request_cancel(self):
         self.requestInterruption()
@@ -775,6 +783,15 @@ class PlaylistGenerationWorker(QThread):
 
             tracks_snapshot = deepcopy(self.tracks)
             library = tracks_snapshot
+            if self.verify_audio:
+                # Offline/removed files cannot provide a verified transition;
+                # skip them before quota/search instead of mistaking missing
+                # path identities for new music.
+                from pathlib import Path
+                before_count = len(tracks_snapshot)
+                tracks_snapshot = [t for t in tracks_snapshot if Path(t.filePath).is_file()]
+                self.missing_source_excluded = before_count - len(tracks_snapshot)
+                library = tracks_snapshot
             if self.isInterruptionRequested():
                 return
             # Vorauswahl und Audio-Pruefung bauen den Graphen mit einer
@@ -801,15 +818,21 @@ class PlaylistGenerationWorker(QThread):
                         )
             if self.selection_length:
                 from .playlist import calculate_compatibility, calculate_transition_objective
-                from .playlist_selection import select_tracks
+                from .playlist_selection import (select_tracks, MembershipIdentity, novelty_previous,
+                                                 validate_selected_membership, direction_fits)
                 from .pair_candidates import preliminary_ordering
                 selection_context = dict(context, cancel_check=self.isInterruptionRequested,
                                          candidate_choice_snapshot=self.candidate_choice_snapshot)
+                membership_identity = self.generation_identity = MembershipIdentity(require_source=self.verify_audio, cancel_check=self.isInterruptionRequested)
+                previous_generation = self.selection_history if self.previous_generation is None else self.previous_generation
+                previous_quota = novelty_previous(self.selection_length, previous_generation)
                 with preliminary_ordering():
                     tracks_snapshot, self.selection_report = select_tracks(
                         tracks_snapshot, self.selection_length, self.selection_history,
                         compatibility=lambda a, b: calculate_compatibility(a, b, self.bpm_tolerance, **selection_context),
                         transition_score=lambda a, b: calculate_transition_objective(a, b, self.bpm_tolerance, **selection_context),
+                        identity=membership_identity, previous_generation=previous_generation,
+                        cancel_check=self.isInterruptionRequested,
                     )
             result = generate_playlist_result(
                 list(tracks_snapshot),
@@ -822,7 +845,7 @@ class PlaylistGenerationWorker(QThread):
                 order_progress=progress.update,
                 **({"_order_only": True} if self.verify_audio else {}),
             )
-            from .verified_playlist import generate_verified_set, transitions_fit
+            from .verified_playlist import generate_verified_set, transitions_fit, audio_evidence_summary
             preferred = result if isinstance(result, tuple) else result.tracks
             if isinstance(result, tuple) and not preferred:
                 result = generate_playlist_result(
@@ -835,23 +858,38 @@ class PlaylistGenerationWorker(QThread):
                 transition_history_key(a, b) in transition_history
                 for a, b in zip(preferred, preferred[1:])
             )
-            if ((self.verify_audio and preferred)
+            wrong_length = bool(self.selection_length and len(preferred) != self.selection_length)
+            wrong_direction = bool(self.selection_length and any(
+                not direction_fits(a, b, self.mode) for a,b in zip(preferred, preferred[1:])
+            ))
+            if (wrong_length or wrong_direction or (self.verify_audio and preferred)
                     or (not self.verify_audio and (repeats or not transitions_fit(result)))):
                 progress.update(())
-                if transition_history:
-                    from .genres import resolve_track_genre
-
-                    genres = {resolve_track_genre(track) for track in preferred}
-                    if len(genres) == 1:
-                        library = tuple(track for track in library if resolve_track_genre(track) in genres)
+                # The GUI has already applied the user's genre/BPM selection.
+                # A preferred seed order is a heuristic, never permission to
+                # exclude other genres from a multi-genre selection.
                 result = generate_verified_set(
-                    library, len(preferred), self.bpm_tolerance, context,
+                    library, self.selection_length or len(preferred), self.bpm_tolerance, context,
                     self.candidate_choice_snapshot, self.isInterruptionRequested,
                     self.selection_history, self.selection_progress.emit, mode=self.mode,
                     render_audio=self.verify_audio, preferred=preferred,
+                    **({"audio_diagnostics": self.audio_diagnostics, "search_diagnostics": self.search_diagnostics}
+                       if self.verify_audio else {}),
+                    **({"membership_identity": membership_identity, "previous_generation": previous_generation}
+                       if self.selection_length else {}),
                     **({"transition_history": transition_history, "last_order": last_order}
                        if transition_history else {}),
                 )
+            if self.verify_audio:
+                self.audio_evidence = audio_evidence_summary(
+                    self.audio_diagnostics, max(0, len(result.tracks)-1))
+            if self.selection_length:
+                self.generated_membership = validate_selected_membership(
+                    result.tracks, self.selection_length, previous_quota, membership_identity.assert_unchanged)
+                if not transitions_fit(result):
+                    raise ValueError("Playlist enthaelt nicht vollstaendig geplante Uebergaenge.")
+                if any(not direction_fits(a, b, self.mode) for a,b in zip(result.tracks, result.tracks[1:])):
+                    raise ValueError("Playlist verletzt die gewaehlte BPM-Richtung.")
             if transition_history:
                 repeated = [
                     transition_history_key(a, b) in transition_history
@@ -882,10 +920,11 @@ class VerifiedPlaylistEditWorker(QThread):
         self.selection = selection
         self.result = None
         self.error = ""
+        self.audio_evidence = None
 
     def run(self):
         from .playlist import rebuild_result_for_order
-        from .verified_playlist import verify_fixed_result_audio
+        from .verified_playlist import verify_fixed_result_audio, audio_evidence_summary
 
         try:
             proposal = rebuild_result_for_order(
@@ -897,7 +936,9 @@ class VerifiedPlaylistEditWorker(QThread):
                 index, _ = self.selection
                 if proposal.boundaries[index].selected is None:
                     raise ValueError("Der gewählte Kandidat passt nicht in die Übergangskette.")
-            verify_fixed_result_audio(proposal, self.isInterruptionRequested)
+            observations = verify_fixed_result_audio(proposal, self.isInterruptionRequested)
+            self.audio_evidence = audio_evidence_summary(
+                observations, max(0, len(proposal.tracks)-1))
             self.result = proposal
         except InterruptedError:
             return
@@ -1012,7 +1053,7 @@ class TransitionRenderWorker(QThread):
                     # Timeout grosszuegig fuer lange Trance/Progressive-Blends (bis 64s Crossfade)
                     future.result(timeout=60.0)
                     render_success = True
-                except (BeatSyncError, TransitionLoudnessError) as sync_err:
+                except (BeatSyncError, TransitionLoudnessError, TransitionHarmonyError) as sync_err:
                     if self._should_cancel:
                         break
                     logger.info("Vorschau bei Audioprüfung abgelehnt: %s", sync_err)

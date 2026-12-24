@@ -18,9 +18,9 @@ def export_dir():
 
 
 @pytest.fixture
-def sample_playlist():
+def sample_playlist(export_dir):
   """DJ-Playlist mit 3 Tracks fuer Export-Tests."""
-  return [
+  tracks = [
     make_track(
       title="Summer Vibes", artist="DJ Sun",
       camelotCode="8A", bpm=128.0, duration=300.0,
@@ -40,6 +40,18 @@ def sample_playlist():
       energy=65, genre="Deep House",
     ),
   ]
+  _create_sources(tracks, export_dir)
+  return tracks
+
+
+def _create_sources(tracks, directory):
+  """Make real readable scratch files for path-format tests, not audio tests."""
+  for index, track in enumerate(tracks):
+    if track.filePath:
+      source = os.path.join(directory, f"source_{index}.mp3")
+      with open(source, "wb") as stream:
+        stream.write(b"source fixture")
+      track.filePath = source.replace("\\", "/")
 
 
 # ============================================================
@@ -195,6 +207,8 @@ class TestM3U8ExporterBasics:
     os.makedirs(music_dir)
     os.makedirs(usb_dir)
     sample_playlist[0].filePath = os.path.join(music_dir, "track.mp3")
+    with open(sample_playlist[0].filePath, "wb") as stream:
+      stream.write(b"source fixture")
     path = os.path.join(usb_dir, "set.m3u8")
 
     M3U8Exporter(relative_paths=True).export(sample_playlist[:1], path)
@@ -213,11 +227,14 @@ def test_m3u8_track_fields_cannot_inject_new_lines(export_dir):
     artist="Artist\nInjected", title="Title\rInjected", duration=100.0,
   )
   output = os.path.join(export_dir, "sanitization.m3u8")
+  with pytest.raises(IOError):
+    M3U8Exporter().export([track], output)
+  assert not os.path.exists(output)
+  _create_sources([track], export_dir)
   M3U8Exporter().export([track], output)
   with open(output, "r", encoding="utf-8") as stream:
     lines = stream.read().splitlines()
   assert "#EXTINF:100,Artist Injected - TitleInjected" in lines
-  assert "normal/path.mp3/etc/passwd#EXTINF:100,Injected../../../secret.txt" in lines
   assert sum(line.startswith("#EXTINF:") for line in lines) == 1
   assert not any(line.startswith("/etc/passwd") for line in lines)
 
@@ -234,6 +251,7 @@ class TestM3U8Unicode:
         camelotCode="8A", bpm=128.0, duration=300.0,
       ),
     ]
+    _create_sources(tracks, export_dir)
     path = os.path.join(export_dir, "unicode.m3u8")
     exporter = M3U8Exporter()
     exporter.export(tracks, path)
@@ -253,6 +271,7 @@ class TestM3U8Unicode:
         camelotCode="8A", bpm=128.0, duration=300.0,
       ),
     ]
+    _create_sources(tracks, export_dir)
     path = os.path.join(export_dir, "utf8.m3u8")
     exporter = M3U8Exporter()
     exporter.export(tracks, path)
@@ -276,6 +295,7 @@ class TestM3U8EdgeCases:
   def test_single_track(self, export_dir):
     """Einzelner Track wird korrekt exportiert."""
     tracks = [make_track(camelotCode="8A", bpm=128.0, duration=300.0)]
+    _create_sources(tracks, export_dir)
     path = os.path.join(export_dir, "single.m3u8")
     exporter = M3U8Exporter()
     exporter.export(tracks, path)
@@ -289,6 +309,7 @@ class TestM3U8EdgeCases:
   def test_export_creates_missing_parent_directory(self, export_dir):
     """Fehlendes Zielverzeichnis wird vor atomarem Export angelegt."""
     tracks = [make_track(camelotCode="8A", bpm=128.0, duration=300.0)]
+    _create_sources(tracks, export_dir)
     path = os.path.join(export_dir, "nested", "sub", "playlist.m3u8")
     exporter = M3U8Exporter()
     report = exporter.export(tracks, path)
@@ -303,6 +324,7 @@ class TestM3U8EdgeCases:
         camelotCode="8A", bpm=128.0, duration=300.0,
       ),
     ]
+    _create_sources(tracks, export_dir)
     path = os.path.join(export_dir, "no_artist.m3u8")
     exporter = M3U8Exporter()
     exporter.export(tracks, path)
@@ -342,6 +364,7 @@ class TestExportReportContract:
       make_track(title="Good", duration=300.0),
       make_track(title="Broken", duration=300.0, filePath=""),
     ]
+    _create_sources(tracks, export_dir)
     path = os.path.join(export_dir, "partial.m3u8")
     report = M3U8Exporter().export(tracks, path)
 

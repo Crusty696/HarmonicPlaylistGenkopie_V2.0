@@ -220,7 +220,8 @@ def validate_beatgrid_windows(
         return result("unverifiable", 0, -1.0, "missingreference")
 
     errors: list[float] = []
-    for offset, audio in windows:
+    measured_intervals: list[tuple[float, float]] = []
+    for offset, audio in sorted(windows, key=lambda item: _finite_scalar(item[0]) if _finite_scalar(item[0]) is not None else float("inf")):
         finite_offset = _finite_scalar(offset)
         duration = phase_value = lock_value = error_ms = None
         reason = "invalidinput"
@@ -234,6 +235,13 @@ def validate_beatgrid_windows(
                 if mono.ndim == 2:
                     mono = np.mean(mono, axis=1)
                 if np.all(np.isfinite(mono)):
+                    if any(finite_offset < end and finite_offset + duration > start
+                           for start, end in measured_intervals):
+                        if collect_diagnostics:
+                            details.append(BeatgridWindowDiagnostic(
+                                finite_offset, duration, None, None, None, "overlappingwindow", None,
+                            ))
+                        continue
                     if phase_method == 'native_attack_v1':
                         from .ai_models.native_audio_phase import measure
                         phase, lock = measure(mono, sr, ibi, (reference-finite_offset) % ibi)
@@ -264,6 +272,7 @@ def validate_beatgrid_windows(
                             error_ms = _finite_scalar(error * 1000.0)
                             if np.isfinite(error) and error_ms is not None:
                                 errors.append(error)
+                                measured_intervals.append((finite_offset, finite_offset + duration))
                                 signed_errors.append(signed_error)
                                 reason = "measured"
         except Exception as exc:
@@ -759,7 +768,19 @@ def estimate_first_downbeat(
                 # Drei disjunkte Audiofenster muessen die Beatlage bestaetigen;
                 # die Takt-Eins wird erst anschliessend aus Merkmalen bestimmt.
                 span = min(int(16 * sr), len(y) // BEATGRID_MIN_WINDOWS)
-                starts = (0, (len(y) - span) // 2, len(y) - span)
+                starts = None
+                if span >= int(sr) and len(y) >= BEATGRID_MIN_WINDOWS * span:
+                    try:
+                        from .grid_evidence import kick_rich_starts_for_audio
+                        kick_starts = kick_rich_starts_for_audio(y, sr, span / sr)
+                        if kick_starts and len(kick_starts) >= BEATGRID_MIN_WINDOWS:
+                            candidate_starts = tuple(int(round(s * sr)) for s in kick_starts)
+                            if all(0 <= st and st + span <= len(y) for st in candidate_starts):
+                                starts = candidate_starts
+                    except (ValueError, TypeError):
+                        starts = None
+                if starts is None:
+                    starts = (0, (len(y) - span) // 2, len(y) - span)
                 validation = validate_beatgrid_windows(
                     [(start / sr, y[start:start + span]) for start in starts],
                     sr, bpm, anchor=phase,

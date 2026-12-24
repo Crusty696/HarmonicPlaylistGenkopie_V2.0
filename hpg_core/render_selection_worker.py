@@ -9,7 +9,7 @@ from pathlib import Path
 from PyQt6.QtCore import QThread, pyqtSignal
 
 
-def _child(sender, result, index, timeout):
+def _child(sender, result, index, timeout, weighted_preview=False):
     try:
         from .render_selection import render_with_reserve
         from .hearing_sources import _fingerprint
@@ -23,7 +23,7 @@ def _child(sender, result, index, timeout):
             fingerprint = _fingerprint(path)
             sources.append(dict(path=str(path), size_bytes=fingerprint['size'],
                                 sha256=fingerprint['sha256']))
-        selected = render_with_reserve(result, index, sources, checkpoint)
+        selected = render_with_reserve(result, index, sources, checkpoint, weighted_preview=True) if weighted_preview else render_with_reserve(result, index, sources, checkpoint)
         # Wellenformdaten im Kindprozess berechnen, niemals im GUI-Thread.
         import io
         import numpy as np
@@ -42,7 +42,7 @@ def _child(sender, result, index, timeout):
 class RenderSelectionWorker(QThread):
     clip_error = pyqtSignal(int, str)
 
-    def __init__(self, result, index, parent=None, timeout=120.):
+    def __init__(self, result, index, parent=None, timeout=120., *, weighted_preview=False):
         if (type(timeout) not in (int, float) or not math.isfinite(timeout)
                 or timeout <= 0):
             raise ValueError('Ungueltiges Renderzeitlimit')
@@ -51,6 +51,7 @@ class RenderSelectionWorker(QThread):
         self._snapshot = copy.deepcopy(result)
         self.index = index
         self.timeout = timeout
+        self.weighted_preview = weighted_preview
         self.selection = None
         self.peaks = None
         self.duration = None
@@ -74,7 +75,7 @@ class RenderSelectionWorker(QThread):
             ctx = multiprocessing.get_context('spawn')
             receiver, sender = ctx.Pipe(duplex=False)
             process = ctx.Process(target=_child,
-                args=(sender, self._snapshot, self.index, self.timeout), daemon=True)
+                args=(sender, self._snapshot, self.index, self.timeout, self.weighted_preview), daemon=True)
             process.start()
             started = True
             sender.close()

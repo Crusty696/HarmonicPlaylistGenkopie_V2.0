@@ -278,3 +278,46 @@ def test_rejected_audio_yields_to_another_target_and_keeps_later_mixpoints(
     assert ''.join(track.fileName for track in result.tracks) == expected
     assert probed == (['ab-first', 'ab-second', 'ac', 'cb'] if alternate_passes else
                       ['ab-first', 'ab-second', 'ac', 'ab-later', 'bc'])
+
+@pytest.mark.parametrize("block,expected", [(False,True),(True,False)])
+def test_repair_quota_after_mocked_audio_gate(monkeypatch, block, expected):
+    from hpg_core.playlist_selection import MembershipIdentity, transition_history_key
+    old = [f"A{i:02}" for i in range(1,16)]
+    new = [f"B{i:02}" for i in range(1,9)]
+    preferred = old[:7] + new
+    tracks = {n: Track(f"{n}.wav",n,bpm=126.) for n in old+new}
+    edges = set(zip(old,old[1:])) | set(zip(preferred,preferred[1:])) | {("B07","A15")}
+    history = {"last_set":[tracks[n].track_id for n in old],"last_exported":{}}
+    tested = []
+    def rank(items,*args,**kwargs):
+        edge = tuple(i.track.fileName for i in items)
+        return ((SimpleNamespace(key=edge),) if edge in edges else (),), ({},), 0
+    def build(**kw):
+        seq=[i.track for i in kw["occurrences"]]
+        return SimpleNamespace(tracks=seq,
+            recommendations=[SimpleNamespace(plan=True,compatibility_score=80) for _ in seq[1:]],
+            path_stats=SimpleNamespace(planned=len(seq)-1))
+    def audio(_render,_clip,_plan,a,b):
+        edge = (a.fileName,b.fileName)
+        tested.append(edge)
+        return not (block and edge == ("B07","B08"))
+    monkeypatch.setattr(verified,"_rank_fixed_boundaries",rank)
+    monkeypatch.setattr(verified,"_build_generation_result",build)
+    monkeypatch.setattr(verified,"_candidate_link_consistent",lambda *a: True)
+    monkeypatch.setattr(verified,"calculate_compatibility",lambda *a,**kw:80)
+    monkeypatch.setattr(verified,"_render_session",lambda *_:nullcontext(None))
+    monkeypatch.setattr(verified,"_renders_audibly",audio)
+    def run():
+        return verified.generate_verified_set(list(tracks.values()),15,2.,{}, {},None,
+            history=history,render_audio=True,preferred=[tracks[n] for n in preferred],
+            membership_identity=MembershipIdentity(),previous_generation=history,
+            transition_history={transition_history_key(tracks[a],tracks[b]):1 for a,b in zip(old,old[1:])},
+            last_order=tuple(transition_history_key(tracks[n],tracks[n])[0] for n in old))
+    if expected:
+        result=run()
+        assert len({t.fileName for t in result.tracks} - set(old)) >= 8
+        assert result.path_stats.planned==14
+    else:
+        with pytest.raises(ValueError,match="Keine"):
+            run()
+    assert ("B07","B08") in tested

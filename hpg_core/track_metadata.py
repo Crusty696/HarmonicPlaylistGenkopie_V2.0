@@ -5,12 +5,44 @@ from __future__ import annotations
 import logging
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import mutagen
 
 from .mix_analyser_metadata import read_collection_metadata
 
 logger = logging.getLogger(f"{__package__}.analysis")
+_collection_snapshot = ContextVar("hpg_collection_snapshot", default=None)
+
+
+def _metadata_name(value):
+    return value.strip() if isinstance(value, str) and value.strip() not in ("", "Unknown") else None
+
+
+@contextmanager
+def collection_metadata_snapshot(file_path, metadata, consumed=None):
+    """Use one optional collection read for fields consumed in this analysis."""
+    token = _collection_snapshot.set((str(file_path), metadata, consumed))
+    try:
+        yield
+    finally:
+        _collection_snapshot.reset(token)
+
+
+def collection_name_provenance(file_path, metadata, *, preferred_artist=None, preferred_title=None):
+    """Inspect tags only when external artist/title could actually be consumed."""
+    if not any(_metadata_name(metadata.get(name)) and not preferred
+               for name, preferred in (("artist", preferred_artist), ("title", preferred_title))):
+        return None, {}
+    consumed = {}
+    with collection_metadata_snapshot(file_path, metadata, consumed):
+        values = extract_metadata(file_path)
+    if preferred_artist:
+        consumed.pop("artist", None)
+    if preferred_title:
+        consumed.pop("title", None)
+    return values, consumed
 
 
 def parse_filename_for_metadata(file_path: str) -> tuple[str, str] | tuple[None, None]:
@@ -106,11 +138,19 @@ def extract_metadata(file_path: str) -> tuple[str, str, str]:
                 genre = _mutagen_text_value(audio_raw, "TCON")
 
     if not artist or not title or artist == "Unknown" or title == "Unknown":
-        external = read_collection_metadata(file_path)
+        snapshot = _collection_snapshot.get()
+        if snapshot is not None and snapshot[0] == str(file_path):
+            external, consumed = snapshot[1:]
+        else:
+            external, consumed = read_collection_metadata(file_path), None
         if not artist or artist == "Unknown":
-            artist = external.get("artist")
+            artist = _metadata_name(external.get("artist"))
+            if artist is not None and consumed is not None:
+                consumed["artist"] = artist
         if not title or title == "Unknown":
-            title = external.get("title")
+            title = _metadata_name(external.get("title"))
+            if title is not None and consumed is not None:
+                consumed["title"] = title
         parsed_artist, parsed_title = parse_filename_for_metadata(file_path)
 
         if not artist or artist == "Unknown":

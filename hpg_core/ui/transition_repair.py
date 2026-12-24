@@ -19,10 +19,19 @@ class TransitionRepairWorker(QThread):
         self.arguments = base, index, action, library
         self.verify_audio = verify_audio
         self.proposal = None
+        self.excluded = frozenset()
+        self.proofs = []
+        self.removed = set()
         self.error = ""
 
     def run(self):
         try:
+            base, index, action, library = self.arguments
+            if action == "positions":
+                from ..playlist_replacement import replace_positions
+                self.proposal, self.proofs, self.removed = replace_positions(
+                    base, index, library, self.isInterruptionRequested, excluded=self.excluded)
+                return
             self.proposal = propose_transition_repair(
                 *self.arguments, self.isInterruptionRequested, verify_audio=self.verify_audio)
         except InterruptedError:
@@ -34,7 +43,7 @@ class TransitionRepairWorker(QThread):
 class TransitionRepairDialog(QDialog):
     def __init__(self, base, index, action, library, parent=None, *, verify_audio=False):
         super().__init__(parent)
-        self.setWindowTitle(REPAIR_ACTIONS[action])
+        self.setWindowTitle("Markierte Titel austauschen" if action == "positions" else REPAIR_ACTIONS[action])
         self.resize(620, 420)
         self.base = base
         self.action = action
@@ -86,5 +95,10 @@ class TransitionRepairDialog(QDialog):
         if removed:
             lines.extend(("", "Entfernte Titel", *removed))
         self.preview.setPlainText("\n".join(lines))
-        self.message.setText("Vorgeschlagene Reihenfolge")
+        if self.action == "positions":
+            self.message.setText(
+                f"{len(removed)} Titel ausgetauscht. Alle {len(self.worker.proofs)} Übergänge "
+                "technisch geprüft. Harmonie, Takt und Phrasen sind nicht vollständig bestätigt.")
+        else:
+            self.message.setText("Vorgeschlagene Reihenfolge")
         self.apply_button.setEnabled(True)

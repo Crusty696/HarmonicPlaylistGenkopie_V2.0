@@ -185,3 +185,75 @@ def test_history_schema_rejects_duplicate_last_set_identity():
             "last_exported": {},
             "last_set": ["a", "a"],
         })
+
+def test_exact_15_to_15_hard_novelty_and_other_lengths():
+    from hpg_core.playlist_selection import MembershipIdentity
+    pool = [_track(str(i)) for i in range(23)]
+    history = empty_history()
+    history["last_set"] = [_identity(t) for t in pool[:15]]
+    for seed in range(5):
+        chosen, _ = select_tracks(pool, 15, history, rng=random.Random(seed),
+                                  compatibility=lambda a,b: 100, transition_score=lambda a,b: 80)
+        assert len(chosen) == 15
+        assert len({_identity(t) for t in chosen} - set(history["last_set"])) >= 8
+    with pytest.raises(ValueError):
+        select_tracks(pool[:22], 15, history, rng=random.Random(1))
+    # No new 50-percent rule for 14 or when the previous size differs.
+    chosen, _ = select_tracks(pool[:14], 14, history, identity=MembershipIdentity())
+    assert len(chosen) == 14
+    prior = empty_history()
+    prior["last_set"] = [_identity(t) for t in pool[:14]]
+    chosen, _ = select_tracks(pool[:15], 15, prior)
+    assert len(chosen) == 15
+
+
+def test_audio_content_duplicate_not_counted_as_new(tmp_path):
+    from hpg_core.playlist_selection import MembershipIdentity, record_generated_membership
+    pool = []
+    for i in range(23):
+        source = tmp_path / f"{i}.wav"
+        source.write_bytes(f"distinct-{i}".encode())
+        pool.append(SimpleNamespace(filePath=str(source), bpm=138.0))
+    clone = tmp_path / "renamed.wav"
+    clone.write_bytes((tmp_path / "0.wav").read_bytes())
+    alias = SimpleNamespace(filePath=str(clone), bpm=138.0)
+    identify = MembershipIdentity()
+    previous = [identify(t) for t in pool[:15]]
+    history_file = tmp_path / "generated.json"
+    record_generated_membership(history_file, previous)
+    history = load_history(history_file)
+    selected, _ = select_tracks([alias, *pool], 15, empty_history(),
+                                 identity=identify, previous_generation=history,
+                                 rng=random.Random(7))
+    assert len({identify(t) for t in selected}) == 15
+    assert len({identify(t) for t in selected} - set(previous)) >= 8
+    assert identify(alias) == identify(pool[0])
+
+
+def test_selection_compares_later_local_candidate_even_if_first_group_positive():
+    pool = [_track("seed"), *[_track(str(i)) for i in range(13)]]
+    class First:
+        def choices(self, population, weights, k):
+            return [population[0]]
+    selected, _ = select_tracks(pool, 2, rng=First(), compatibility=lambda a,b: 100,
+                                 transition_score=lambda a,b: 98 if b is pool[-1] else 86)
+    assert selected == [pool[0], pool[-1]]
+
+def test_exact_decoded_pcm_identity_independent_of_lossless_container(tmp_path):
+    import numpy as np
+    import soundfile as sf
+    from hpg_core.playlist_selection import MembershipIdentity
+    audio = np.arange(1024, dtype=np.int16)
+    wave = tmp_path / "original.wav"
+    flac = tmp_path / "copy.flac"
+    different = tmp_path / "different.wav"
+    sf.write(wave, audio, 44100, subtype="PCM_16")
+    sf.write(flac, audio, 44100, subtype="PCM_16")
+    sf.write(different, audio+1, 44100, subtype="PCM_16")
+    identity = MembershipIdentity(require_source=True)
+    def track(path):
+        return SimpleNamespace(filePath=str(path), bpm=120)
+    assert identity(track(wave)) == identity(track(flac))
+    assert identity(track(wave)) != identity(track(different))
+    with pytest.raises(ValueError,match="fehlt"):
+        identity(track(tmp_path/"missing.wav"))

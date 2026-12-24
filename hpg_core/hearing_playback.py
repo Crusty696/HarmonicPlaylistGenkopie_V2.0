@@ -38,18 +38,25 @@ def _check_sources(sources):
             raise ValueError("Quelle hat sich geändert")
 
 
-def render_wav_bytes(spec, sources=()):
+def render_wav_bytes(spec, sources=(), *, capture_diagnostics=False, weighted_harmony_scope="off"):
     """Benutzt unverändert den gemeinsamen DSP-Renderer und bindet Quellen."""
     from hpg_core.transition_renderer import TransitionClipSpec, render_transition_clip
 
+    if weighted_harmony_scope != "off" and not capture_diagnostics:
+        raise ValueError("Gewichtete Diagnose erfordert Diagnoseausgabe")
+    diagnostics = {} if capture_diagnostics else None
     _check_sources(sources)
     with _NamedWavBuffer() as buffer:
-        render_transition_clip(TransitionClipSpec(**spec), buffer)
+        if capture_diagnostics:
+            render_transition_clip(TransitionClipSpec(**spec), buffer, diagnostics=diagnostics,
+                                   weighted_harmony_scope=weighted_harmony_scope)
+        else:
+            render_transition_clip(TransitionClipSpec(**spec), buffer)
         data = buffer.getvalue()
     if not data or len(data) > MAX_PLAYBACK_BYTES:
         raise ValueError("Audioausgabe leer oder über dem Playback-Limit")
     _check_sources(sources)
-    return data
+    return (data, diagnostics) if capture_diagnostics else data
 
 
 def _render_child(connection, spec, sources):
@@ -64,7 +71,7 @@ def _render_child(connection, spec, sources):
 
 def _preflight_child(connection, spec, sources):
     """Prueft exakten RAM-Renderer im Kindprozess, uebertraegt kein Audio."""
-    from hpg_core.transition_renderer import BeatSyncError, TransitionLoudnessError
+    from hpg_core.transition_renderer import BeatSyncError, TransitionLoudnessError, TransitionHarmonyError
 
     try:
         data = render_wav_bytes(spec, sources)
@@ -73,6 +80,8 @@ def _preflight_child(connection, spec, sources):
         connection.send(("beat_sync", None))
     except TransitionLoudnessError:
         connection.send(("loudness", None))
+    except TransitionHarmonyError:
+        connection.send(("harmony", None))
     except Exception as exc:
         connection.send(("error", f"{type(exc).__name__}: {exc}"))
     finally:
@@ -121,7 +130,7 @@ def preflight_renderability(spec, sources, checkpoint, timeout=120.0) -> bool:
                 status, detail = result
                 if status == "ok" and type(detail) is int and 0 < detail <= MAX_PLAYBACK_BYTES:
                     return True
-                if status in ("beat_sync", "loudness") and detail is None:
+                if status in ("beat_sync", "loudness", "harmony") and detail is None:
                     return False
                 if status == "error" and type(detail) is str:
                     raise RuntimeError(f"Preflight-Renderfehler: {detail}")

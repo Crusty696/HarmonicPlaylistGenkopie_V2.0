@@ -22,6 +22,7 @@ from ..downbeat import (
     REFERENCE_BEATGRID_CONFIDENCE,
 )
 from ..config import METER
+from ..source_availability import source_is_available
 from ..transition_index import recommendations_by_index
 from ..mix_candidates import quantize_to_points
 from ..dj_brain import effective_track_phrase_unit, _verified_native_phrase_grid
@@ -187,10 +188,11 @@ class RekordboxXMLExporter(BaseExporter):
         # Zuordnung folgt der Playlist-Reihenfolge, nicht der Dedupe-Liste.
         punkte_je_track = self._kandidaten_punkte(playlist, transitions)
         for pos, track in enumerate(playlist):
-            if not track.filePath:
+            if not source_is_available(track.filePath):
                 errors.append(
-                    "Track uebersprungen (kein Dateipfad): "
+                    "Track uebersprungen (Quelldatei fehlt, ist unlesbar oder Pfad ungueltig): "
                     + (track.title or track.fileName or "?")
+                    + (f" [{track.filePath}]" if track.filePath else "")
                 )
                 continue
             loc = os.path.normcase(os.path.abspath(track.filePath))
@@ -221,6 +223,9 @@ class RekordboxXMLExporter(BaseExporter):
             id_by_location = {}
             for idx, (loc, track, punkte) in enumerate(unique_tracks, start=1):
                 try:
+                    if not source_is_available(track.filePath):
+                        errors.append(f"Track {track.filePath}: Quelle vor XML-Schreiben nicht mehr verfuegbar")
+                        continue
                     cue_count, beatgrid_count, track_errors = (
                         self._add_track_to_collection(
                             xml, track, idx,
@@ -271,6 +276,12 @@ class RekordboxXMLExporter(BaseExporter):
                     f"{len(unique_tracks) - tracks_written} von {len(unique_tracks)} "
                     "Tracks uebersprungen (Details oben)"
                 )
+            # Recheck after XML creation, immediately before atomic publication.
+            # If an already-written source disappeared, abort rather than
+            # replacing the previous valid export with dangling references.
+            if any(loc in id_by_location and not source_is_available(track.filePath)
+                   for loc, track, _ in unique_tracks):
+                raise IOError("Quelldatei waehrend XML-Export nicht mehr verfuegbar; bisherige Datei bleibt erhalten")
             os.replace(temp_path, output_path)
             temp_path = ""
 

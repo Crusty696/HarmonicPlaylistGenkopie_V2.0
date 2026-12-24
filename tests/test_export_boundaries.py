@@ -12,7 +12,10 @@ from tests.test_rekordbox_xml_exporter import (
 @pytest.mark.parametrize("name", ["#Intro.mp3", "#Set/song.mp3", "normal.mp3"])
 def test_relative_path_is_not_a_comment(tmp_path, name):
     output = tmp_path / "set.m3u8"
-    track = Track(str(tmp_path / name), name)
+    source = tmp_path / name
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_bytes(b"fixture")
+    track = Track(str(source), name)
     report = M3U8Exporter(relative_paths=True).export([track], str(output))
     paths = [line for line in output.read_text(encoding="utf-8").splitlines()
              if line and not line.startswith("#")]

@@ -276,6 +276,10 @@ class TransitionPreviewWidget(QWidget):
         self._title_label = QLabel(self._base_title)
         self._title_label.setStyleSheet(f"font-size: 11px; font-weight: bold; color: {COLORS['text_secondary']};")
         layout.addWidget(self._title_label)
+        self._measurement_label = QLabel()
+        self._measurement_label.setWordWrap(True)
+        layout.addWidget(self._measurement_label)
+        self.set_measurement_summary(None)
 
         # 2. Segmentierter Balken
         from_track = self._tr.from_track
@@ -407,9 +411,39 @@ class TransitionPreviewWidget(QWidget):
         self._player.errorOccurred.connect(self._on_error)
         self._slider.valueChanged.connect(self._seek_from_slider)
 
+    def set_measurement_summary(self, summary):
+        text = []
+        if not summary:
+            self._measurement_label.setText('Lokale Audio-/Harmoniediagnose nicht gemessen.')
+            return
+        if summary.get('technical_source_pcm_checked'):
+            text.append('Lokale technische Audio-Prüfung bestanden (Quellen und PCM der Mischfenster).')
+        else:
+            text.append('Lokaler technischer Nachweis unvollständig.')
+        raw = summary.get('raw_counts')
+        if raw is not None:
+            compatible = raw.get('measured_compatible', 0)
+            text.append(f'Rohharmonie: {compatible} bestätigt kompatibel, {sum(raw.values())-compatible} unbestätigt.')
+        else:
+            text.append('Rohharmonie nicht gemessen.')
+        weighted = summary.get('weighted_counts')
+        if weighted is not None:
+            labels = {'dual_contribution_unconfirmed':'beide Decks, ungeklärt',
+                      'weighted_possible_clash':'möglicher Konflikt',
+                      'weighted_candidate_relation_unconfirmed':'mögliche Relation, unbestätigt',
+                      'weighted_percussive_dominance_unconfirmed':'perkussive Dominanz, unbestätigt',
+                      'one_deck_absent_exact':'ein Deck exakt nicht vorhanden'}
+            counts = ', '.join(f'{n} {labels.get(k, k)}' for k,n in sorted(weighted.items()))
+            text.append(f'EQ-gewichtete Diagnose: {counts or "keine offenen Rohfenster"}; {summary["covered_frames"]}/{summary["requested_frames"]} angeforderte Samples erfasst.')
+        else:
+            text.append('EQ-gewichtete Diagnose nicht verfügbar.')
+        text.append('Keine musikalische Freigabe; keine unabhängige Stimmungsmessung.')
+        self._measurement_label.setText('\n'.join(text))
+
     def set_wav_path(self, path: str):
         """Aufgerufen wenn TransitionRenderWorker clip_ready emittiert."""
         self.clear_error()
+        self.set_measurement_summary(None)
         self._wav_path = path
         self._rate_button.setEnabled(True)
         # Alte Quelle ohne GIL abbauen; setSource() auf geladenem Player
@@ -449,6 +483,7 @@ class TransitionPreviewWidget(QWidget):
         stehen, damit der Nutzer sieht, WELCHER Uebergang fehlgeschlagen ist;
         ein Retry ueber den Karten-Button setzt es per clear_error() zurueck.
         """
+        self.set_measurement_summary(None)
         self._error_msg = msg
         self._wav_path = None
         self._source_signature = None
@@ -557,6 +592,7 @@ class TransitionPreviewWidget(QWidget):
         # sonst schlaegt os.remove() unter Windows mit PermissionError fehl und
         # die Temp-Datei bleibt liegen (der Aufrufer loescht direkt danach).
         # Ohne gehaltene GIL, sonst Deadlock mit dem FFmpeg-Backend-Thread.
+        self.set_measurement_summary(None)
         release_player_source(self._player)
         buffer = getattr(self, '_audio_buffer', None)
         if buffer is not None:

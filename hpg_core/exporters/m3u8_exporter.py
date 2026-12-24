@@ -15,6 +15,7 @@ import os
 import tempfile
 from typing import List
 from ..models import Track
+from ..source_availability import source_is_available
 from .base_exporter import BaseExporter, ExportReport
 
 logger = logging.getLogger(__name__)
@@ -92,10 +93,11 @@ class M3U8Exporter(BaseExporter):
                     for track in playlist:
                         # Ohne Dateipfad ist der Eintrag fuer jeden Player wertlos —
                         # ueberspringen und im Report melden (status="partial").
-                        if not track.filePath:
+                        if not source_is_available(track.filePath):
                             errors.append(
-                                "Track uebersprungen (kein Dateipfad): "
+                                "Track uebersprungen (Quelldatei fehlt, ist unlesbar oder Pfad ungueltig): "
                                 + (track.title or track.fileName or "?")
+                                + (f" [{track.filePath}]" if track.filePath else "")
                             )
                             continue
 

@@ -423,6 +423,7 @@ def test_generation_result_reorder_nutzt_occurrences_bei_gleichem_pfad(
   monkeypatch.setattr(MainWindow, "check_dependencies_and_warn", lambda self: None)
   window = MainWindow(settings=_MemorySettings())
   qtbot.addWidget(window)
+  window.library_panel.verify_audio_box.setChecked(False)  # Explicit plan-only fixture
   first = Track(
     filePath="C:/same/track.wav", fileName="first.wav", bpm=128.0,
     duration=300.0,
@@ -490,6 +491,7 @@ def test_erneute_playlist_verwendet_neue_uebergaenge_ohne_export(qtbot, monkeypa
   monkeypatch.setattr(MainWindow, "check_dependencies_and_warn", lambda self: None)
   window = MainWindow(settings=_MemorySettings())
   qtbot.addWidget(window)
+  window.library_panel.verify_audio_box.setChecked(False)  # Explicit plan-only fixture
   monkeypatch.setattr(window, "_playlist_history_file", lambda: tmp_path / "exports.json")
   window.analyzed_raw_tracks = [
     make_track(filePath=f"C:/synthetic/{name}.wav", fileName=name, bpm=126.0)
@@ -517,9 +519,17 @@ def test_generation_result_reorder_exportiert_dieselbe_occurrence_reihenfolge(
   monkeypatch.setattr(MainWindow, "check_dependencies_and_warn", lambda self: None)
   window = MainWindow(settings=_MemorySettings())
   qtbot.addWidget(window)
+  window.library_panel.verify_audio_box.setChecked(False)  # Explicit plan-only fixture
+  import wave
+  for name in ("a", "b", "c"):
+    with wave.open(str(tmp_path / f"{name}.wav"), "wb") as audio:
+      audio.setnchannels(1)
+      audio.setsampwidth(2)
+      audio.setframerate(44100)
+      audio.writeframes(b"\x00\x00" * 32)
   tracks = [
     Track(
-      filePath=f"C:/synthetic/{name}.wav",
+      filePath=(tmp_path / f"{name}.wav").as_posix(),
       fileName=f"{name}.wav",
       bpm=128.0 + index,
     )
@@ -551,6 +561,8 @@ def test_generation_result_reorder_exportiert_dieselbe_occurrence_reihenfolge(
     window, "_playlist_history_file", lambda: tmp_path / "history.json"
   )
   monkeypatch.setattr(main.QMessageBox, "information", Mock())
+  monkeypatch.setattr(main.QMessageBox, "warning", Mock(side_effect=AssertionError("valid export must not warn")))
+  monkeypatch.setattr(main.QMessageBox, "critical", Mock(side_effect=AssertionError("valid export must not fail")))
 
   assert reordered_panel.export_button.isEnabled()
   reordered_panel.export_button.click()

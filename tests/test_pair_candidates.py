@@ -635,14 +635,14 @@ def test_score_half_double_penalty_und_vocals():
     assert s_voc == pytest.approx(s_direct - 0.06)
 
 
-def test_score_harmonie_gewicht_skaliert_mit_key_confidence():
+def test_score_harmonie_unsicherheit_verbessert_score_nicht():
     a, b = _track(), _track("b.mp3")
-    # 8A -> 3A = 65/100; mit hoher Confidence drueckt das den Score staerker als mit niedriger
+    # Ungewissheit darf eine unveraenderte Camelot-Relation nicht verbessern
     s_hoch, _, _ = score_pair(a, b, _voll(160.0, kick_aktiv=False),
                               _voll(80.0, kick_aktiv=False, camelot_lokal="3A"), 16)
     s_tief, _, _ = score_pair(a, b, _voll(160.0, kick_aktiv=False, key_confidence_lokal=0.1),
                               _voll(80.0, kick_aktiv=False, camelot_lokal="3A"), 16)
-    assert s_tief > s_hoch
+    assert s_tief < s_hoch
 
 
 def test_score_energie_richtung_und_trend():
@@ -847,7 +847,7 @@ def test_score_pair_nimmt_praeferenz_gewichte_vor_toleranzen(monkeypatch):
         "harmonic", "bpm", "energy", "genre", "groove", "bass", "timbre", "mood", "loudness", "structure")}
     monkeypatch.setattr(cp, "kandidaten_gewichte", lambda genre: nur_harmonie)
     s_pref, _, _ = score_pair(a, b, out, inn, 16)
-    assert s_pref == pytest.approx(0.65)          # 8A -> 3A = 65/100, nur Harmonie zaehlt
+    assert s_pref == pytest.approx(0.65 * 0.9)    # 65/100 Relation, 0.9 Konfidenz; nur Harmonie zaehlt
     assert s_pref != pytest.approx(s_default)
     # explizites tolerances-Argument gewinnt vor der Praeferenz
     s_expl, _, _ = score_pair(a, b, out, inn, 16, tolerances=GENRE_TRANSITION_TOLERANCES["Psytrance"])

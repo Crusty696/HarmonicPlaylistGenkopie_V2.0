@@ -15,6 +15,7 @@ class ResultPublicationMixin:
         playlist_panel.transition_preview_requested.connect(self._open_transition_preview)
         playlist_panel.restart_clicked.connect(self.restart_app)
         playlist_panel.playlist_reordered.connect(self._on_playlist_reordered)
+        playlist_panel.replace_requested.connect(self._replace_marked_tracks)
         playlist_panel.reorder_failed.connect(self._on_playlist_reorder_failed)
         mix_tips_panel.preview_state_changed.connect(self._on_preview_state_changed)
         mix_tips_panel.candidate_chosen.connect(self._on_candidate_chosen)

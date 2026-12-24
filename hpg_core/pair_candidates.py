@@ -1153,9 +1153,20 @@ def score_pair(track_a: Track, track_b: Track, out_a: MixCandidate, in_b: MixCan
         ),
     }
     gew = _gewichte(tol, genre_a, explizit=tolerances is not None)
-    if teil["harmonic"] is not None and _beide(out_a.key_confidence_lokal, in_b.key_confidence_lokal):
-        gew["harmonic"] *= max(0.0, min(1.0, min(out_a.key_confidence_lokal, in_b.key_confidence_lokal)))
-    score = combine_weighted(teil, gew)
+    # Uncertainty is never an improvement over the same measured key relation.
+    # Keep the declared weight and make confidence an uncertainty penalty,
+    # leaving the actual Camelot subscore visible for diagnosis.
+    scoring_parts = dict(teil)
+    if teil["harmonic"] is not None:
+        confidence = (max(0.0, min(1.0, min(out_a.key_confidence_lokal, in_b.key_confidence_lokal)))
+                      if _beide(out_a.key_confidence_lokal, in_b.key_confidence_lokal) else 0.0)
+        scoring_parts["harmonic"] = teil["harmonic"] * confidence
+        if harmonic_strictness >= 10 and not allow_experimental and (
+            teil["harmonic"] < .8 or confidence <= 0.0
+        ):
+            flags["harmonic_strict_rejected"] = True
+            return 0.0, teil, flags
+    score = combine_weighted(scoring_parts, gew)
     if flags["half_double"]:
         score *= BPM_HALF_DOUBLE_PENALTY
     if out_a.vocal_aktiv_lokal and in_b.vocal_aktiv_lokal:
@@ -1476,10 +1487,34 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
     # Analysemodell für eine kürzere Reserve. Die reguläre Rangliste bleibt
     # unverändert. Bei Neuberechnung nur die gewählte Kurzblende zulassen.
     short_choice = _saved_short_blend(preserve_choice)
+    def verified_reserve_anchor(track):
+        # The short reserve is not tied to an installed Rekordbox collection.
+        # An independently measured, usable source-audio anchor qualifies too;
+        # the candidate must still pass every normal gate and actual render.
+        return (track.verified_pssi_phrase_grid or (
+            track.beatgrid_source == "audio" and track.beatgrid_status == "verified"
+            and _phrase_points_usable(track) and _active_audio_phrase_anchor(track) is not None
+        ))
+
     short_allowed = (
         (render_reserve or short_choice is not None)
-        and track_a.verified_pssi_phrase_grid and track_b.verified_pssi_phrase_grid
+        and verified_reserve_anchor(track_a) and verified_reserve_anchor(track_b)
     )
+
+    def valid_reserve_end(track, end):
+        # A shorter fade must end on a documented phrase/section boundary,
+        # not simply before the window where the longer fade failed.
+        if _auf_gitter(track, end, "out"):
+            return True
+        if track.verified_pssi_phrase_grid:
+            return False
+        return any(
+            section.get("analysis_status") == "analyzed"
+            and any(_finite_measurement(section.get(key)) and
+                    abs(float(section[key]) - end) <= QUANTIZE_TOLERANCE_SEC
+                    for key in ("start_time", "end_time"))
+            for section in (track.sections or ()) if isinstance(section, dict)
+        )
     for o in outs:
         out_covered, out_section_label = out_context[id(o)]
         if not out_covered or not out_ok[id(o)]:
@@ -1511,6 +1546,10 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
                 (bars, overlap) for bars, overlap in overlaps
                 if 0.0 < overlap <= MAX_TRANSITION_OVERLAP_SECONDS
                 and (allow_short or bars != MIN_TRANSITION_BARS)
+                and (not add_short or bars != MIN_TRANSITION_BARS or (
+                    valid_reserve_end(track_a, o.t + overlap)
+                    and valid_reserve_end(track_b, i.t + overlap * source_b_rate)
+                ))
                 and _within_mix_region(regions_a, o.t, o.t + overlap)
                 and _within_mix_region(regions_b, *_incoming_mix_envelope(
                     track_a.bpm, track_b.bpm, i.t, overlap, source_b_rate))

@@ -252,6 +252,15 @@ def _track_cache_key(track: Track) -> int:
     return id(track)
 
 
+def _measurement_revision(track: Track) -> bytes:
+    """Content binding for the persistent pair cache, even for in-place repairs."""
+    from hashlib import sha256
+    # Track's serialized analysis is composed of plain scalars, dicts and
+    # lists. repr avoids numpy truth-value comparisons and preserves numeric
+    # distinctions; SHA-256 keeps the bounded cache keys compact.
+    return sha256(repr(vars(track)).encode("utf-8", errors="backslashreplace")).digest()
+
+
 def _remove_track(items: list[Track], target: Track) -> None:
     """Entfernt einen Track ohne den teuren Deep-Vergleich der Track-Dataclass."""
     for index, candidate in enumerate(items):
@@ -428,7 +437,7 @@ def _kandidaten_fuer_paar(
                 snapshot.get("fingerprint"), snapshot.get("reason"))
 
     key = (
-        id(track1), id(track2), _track_cache_key(track1), _track_cache_key(track2),
+        id(track1), id(track2), _measurement_revision(track1), _measurement_revision(track2),
         audio_validation_deferred(),
         tolerance, direction.value if direction is not None else None,
         _embedding_ablation_weight(),
@@ -2440,6 +2449,7 @@ def _rank_fixed_boundaries(
     *,
     exhaustive=False,
     preferred=None,
+    render_reserve=False,
 ) -> tuple[
     tuple[tuple["CandidateSnapshot", ...], ...],
     tuple[dict[tuple, object], ...],
@@ -2454,6 +2464,8 @@ def _rank_fixed_boundaries(
     reserve = {} if max_combinations is None else {"max_combinations": max_combinations}
     if exhaustive:
         reserve["exhaustive"] = True
+    if render_reserve:
+        reserve["render_reserve"] = True
     for index in range(max(0, len(occurrences) - 1)):
         _check_cancel(cancel_check)
         track_a = occurrences[index].track

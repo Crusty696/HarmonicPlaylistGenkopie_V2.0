@@ -9,6 +9,7 @@ from . import playlist_results as pr
 from .models import Track
 from .caching import track_to_dict, dict_to_track
 from .pair_candidates import CandidateSnapshot
+from .source_availability import source_is_available
 
 _TYPES = {cls.__name__: cls for cls in (
     pr.PlaylistGenerationResult, pr.TrackOccurrence, pr.BoundaryResult,
@@ -69,3 +70,11 @@ def load_result(path):
     if not isinstance(result, pr.PlaylistGenerationResult) or len(result.recommendations) != len(result.tracks)-1:
         raise ValueError("Unvollständiges HPG-Set")
     return result
+
+
+def missing_source_paths(result):
+    """Report unavailable sources without preventing offline set inspection."""
+    return tuple(dict.fromkeys(
+        track.filePath or "" for track in result.tracks
+        if not source_is_available(track.filePath)
+    ))

@@ -58,7 +58,7 @@ def test_genres_come_from_the_cache_of_the_chosen_folder(tmp_path, monkeypatch):
     for path in (inside, outside):
         path.parent.mkdir()
         path.write_bytes(b"x")
-    _write_cache(tmp_path / "cache.db", [_row("1", inside), _row("2", outside),
+    _write_cache(tmp_path / "cache.db", [_row(caching.generate_cache_key(str(inside)), inside), _row(caching.generate_cache_key(str(outside)), outside),
                                          ("meta", "kein json", caching.CACHE_VERSION)])
     found = caching.cached_folder_tracks(str(tmp_path / "musik"))
     assert [track.filePath for track in found] == [str(inside)]
@@ -71,8 +71,10 @@ def _row(key, path, bpm=132.0, genre="Techno", version=None):
 
 def _write_cache(database, rows):
     with sqlite3.connect(database) as connection:
-        connection.execute("CREATE TABLE cache (key TEXT PRIMARY KEY, data TEXT, version INTEGER)")
-        connection.executemany("INSERT INTO cache VALUES (?,?,?)", rows)
+        connection.execute("CREATE TABLE cache (key TEXT PRIMARY KEY, data TEXT, version INTEGER, filepath TEXT)")
+        connection.execute("INSERT INTO cache VALUES ('version','metadata',?,'system')",
+                           (caching.CACHE_VERSION,))
+        connection.executemany("INSERT INTO cache (key,data,version) VALUES (?,?,?)", rows)
     connection.close()
 
 
@@ -86,7 +88,7 @@ def test_genre_preview_includes_only_explicit_external_files(tmp_path, monkeypat
         f"# Zusatz\n{listed}\n{listed}\n", encoding="utf-8-sig")
     database = tmp_path / "cache.db"
     monkeypatch.setattr(caching, "CACHE_FILE", str(database))
-    _write_cache(database, [_row("1", listed), _row("2", other)])
+    _write_cache(database, [_row(caching.generate_cache_key(str(listed)), listed), _row(caching.generate_cache_key(str(other)), other)])
     assert [t.filePath for t in caching.cached_folder_tracks(str(folder))] == [str(listed)]
 
 
@@ -95,7 +97,7 @@ def test_deleted_files_are_not_listed(tmp_path, monkeypatch):
     kept, gone = tmp_path / "a.wav", tmp_path / "b.wav"
     for path in (kept, gone):
         path.write_bytes(b"x")
-    _write_cache(tmp_path / "cache.db", [_row("1", kept), _row("2", gone)])
+    _write_cache(tmp_path / "cache.db", [_row(caching.generate_cache_key(str(kept)), kept), _row(caching.generate_cache_key(str(gone)), gone)])
     gone.unlink()
     found = caching.cached_folder_tracks(str(tmp_path))
     assert [track.filePath for track in found] == [str(kept)]
@@ -109,19 +111,19 @@ def test_duplicate_rows_prefer_current_valid_metadata(tmp_path, monkeypatch, cur
     current = _row(caching.generate_cache_key(str(song)), song, bpm=140.0)
     others = [_row("alt", song, bpm=100.0),
               _row("kaputt", song, bpm="schnell"),
-              _row("version", song, bpm=101.0, version=caching.CACHE_VERSION - 1)]
+              _row("old-version", song, bpm=101.0, version=caching.CACHE_VERSION - 1)]
     rows = [current, *others] if current_first else [*others, current]
     _write_cache(tmp_path / "cache.db", rows)
     found = caching.cached_folder_tracks(str(tmp_path))
     assert [track.bpm for track in found] == [140.0]
 
 
-def test_duplicate_stale_rows_prefer_the_last_written(tmp_path, monkeypatch):
+def test_duplicate_stale_rows_are_not_reported_as_current(tmp_path, monkeypatch):
     monkeypatch.setattr(caching, "CACHE_FILE", str(tmp_path / "cache.db"))
     song = tmp_path / "a.wav"
     song.write_bytes(b"x")
     _write_cache(tmp_path / "cache.db", [_row("z", song, bpm=100.0), _row("a", song, bpm=101.0)])
-    assert [track.bpm for track in caching.cached_folder_tracks(str(tmp_path))] == [101.0]
+    assert caching.cached_folder_tracks(str(tmp_path)) == []
 
 
 def test_other_keeps_its_meaning_when_analysis_completes_the_cache(qtbot):
@@ -182,7 +184,7 @@ def test_same_folder_refresh_after_last_files_removed(qtbot, monkeypatch, tmp_pa
         song.touch()
     database = tmp_path / "cache.db"
     monkeypatch.setattr(caching, "CACHE_FILE", str(database))
-    _write_cache(database, [_row(str(i), path) for i, path in enumerate(songs)])
+    _write_cache(database, [_row(caching.generate_cache_key(str(path)), path) for path in songs])
     panel = main.LibraryPanel()
     qtbot.addWidget(panel)
     panel.set_folder_path(str(folder))

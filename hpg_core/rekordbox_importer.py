@@ -205,6 +205,9 @@ class RekordboxImporter:
     # - Some tracks: Musical notation (Am, Fm, C, etc.)
     # We need to handle both!
 
+    # Rohdateien belegen mehrere MB je Titel, gebraucht wird nur der laufende.
+    _ANLZ_KEEP = 4
+
     def __init__(self):
         """Initialize Rekordbox Importer"""
         self.db = None
@@ -225,6 +228,7 @@ class RekordboxImporter:
         self._phrases_cache: Dict[tuple[str, float], List[Dict]] = {}
         # Ein ANLZ-Snapshot je content_id. Signatur, Beatgrid, Downbeat und
         # Phrasen eines Analyselaufs muessen aus exakt denselben Dateien stammen.
+        # Nur die zuletzt gelesenen Titel bleiben im Speicher (_ANLZ_KEEP).
         self._anlz_cache: Dict[str, list] = {}
         # Dateityp erhalten: PSSI kommt aus EXT, das zugehoerige PQTZ aus DAT.
         self._anlz_files_by_kind: Dict[str, Dict[str, List[tuple[Optional[str], object]]]] = {}
@@ -719,6 +723,7 @@ class RekordboxImporter:
         if cache is None:
             cache = self._anlz_cache = {}
         if content_id in cache:
+            cache[content_id] = cache.pop(content_id)  # zuletzt benutzt
             return list(cache[content_id])
         by_kind = {}
         anlz_files = []
@@ -765,7 +770,20 @@ class RekordboxImporter:
         cache[content_id] = list(anlz_files)
         self._anlz_files_by_kind[content_id] = by_kind
         self.__dict__.setdefault("_anlz_read_status", {})[content_id] = status
+        while len(cache) > self._ANLZ_KEEP:
+            self._forget_anlz(next(iter(cache)))
         return list(anlz_files)
+
+    def _forget_anlz(self, content_id: str) -> None:
+        """Rohdateien und alles daraus Abgeleitete eines Titels nur gemeinsam
+        verwerfen, damit nie zwei ANLZ-Staende gemischt werden."""
+        for name in ("_anlz_cache", "_anlz_files_by_kind", "_anlz_read_status",
+                     "_beatgrid_cache", "_downbeat_cache"):
+            getattr(self, name, {}).pop(content_id, None)
+        phrases = getattr(self, "_phrases_cache", {})
+        for cache_key in tuple(phrases):
+            if cache_key[0] == content_id:
+                phrases.pop(cache_key, None)
 
     @staticmethod
     def _anlz_identity_from_key(key) -> tuple[Optional[str], Optional[str]]:
@@ -1008,6 +1026,42 @@ class RekordboxImporter:
             record = self.track_cache[normalized_path]
             if _duration_conflicts(file_path, record.duration):
                 return None
+            # Exact paths are not proof that a file was never replaced.
+            # Reject conflicting available identity evidence and changes
+            # to a source already observed for this importer snapshot.
+            try:
+                stat = os.stat(file_path)
+            except OSError:
+                return record  # historic metadata-only callers; audio analysis checks existence
+            from .caching import generate_cache_key
+            observed_key = generate_cache_key(file_path)
+            if observed_key is None:
+                return None
+            observations = getattr(self, "_exact_source_observations", None)
+            if observations is None:
+                observations = self._exact_source_observations = {}
+            previous = observations.get(normalized_path)
+            if previous is not None:
+                if previous != observed_key:
+                    logger.warning("Rekordbox source changed since first observation: %s", file_path)
+                    return None
+                return record
+            expected_size = self._safe_file_size(record.file_size)
+            if expected_size is not None and expected_size != stat.st_size:
+                logger.warning("Rekordbox source size changed: %s", file_path)
+                return None
+            source = self._source_identity(file_path)
+            if source and not self._identity_matches(record, source):
+                # Only reject fields the database actually provides; missing
+                # metadata is not itself evidence of a different recording.
+                for field in ("isrc", "title", "artist"):
+                    expected = self._safe_identity_text(getattr(record, field, None))
+                    if expected and expected != source.get(field):
+                        logger.warning("Rekordbox source identity conflict: %s", file_path)
+                        return None
+            if generate_cache_key(file_path) != observed_key:
+                return None
+            observations[normalized_path] = observed_key
             return record
 
         # Ein gleicher Dateiname belegt keine identischen Audiobytes. Auch
@@ -1067,17 +1121,10 @@ class RekordboxImporter:
         if data is None:
             return ""
         if data.content_id:
-            getattr(self, "_anlz_read_status", {}).pop(data.content_id, None)
+            self._forget_anlz(data.content_id)
             for status_key in tuple(getattr(self, "_read_status_cache", {})):
                 if status_key[0] == data.content_id:
                     self._read_status_cache.pop(status_key, None)
-            self._anlz_cache.pop(data.content_id, None)
-            self._anlz_files_by_kind.pop(data.content_id, None)
-            self._beatgrid_cache.pop(data.content_id, None)
-            self._downbeat_cache.pop(data.content_id, None)
-            for cache_key in tuple(self._phrases_cache):
-                if cache_key[0] == data.content_id:
-                    self._phrases_cache.pop(cache_key, None)
         payload_data = dict(data.__dict__)
         payload_data["beatgrid"] = self.get_beatgrid(file_path)
         # get_beatgrid fuellt _anlz_cache; get_phrases liest dadurch exakt

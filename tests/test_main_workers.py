@@ -1574,12 +1574,12 @@ def test_playlist_done_meldet_bpm_decode_und_ki_als_partial(qtbot, monkeypatch):
   assert "KI-Anreicherung unvollstaendig" in status
 
 
-def test_playlist_done_ohne_ausschluss_bleibt_success(qtbot, monkeypatch):
+def test_playlist_done_ohne_ausschluss_bleibt_success(qtbot, monkeypatch, tmp_path):
   from hpg_core.playlist import generate_playlist_result
 
   window = _window(qtbot, monkeypatch)
   result = generate_playlist_result(
-    [Track(filePath="C:/valid.wav", fileName="valid.wav", bpm=128.0)],
+    [Track(filePath=_export_source(tmp_path, "valid.wav"), fileName="valid.wav", bpm=128.0)],
     "Harmonic Flow",
     2.0,
   )
@@ -1735,6 +1735,7 @@ def test_result_candidate_choice_nutzt_key_snapshot_und_einen_rebuild(
   from hpg_core import playlist as playlist_module
 
   window = _window(qtbot, monkeypatch)
+  window.library_panel.verify_audio_box.setChecked(False)  # Explicit plan-only fixture
   from_track = Track(filePath="C:/a.wav", fileName="a.wav", bpm=128.0)
   to_track = Track(filePath="C:/b.wav", fileName="b.wav", bpm=129.0)
   key = (100, 50, 16, "direct", ("out",), ("in",), 0)
@@ -2043,8 +2044,12 @@ def test_playlist_generation_laeuft_im_worker_und_gui_bleibt_responsiv(
   publish.assert_called_once_with(result)
 
 
-def test_audio_search_uses_same_complete_profiles_as_ordering(monkeypatch):
-  tracks = [Track(filePath=name, fileName=name, bpm=128.0) for name in ("a.wav", "b.wav")]
+def test_audio_search_uses_same_complete_profiles_as_ordering(monkeypatch, tmp_path):
+  tracks = []
+  for name in ("a.wav", "b.wav"):
+    path = tmp_path / name
+    path.write_bytes(b"mocked renderer source")
+    tracks.append(Track(filePath=str(path), fileName=name, bpm=128.0))
   worker = main.PlaylistGenerationWorker(
     tracks, mode="Harmonic Flow", bpm_tolerance=2.0, advanced_params={},
     scoring_context={}, candidate_choice_snapshot={}, verify_audio=True,
@@ -2655,10 +2660,21 @@ def test_current_ai_pull_result_keeps_success_and_error_paths(
     critical.assert_called_once()
 
 
+def _export_source(tmp_path, name):
+  import wave
+  path = tmp_path / name
+  with wave.open(str(path), "wb") as audio:
+    audio.setnchannels(1)
+    audio.setsampwidth(2)
+    audio.setframerate(44100)
+    audio.writeframes(b"\x00\x00" * 32)
+  return path.as_posix()
+
+
 def test_mainwindow_m3u8_and_partial_xml_export(qtbot, monkeypatch, tmp_path):
   from hpg_core.playlist import generate_playlist_result
   window = _window(qtbot, monkeypatch)
-  window.playlist = [Track(filePath="C:/a.wav", fileName="a.wav", bpm=128., duration=300.)]
+  window.playlist = [Track(filePath=_export_source(tmp_path, "a.wav"), fileName="a.wav", bpm=128., duration=300.)]
   window.current_playlist_mode = "Harmonic Flow"
   window.current_generation_result = generate_playlist_result(window.playlist, "Warm-Up")
   m3u8_exporter = Mock()
@@ -2703,7 +2719,7 @@ def test_m3u8_export_stays_successful_when_set_file_cannot_be_saved(
   from hpg_core import saved_set
   from hpg_core.playlist import generate_playlist_result
   window = _window(qtbot, monkeypatch)
-  window.playlist = [Track(filePath="C:/a.wav", fileName="a.wav", bpm=128., duration=300.)]
+  window.playlist = [Track(filePath=_export_source(tmp_path, "a.wav"), fileName="a.wav", bpm=128., duration=300.)]
   window.current_generation_result = generate_playlist_result(window.playlist, "Warm-Up")
   exporter = Mock()
   exporter.export.return_value = ExportReport(
@@ -2744,7 +2760,7 @@ def test_mainwindow_export_errors_are_localized(
   localized_error,
 ):
   window = _window(qtbot, monkeypatch)
-  window.playlist = [Track(filePath="C:/synthetic/a.wav", fileName="a.wav")]
+  window.playlist = [Track(filePath=_export_source(tmp_path, "a.wav"), fileName="a.wav")]
   output = tmp_path / f"set{suffix}"
   monkeypatch.setattr(
     main.QFileDialog,
@@ -2766,7 +2782,7 @@ def test_mainwindow_export_errors_are_localized(
 
 def test_playlist_panel_export_button_writes_m3u8(qtbot, monkeypatch, tmp_path):
   window = _window(qtbot, monkeypatch)
-  track = Track(filePath="C:/synthetic/a.wav", fileName="a.wav")
+  track = Track(filePath=_export_source(tmp_path, "a.wav"), fileName="a.wav")
   window.playlist = [track]
   window.current_playlist_mode = "Harmonic Flow"
   window.playlist_panel.set_playlist_data([track], {})
@@ -2780,13 +2796,15 @@ def test_playlist_panel_export_button_writes_m3u8(qtbot, monkeypatch, tmp_path):
   )
   monkeypatch.setattr(window, "_playlist_history_file", lambda: tmp_path / "history.json")
   monkeypatch.setattr(main.QMessageBox, "information", Mock())
+  monkeypatch.setattr(main.QMessageBox, "warning", Mock(side_effect=AssertionError("valid export must not warn")))
+  monkeypatch.setattr(main.QMessageBox, "critical", Mock(side_effect=AssertionError("valid export must not fail")))
 
   window.playlist_panel.export_button.click()
 
   output_path = tmp_path / "ui-export.m3u8"
   assert output_path.is_file()
   assert "#EXTM3U" in output_path.read_text(encoding="utf-8")
-  assert "C:/synthetic/a.wav" in output_path.read_text(encoding="utf-8")
+  assert track.filePath in output_path.read_text(encoding="utf-8")
 
 
 def test_restart_and_close_without_workers(qtbot, monkeypatch):
@@ -4137,6 +4155,7 @@ def test_result_reorder_publish_error_does_not_republish_old_result(
   reporter = Mock()
   monkeypatch.setattr(main, "get_error_reporter", lambda: reporter)
   window = _window(qtbot, monkeypatch)
+  window.library_panel.verify_audio_box.setChecked(False)  # Explicit plan-only fixture
   old_result = generate_playlist_result(
     [
       make_track(filePath="C:/a.wav", fileName="a.wav", bpm=128.0, duration=300.0),
@@ -5267,7 +5286,7 @@ def test_windll_bootstrap_survives_any_oserror(monkeypatch):
 @pytest.mark.parametrize("agree", [False, True])
 def test_export_checks_final_path_after_adding_suffix(qtbot, tmp_path, monkeypatch, suffix, selected, agree):
   window = _window(qtbot, monkeypatch)
-  window.playlist = [Track(filePath="source.wav", fileName="source.wav")]
+  window.playlist = [Track(filePath=_export_source(tmp_path, "source.wav"), fileName="source.wav")]
   path = tmp_path / ("set" + suffix)
   path.write_text("vorhanden", encoding="utf8")
   monkeypatch.setattr(main.QFileDialog, "getSaveFileName", lambda *args: (str(tmp_path / "set"), selected))
@@ -5327,3 +5346,52 @@ def test_progress_log_preserves_colored_traceback_as_text(qtbot):
   widget.append_log(message, "#ff1122")
   widget.append_log("weiter")
   assert widget.terminal.toPlainText() == message + "\nweiter"
+
+def test_worker_two_consecutive_15_track_generations_keep_eight_new(tmp_path, monkeypatch):
+  from hpg_core.playlist_selection import empty_history, record_generated_membership, load_history
+  from tests.fixtures.track_factories import make_track
+  import soundfile as sf
+  import numpy as np
+  tracks = []
+  for i in range(23):
+    path = tmp_path / f"track-{i}.wav"
+    sf.write(path, np.arange(32,dtype=np.int16)+i, 44100, subtype="PCM_16")
+    tracks.append(make_track(filePath=str(path), fileName=path.name, bpm=128.0))
+  history_path = tmp_path / "generation.json"
+  def generate(previous):
+    worker = main.PlaylistGenerationWorker(
+      tracks, mode="Harmonic Flow", bpm_tolerance=2., advanced_params={},
+      scoring_context={}, candidate_choice_snapshot={}, verify_audio=False,
+      selection_length=15, selection_history=empty_history(), previous_generation=previous,
+    )
+    results, errors = [], []
+    worker.generation_done.connect(results.append)
+    worker.generation_failed.connect(errors.append)
+    worker.run()
+    assert len(results)==1, errors
+    assert results[0].path_stats.planned==14
+    assert len(worker.generated_membership)==15
+    return worker.generated_membership
+  first = generate(empty_history())
+  record_generated_membership(history_path, first, expected_previous=[])
+  second = generate(load_history(history_path))
+  assert len(set(second)-set(first))>=8
+  with pytest.raises(ValueError, match="waehrend"):
+    record_generated_membership(history_path, second, expected_previous=[])
+  assert load_history(history_path)["last_set"]==first
+
+def test_export_missing_saved_set_source_blocks_ui_export(qtbot, monkeypatch, tmp_path):
+  from hpg_core.playlist import generate_playlist_result
+  window = _window(qtbot, monkeypatch)
+  track = Track(filePath=(tmp_path/"missing.wav").as_posix(), fileName="missing.wav", bpm=128.)
+  window.playlist = [track]
+  window.current_generation_result = generate_playlist_result(window.playlist, "Warm-Up")
+  warning, dialog = Mock(), Mock()
+  monkeypatch.setattr(main.QMessageBox, "warning", warning)
+  monkeypatch.setattr(main.QFileDialog, "getSaveFileName", dialog)
+  exporter = Mock()
+  monkeypatch.setattr(main, "M3U8Exporter", exporter)
+  window.export_playlist()
+  warning.assert_called_once()
+  dialog.assert_not_called()
+  exporter.assert_not_called()
