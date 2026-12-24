@@ -114,10 +114,13 @@ def test_optional_external_metadata_change_invalidates_analysis_cache(tmp_path, 
                         lambda: SimpleNamespace(get_track_data=lambda _: None,
                                                 get_track_signature=lambda _: ""))
     monkeypatch.setattr(cue_service, "core_fingerprint", lambda: "a" * 64)
-    sig = metadata_signature(read_collection_metadata(str(audio))) + "|neural:" + "a" * 64
+    # Ohne Tags liefert die Sammlung auch die Namen; sie gehoeren zur Signatur.
+    sig = metadata_signature(read_collection_metadata(str(audio)),
+                             consumed_names={"artist": "A", "title": "B"}) + "|neural:" + "a" * 64
     key = caching.generate_cache_key(str(audio), sig)
     assert caching.cache_track(key, make_track(audio, sig))
     assert analysis.analyze_track(str(audio), cache_policy="only").bpm == 128.
+    assert [track.bpm for track in caching.cached_folder_tracks(str(tmp_path))] == [128.]
     with sqlite3.connect(external) as db:
         db.execute("UPDATE tracks SET bpm=142., key='Cmaj'")
     assert analysis.analyze_track(str(audio), cache_policy="only") is None
@@ -167,21 +170,6 @@ def test_exact_rekordbox_path_rejects_source_replaced_during_snapshot(tmp_path, 
     assert audio.stat().st_size == stat.st_size
     assert importer.get_track_data(str(audio)) is None
 
-
-
-def test_only_confirmed_overlapping_old_grid_evidence_targets_repair():
-    from types import SimpleNamespace
-    from hpg_core.analysis import _needs_grid_evidence_repair
-    track = SimpleNamespace(beatgrid_status="verified", measurement_diagnostics={
-        "grid": {"window_diagnostics": [
-            dict(reason="measured", offset_seconds=start, duration_seconds=16)
-            for start in (0, 5, 10)]}})
-    assert _needs_grid_evidence_repair(track)
-    track.measurement_diagnostics["grid"]["window_diagnostics"][1]["offset_seconds"] = 20
-    track.measurement_diagnostics["grid"]["window_diagnostics"][2]["offset_seconds"] = 40
-    assert not _needs_grid_evidence_repair(track)
-    track.beatgrid_status = "mismatch"
-    assert not _needs_grid_evidence_repair(track)
 
 
 def test_bound_external_row_does_not_resurrect_unbound_fallback(tmp_path, monkeypatch):

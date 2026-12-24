@@ -21,6 +21,8 @@ import ntpath
 import hashlib
 import json
 import operator
+import re
+import unicodedata
 import mutagen
 from copy import deepcopy
 from typing import Optional, Dict, List
@@ -37,6 +39,8 @@ _detail_uncertain = ContextVar("rekordbox_detail_uncertain", default=False)
 
 # Rekordbox speichert ganze Sekunden. Reserve fuer Rundung und Encoder-Padding.
 _DURATION_TOLERANCE = 2.0
+# Bis hier gilt eine andere Dateigroesse als reine Tagaenderung.
+_TAG_EDIT_BYTES = 64 * 1024
 
 
 @lru_cache(maxsize=4096)
@@ -471,8 +475,8 @@ class RekordboxImporter:
         return text or None
 
     @classmethod
-    def _source_identity(cls, file_path):
-        """Direkte Quelldatei-Tags; Dateiname-Fallback ist absichtlich verboten."""
+    def _source_evidence(cls, file_path):
+        """Direkte Quelldatei-Tags, fehlende als None; nie aus dem Dateinamen."""
         try:
             stat_size = os.stat(file_path).st_size
             audio = mutagen.File(file_path, easy=False)
@@ -500,16 +504,48 @@ class RekordboxImporter:
                         return text
                 return None
 
-            identity = {
+            return {
                 "file_size": int(stat_size),
                 "duration": round(duration),
                 "isrc": direct("TSRC", "ISRC", "isrc"),
                 "title": direct("TIT2", "TITLE", "title"),
                 "artist": direct("TPE1", "ARTIST", "artist"),
             }
-            return identity if all(identity.get(key) not in (None, "") for key in identity) else None
         except Exception:
             return None
+
+    @classmethod
+    def _source_identity(cls, file_path):
+        """Vollstaendiger Identitaetsnachweis oder None."""
+        identity = cls._source_evidence(file_path)
+        return identity if identity and all(identity.values()) else None
+
+    @staticmethod
+    def _names_agree(left, right):
+        """Schreibweise und Zusaetze (feat., Mix, Key/BPM) sind kein Widerspruch."""
+        words = []
+        for text in (left, right):
+            plain = "".join(char for char in unicodedata.normalize("NFKD", text)
+                            if not unicodedata.combining(char))
+            words.append(re.findall(r"[^\W_]+", plain.casefold()))
+        a, b = words
+        joined_a, joined_b = "".join(a), "".join(b)
+        return (set(a) <= set(b) or set(b) <= set(a)
+                or joined_a in joined_b or joined_b in joined_a)
+
+    @classmethod
+    def _identity_verdict(cls, data, source) -> Optional[bool]:
+        """True belegt dieselbe Aufnahme, False widerspricht, None ist offen."""
+        pairs = {field: (cls._safe_identity_text(getattr(data, field)), (source or {}).get(field))
+                 for field in ("isrc", "title", "artist")}
+        isrc = pairs.pop("isrc")
+        if all(isrc):
+            left, right = (re.sub(r"\W", "", value).casefold() for value in isrc)
+            return left == right
+        names = [cls._names_agree(*pair) for pair in pairs.values() if all(pair)]
+        if not all(names):
+            return False
+        return True if len(names) == 2 else None
 
     @staticmethod
     def _path_without_drive(path):
@@ -1026,13 +1062,12 @@ class RekordboxImporter:
             record = self.track_cache[normalized_path]
             if _duration_conflicts(file_path, record.duration):
                 return None
-            # Exact paths are not proof that a file was never replaced.
-            # Reject conflicting available identity evidence and changes
-            # to a source already observed for this importer snapshot.
+            # Derselbe Pfad belegt nicht dieselbe Datei. Widersprechende Tags
+            # und Aenderungen seit der ersten Beobachtung schliessen aus.
             try:
                 stat = os.stat(file_path)
             except OSError:
-                return record  # historic metadata-only callers; audio analysis checks existence
+                return record  # reine Metadatenabfrage; die Analyse prueft die Existenz
             from .caching import generate_cache_key
             observed_key = generate_cache_key(file_path)
             if observed_key is None:
@@ -1043,22 +1078,18 @@ class RekordboxImporter:
             previous = observations.get(normalized_path)
             if previous is not None:
                 if previous != observed_key:
-                    logger.warning("Rekordbox source changed since first observation: %s", file_path)
+                    logger.warning("Datei seit der ersten Rekordbox-Zuordnung geaendert: %s", file_path)
                     return None
                 return record
-            expected_size = self._safe_file_size(record.file_size)
-            if expected_size is not None and expected_size != stat.st_size:
-                logger.warning("Rekordbox source size changed: %s", file_path)
+            verdict = self._identity_verdict(record, self._source_evidence(file_path))
+            if verdict is False:
+                logger.warning("Rekordbox-Datensatz widerspricht den Datei-Tags: %s", file_path)
                 return None
-            source = self._source_identity(file_path)
-            if source and not self._identity_matches(record, source):
-                # Only reject fields the database actually provides; missing
-                # metadata is not itself evidence of a different recording.
-                for field in ("isrc", "title", "artist"):
-                    expected = self._safe_identity_text(getattr(record, field, None))
-                    if expected and expected != source.get(field):
-                        logger.warning("Rekordbox source identity conflict: %s", file_path)
-                        return None
+            expected_size = self._safe_file_size(record.file_size)
+            if (verdict is None and expected_size is not None
+                    and abs(expected_size - stat.st_size) > _TAG_EDIT_BYTES):
+                logger.warning("Rekordbox-Datensatz passt nicht zur Dateigroesse: %s", file_path)
+                return None
             if generate_cache_key(file_path) != observed_key:
                 return None
             observations[normalized_path] = observed_key

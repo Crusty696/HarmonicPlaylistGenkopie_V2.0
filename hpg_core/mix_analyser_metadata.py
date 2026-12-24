@@ -26,9 +26,8 @@ def read_collection_metadata(file_path):
             with audio.open("rb") as handle:
                 native_change = _windows_change_ns(handle)
             if native_change is not None and native_change > max(stat.st_mtime_ns, stat.st_ctime_ns):
-                # The optional DB only records byte length and mtime. A newer
-                # native change timestamp may mean the file was replaced while
-                # its old mtime was restored. It cannot authorize old metadata.
+                # Die Sammlung kennt nur Groesse und mtime. Bei neuerer
+                # ChangeTime kann die Datei ersetzt worden sein.
                 return {}
         with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             row = db.execute("""
@@ -57,7 +56,7 @@ def collection_key(value):
 
 
 def metadata_signature(metadata, *, consumed_names=None):
-    """Bind BPM/key plus names only if they actually supplied the result."""
+    """Bindet BPM/Key sowie die Namen, die wirklich verwendet wurden."""
     metadata = metadata or {}
     bpm = metadata.get("bpm")
     if not isinstance(bpm, (int, float)) or not math.isfinite(bpm) or not 20 < bpm < 300:

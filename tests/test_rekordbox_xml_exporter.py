@@ -15,6 +15,12 @@ from hpg_core.models import QUANTIZE_TOLERANCE_SEC
 from tests.fixtures.track_factories import make_track
 
 
+@pytest.fixture(autouse=True)
+def _sources_exist(monkeypatch):
+  """Die Testpfade sind erfunden, gelten hier aber als vorhanden."""
+  monkeypatch.setattr("hpg_core.exporters.rekordbox_xml_exporter.source_is_available", bool)
+
+
 # ─── Fake-Klassen (Stubs fuer pyrekordbox) ────────────────────────────────────
 
 class FakeRbTrack(dict):
@@ -417,6 +423,25 @@ class TestRekordboxExport:
     out = str(tmp_path / "nokey.xml")
     # Kein Exception erwartet
     make_export(playlist, out)
+
+  @pytest.mark.parametrize("present, status", [(1, "partial"), (0, None)])
+  def test_fehlende_quelle_kommt_nicht_in_die_xml(self, tmp_path, monkeypatch, present, status):
+    monkeypatch.setattr("hpg_core.exporters.rekordbox_xml_exporter.source_is_available",
+                        lambda path: "fehlt" not in path)
+    playlist = [make_track(title="Weg", filePath="/test/fehlt.mp3", bpm=128.0),
+                make_track(title="Da", filePath="/test/da.mp3", bpm=128.0)][:1 + present]
+    out = tmp_path / "quelle.xml"
+    out.write_text("bisher", encoding="utf-8")
+    with patch("hpg_core.exporters.rekordbox_xml_exporter.PYREKORDBOX_AVAILABLE", True), patch(
+        "hpg_core.exporters.rekordbox_xml_exporter.RekordboxXml", FakeRekordboxXml, create=True):
+      if status is None:
+        with pytest.raises(IOError):
+          RekordboxXMLExporter().export(playlist, str(out))
+        assert out.read_text(encoding="utf-8") == "bisher"
+      else:
+        report = RekordboxXMLExporter().export(playlist, str(out))
+        assert (report.status, report.tracks_written) == (status, 1)
+        assert any("Weg" in error for error in report.errors)
 
   def test_trackfehler_wird_atomar_aus_collection_zurueckgerollt(self, tmp_path):
     bad = make_track(title="Defekt", filePath="/test/bad.mp3", bpm=128.0)

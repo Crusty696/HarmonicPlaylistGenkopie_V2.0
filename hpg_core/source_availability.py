@@ -1,9 +1,9 @@
-"""Check source paths without decoding or modifying original audio."""
+"""Prueft Quellpfade, ohne Originale zu decodieren oder zu aendern."""
 import os
 
 
 def source_is_available(path):
-    """A local source must be a readable file and safe in a playlist path."""
+    """Lesbare Datei, deren Pfad in einer Playlistzeile stehen darf."""
     if not path or not isinstance(path, str) or "\r" in path or "\n" in path:
         return False
     try:

@@ -546,7 +546,7 @@ def _cache_marker_is_current(marker) -> bool:
 
 
 def _archive_stale_rows(conn, where, params, reason):
-    """Retain exact old rows before removing them from the active index."""
+    """Alte Zeilen unveraendert archivieren, dann aus dem aktiven Bestand nehmen."""
     conn.execute("CREATE TABLE IF NOT EXISTS cache_history ("
                  "key TEXT, filepath TEXT, version INTEGER, data TEXT, reason TEXT, archived_at TEXT)")
     conn.execute("INSERT INTO cache_history SELECT key, filepath, version, data, ?, ? "
@@ -556,7 +556,7 @@ def _archive_stale_rows(conn, where, params, reason):
 
 
 def _reset_cache_rows(conn: sqlite3.Connection) -> None:
-    """Recover valid current rows; archive incompatible rows, never discard them."""
+    """Gueltige Zeilen behalten, unpassende archivieren, nie loeschen."""
     _archive_stale_rows(conn,
                         "key <> 'version' AND (version IS NULL OR version <> ?)",
                         (CACHE_VERSION,), "obsolete_cache_version")
@@ -633,7 +633,7 @@ def cache_path_identity(file_path: str) -> str:
 
 
 def _windows_change_ns(handle) -> int | None:
-    """NTFS ChangeTime, unlike Python's Windows st_ctime (creation time)."""
+    """NTFS ChangeTime; st_ctime ist unter Windows die Erstellzeit."""
     if os.name != "nt":
         return None
     import ctypes
@@ -661,7 +661,7 @@ def _file_snapshot(handle):
 
 
 def audio_content_identity(file_path: str) -> str | None:
-    """SHA256 of stable file bytes, independent of the pathname; never writes audio."""
+    """SHA256 der Dateibytes, unabhaengig vom Pfad; None bei Aenderung beim Lesen."""
     try:
         with open(file_path, "rb") as handle:
             before = _file_snapshot(handle)
@@ -679,8 +679,9 @@ def audio_content_identity(file_path: str) -> str | None:
 def cached_folder_tracks(folder: str) -> list | None:
     """Genre und BPM der analysierten, noch vorhandenen Titel eines Ordners.
 
-    Nur lesend. Je Datei zaehlt nur eine Zeile mit aktuellem Quell-Key.
-    Stale Daten werden nicht als aktuelle Analyse angezeigt. Zeilen mit unbrauchbaren Anzeigefeldern zaehlen nicht.
+    Nur lesend. Je Datei zaehlt nur eine Zeile, die zu Dateistand, Modellen und
+    externen Metadaten passt. Zeilen mit unbrauchbaren Anzeigefeldern zaehlen
+    nicht. Aenderungen in Rekordbox selbst prueft erst die Analyse.
     None bedeutet Lesefehler, eine leere Liste bedeutet keine Treffer.
     """
     prefix = os.path.join(os.path.normcase(os.path.abspath(folder)), "")
@@ -699,7 +700,8 @@ def cached_folder_tracks(folder: str) -> list | None:
             rows = conn.execute(
                 "SELECT key, json_extract(data, '$.filePath'),"
                 " json_extract(data, '$.detected_genre'), json_extract(data, '$.genre'),"
-                " json_extract(data, '$.bpm'), json_extract(data, '$.rekordbox_signature')"
+                " json_extract(data, '$.bpm'), json_extract(data, '$.rekordbox_signature'),"
+                " json_extract(data, '$.analysis_mode')"
                 " FROM cache WHERE CASE WHEN version = ? THEN json_valid(data) ELSE 0 END"
                 " ORDER BY rowid",
                 (CACHE_VERSION,),
@@ -715,13 +717,12 @@ def cached_folder_tracks(folder: str) -> list | None:
         logger.warning("Zusatzliste nicht lesbar: %s", error)
         extras = set()
     tracks = {}
-    # One source observation per normalized path and signature for this scan.
-    # Keep the memo local so a subsequent refresh sees source changes.
+    # Je Durchlauf nur einmal pruefen; der naechste sieht neue Aenderungen.
     keys_seen = {}
     metadata_seen = {}
     producer_checked = False
     current_producer = None
-    for key, path, detected, tag, bpm, signature in rows:
+    for key, path, detected, tag, bpm, signature, mode in rows:
         if not (isinstance(path, str) and isinstance(detected, str) and isinstance(tag, str)
                 and isinstance(bpm, (int, float)) and math.isfinite(bpm) and bpm >= 0):
             continue
@@ -735,7 +736,7 @@ def cached_folder_tracks(folder: str) -> list | None:
                     from .ai_models import cue_service
                     current_producer = cue_service.core_fingerprint()
                 except Exception as error:
-                    logger.warning("Cache preview producer unavailable: %s", error)
+                    logger.warning("Analyseversion fuer die Vorschau nicht bestimmbar: %s", error)
             if signature.rpartition("|neural:")[2] != current_producer:
                 continue
         memo_key = (identity, signature or "")
@@ -743,17 +744,22 @@ def cached_folder_tracks(folder: str) -> list | None:
             keys_seen[memo_key] = generate_cache_key(path, signature or "")
         current = key == keys_seen[memo_key]
         if current:
-            # Source-only analyses may use external fallback metadata. A
-            # current filesystem key alone cannot certify its provenance.
-            prefix_signature = (signature or "").partition("|neural:")[0]
-            if not prefix_signature or prefix_signature.startswith(("|mixdb:", "|mixnames:")):
-                from .mix_analyser_metadata import metadata_signature, read_collection_metadata
-                from .track_metadata import collection_name_provenance
-                if identity not in metadata_seen:
+            # Der Dateistand allein belegt die externen Werte nicht. Mit
+            # Rekordbox-Tempo nutzt die Analyse davon hoechstens die Namen.
+            source_signature = (signature or "").partition("|neural:")[0]
+            rekordbox_hash = source_signature.partition("|")[0]
+            if (not rekordbox_hash or mode != "rekordbox_fast_tail"
+                    or "|mixnames:" in source_signature):
+                external_key = (identity, bool(rekordbox_hash))
+                if external_key not in metadata_seen:
+                    from .mix_analyser_metadata import read_collection_metadata
+                    from .rekordbox_importer import get_rekordbox_importer
+                    from .track_metadata import external_provenance
                     external = read_collection_metadata(path)
-                    _, consumed_names = collection_name_provenance(path, external)
-                    metadata_seen[identity] = metadata_signature(external, consumed_names=consumed_names)
-                if metadata_seen[identity] != prefix_signature:
+                    record = (get_rekordbox_importer().get_track_data(path)
+                              if external and rekordbox_hash else None)
+                    metadata_seen[external_key] = external_provenance(path, external, record)[1]
+                if rekordbox_hash + metadata_seen[external_key] != source_signature:
                     continue
             tracks[identity] = SimpleNamespace(
                 filePath=path, detected_genre=detected, genre=tag, bpm=bpm)
@@ -774,13 +780,12 @@ def generate_cache_key(file_path: str, source_signature: str = "") -> str | None
         if os.name == "nt":
             try:
                 with open(file_path, "rb") as handle:
-                    # The opened file is authoritative. Path stat and handle
-                    # stat can briefly differ while Windows flushes timestamps.
+                    # Pfad- und Handle-Stat koennen kurz abweichen, solange
+                    # Windows die Zeitstempel schreibt; das Handle gilt.
                     opened = os.fstat(handle.fileno())
                     change_ns = _windows_change_ns(handle)
-                    # Windows fstat can expose ChangeTime as st_ctime, while
-                    # os.stat exposes CreationTime. Preserve the legacy path-stat
-                    # creation field and compare actual size/write time only.
+                    # st_ctime kann sich je nach Aufruf unterscheiden, daher
+                    # nur Groesse und Schreibzeit vergleichen.
                     if (opened.st_size, opened.st_mtime_ns) != (stat.st_size, stat.st_mtime_ns):
                         stat = os.stat(file_path)
                         if (opened.st_size, opened.st_mtime_ns) != (stat.st_size, stat.st_mtime_ns):
@@ -799,10 +804,8 @@ def generate_cache_key(file_path: str, source_signature: str = "") -> str | None
                 key += f"-sha256-{digest}"
             elif (change_ns > max(stat.st_mtime_ns, stat.st_ctime_ns)
                   or max(stat.st_mtime_ns, stat.st_ctime_ns) > time.time_ns()):
-                # Keep a legacy key only if native change evidence is no newer
-                # than the stored timestamps (and timestamps aren't in the future).
-                # Restoring a past mtime after content edits advances ChangeTime.
-                # Never blindly rebind stale keys.
+                # Zurueckgesetzte mtime nach einer Aenderung: ChangeTime ist
+                # neuer. Sonst bleibt der bisherige Schluessel gueltig.
                 key += f"-change-{change_ns}"
         if source_signature:
             key = f"{key}-source-{source_signature}"
@@ -1062,18 +1065,15 @@ def cache_track(cache_key: str, track: Track) -> bool:
             signature = filtered.get("rekordbox_signature", "")
             source_path = filtered["filePath"]
             if cache_key.startswith(cache_path_identity(source_path) + "-"):
-                # Revalidate a real generated source key under the write lock.
-                # An analysis interrupted by a source replacement must not
-                # overwrite the formerly valid row with mixed measurements.
+                # Unter der Schreibsperre erneut pruefen: Eine waehrend der
+                # Analyse ersetzte Datei darf keine Zeile ueberschreiben.
                 if generate_cache_key(source_path, signature) != cache_key:
-                    logger.warning("Cache source changed before persistence: %s", source_path)
+                    logger.warning("Datei vor dem Speichern geaendert, Cache unveraendert: %s", source_path)
                     return False
             data_json = json.dumps(filtered, allow_nan=False)
             if ("|mixdb:" in signature or "|mixnames:" in signature) and cache_key.endswith("-source-" + signature):
-                # Preserve precisely the old unbound keys in history. A name-
-                # bound key must also retire the matching old tempo/key-bound
-                # but name-unbound row, or deleting the external name could
-                # resurface its stale artist/title.
+                # Alte Zeilen ohne diese Bindung archivieren. Sonst kaemen sie
+                # nach dem Loeschen der externen Werte veraltet zurueck.
                 import re
                 variants = {
                     re.sub(r"\|mix(?:db|names):[0-9a-f]{64}", "", signature),

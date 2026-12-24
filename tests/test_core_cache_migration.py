@@ -126,6 +126,8 @@ def test_only_reads_without_decode_inference_or_writes(tmp_path, monkeypatch, st
     key = caching.generate_cache_key(str(source), track.rekordbox_signature)
     with sqlite3.connect(dbpath) as db:
         db.execute('CREATE TABLE cache (key TEXT, version INTEGER, filepath TEXT, data TEXT)')
+        db.execute("INSERT INTO cache VALUES ('version', ?, 'system', 'metadata')",
+                   (caching.CACHE_VERSION,))
         if state != 'miss':
             db.execute('INSERT INTO cache VALUES (?, ?, ?, ?)',
                        (key, caching.CACHE_VERSION, str(source),

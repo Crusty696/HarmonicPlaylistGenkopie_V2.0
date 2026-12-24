@@ -10,7 +10,7 @@ from contextvars import ContextVar
 
 import mutagen
 
-from .mix_analyser_metadata import read_collection_metadata
+from .mix_analyser_metadata import metadata_signature, read_collection_metadata
 
 logger = logging.getLogger(f"{__package__}.analysis")
 _collection_snapshot = ContextVar("hpg_collection_snapshot", default=None)
@@ -22,7 +22,7 @@ def _metadata_name(value):
 
 @contextmanager
 def collection_metadata_snapshot(file_path, metadata, consumed=None):
-    """Use one optional collection read for fields consumed in this analysis."""
+    """Ein Lesestand der Sammlung fuer die ganze Analyse."""
     token = _collection_snapshot.set((str(file_path), metadata, consumed))
     try:
         yield
@@ -31,7 +31,7 @@ def collection_metadata_snapshot(file_path, metadata, consumed=None):
 
 
 def collection_name_provenance(file_path, metadata, *, preferred_artist=None, preferred_title=None):
-    """Inspect tags only when external artist/title could actually be consumed."""
+    """Tags nur lesen, wenn externe Namen ueberhaupt gebraucht werden koennten."""
     if not any(_metadata_name(metadata.get(name)) and not preferred
                for name, preferred in (("artist", preferred_artist), ("title", preferred_title))):
         return None, {}
@@ -43,6 +43,18 @@ def collection_name_provenance(file_path, metadata, *, preferred_artist=None, pr
     if preferred_title:
         consumed.pop("title", None)
     return values, consumed
+
+
+def external_provenance(file_path, metadata, rekordbox_data=None):
+    """Tagwerte und Signatur der externen Werte, die die Analyse wirklich nutzt.
+
+    Rekordbox geht vor: Mit Rekordbox-Tempo zaehlen externes Tempo und Key nicht.
+    """
+    values, names = collection_name_provenance(
+        file_path, metadata, preferred_artist=getattr(rekordbox_data, "artist", None),
+        preferred_title=getattr(rekordbox_data, "title", None))
+    tempo_and_key = {} if getattr(rekordbox_data, "bpm", None) else metadata
+    return values, metadata_signature(tempo_and_key, consumed_names=names)
 
 
 def parse_filename_for_metadata(file_path: str) -> tuple[str, str] | tuple[None, None]:

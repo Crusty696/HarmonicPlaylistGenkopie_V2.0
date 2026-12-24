@@ -1,5 +1,7 @@
 """Export mit Textplatzhaltern und einem XML-Testdouble."""
 
+from pathlib import Path
+
 import pytest
 
 from hpg_core.exporters.m3u8_exporter import M3U8Exporter
@@ -79,6 +81,8 @@ def test_export_reports_invalid_candidate_and_keeps_plan(tmp_path, monkeypatch):
         filePath=str(tmp_path / name), bpm=192., duration=300., first_downbeat=2.,
         mix_in_point=62., mix_out_point=202., outro_covered=True,
     ) for name in ("a.mp3", "b.mp3")]
+    for track in tracks:
+        Path(track.filePath).write_bytes(b"fixture")
     transition = _rec(202., 62., [_kand(1, "invalid", 64., "A", "B")])
     report = make_exporter().export(tracks, str(tmp_path / "out.xml"), transitions=[transition])
     assert report.status == "partial" and report.tracks_written == 2
