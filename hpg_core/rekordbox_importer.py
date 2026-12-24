@@ -1076,14 +1076,15 @@ class RekordboxImporter:
             if observations is None:
                 observations = self._exact_source_observations = {}
             previous = observations.get(normalized_path)
-            if previous is not None:
-                if previous != observed_key:
-                    logger.warning("Datei seit der ersten Rekordbox-Zuordnung geaendert: %s", file_path)
-                    return None
+            if previous == observed_key:
                 return record
             verdict = self._identity_verdict(record, self._source_evidence(file_path))
             if verdict is False:
                 logger.warning("Rekordbox-Datensatz widerspricht den Datei-Tags: %s", file_path)
+                return None
+            if previous is not None and verdict is not True:
+                # Seit der ersten Zuordnung geaendert: Nur passende Tags belegen denselben Titel.
+                logger.warning("Datei seit der ersten Rekordbox-Zuordnung geaendert: %s", file_path)
                 return None
             expected_size = self._safe_file_size(record.file_size)
             if (verdict is None and expected_size is not None

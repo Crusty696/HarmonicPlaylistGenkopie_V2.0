@@ -3,9 +3,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpg_core import verified_playlist as verified
+from hpg_core import transition_renderer as renderer, verified_playlist as verified
 from hpg_core.models import Track
 from hpg_core.playlist import resolve_run_scoring_context
+
+
+@pytest.fixture(autouse=True)
+def _plain_test_results(monkeypatch):
+    # Die nachgebauten Ergebnisse dieser Datei haben keine Auswahlliste.
+    real = verified.offer_candidates
+    monkeypatch.setattr(verified, "offer_candidates", lambda result, ranked: (
+        real(result, ranked) if hasattr(result, "boundaries") else result))
 
 
 @pytest.mark.parametrize("edges,known,expected", [
@@ -129,7 +137,7 @@ def test_verified_search_replaces_dead_end_and_rejected_audio(monkeypatch, tmp_p
             path_stats=SimpleNamespace(planned=len(seq)-1))
     def render(spec, dest):
         if spec.edge == "ad":
-            raise verified.BeatSyncError("drift")
+            raise renderer.BeatSyncError("drift")
         verified.sf.write(dest, [0.25, -0.25], 44100)
     monkeypatch.setattr(verified, "_rank_fixed_boundaries", rank)
     monkeypatch.setattr(verified, "_build_generation_result", build)

@@ -18,7 +18,7 @@ from .resource_limits import filter_library_tracks as apply_resource_limits
 from .error_reporter import get_error_reporter
 from .run_state import AnalysisIssue
 from .transition_renderer import (
-    BeatSyncError, TransitionClipSpec, TransitionLoudnessError, TransitionHarmonyError,
+    TransitionClipSpec, TransitionRejectedError,
     _render_clip_subprocess_wrapper,
 )
 
@@ -733,6 +733,7 @@ class PlaylistGenerationWorker(QThread):
         selection_history=None,
         previous_songs=(),
         transition_history_path=None,
+        keep_all=False,
         parent=None,
     ):
         super().__init__(parent)
@@ -751,6 +752,7 @@ class PlaylistGenerationWorker(QThread):
         self.audio_diagnostics = []
         self.audio_evidence = None
         self.transition_history_path = transition_history_path
+        self.keep_all = keep_all
         self.transition_repeats = (0, 0)
         self.selection_report = None
         self.invalid_bpm_excluded = 0
@@ -773,18 +775,28 @@ class PlaylistGenerationWorker(QThread):
                 self.mode, self.advanced_params, self.scoring_context
             )
             progress = OrderProgress(self.selection_progress.emit, self.isInterruptionRequested)
-            transition_history, last_order = (
-                load_transition_rotation(self.transition_history_path)
-                if self.transition_history_path is not None else ({}, ())
-            )
+            transition_history, last_order = {}, ()
+            if self.transition_history_path is not None:
+                try:
+                    transition_history, last_order = load_transition_rotation(self.transition_history_path)
+                except (OSError, ValueError) as exc:
+                    # Die Datei bleibt liegen. Beim Speichern meldet die Oberfläche sie.
+                    logger.warning("Übergangsrotation nicht lesbar, Lauf ohne Rotation: %s", exc)
 
             tracks_snapshot = deepcopy(self.tracks)
             if self.verify_audio:
                 # Fehlende Dateien lassen sich nicht rendern.
                 from pathlib import Path
-                before_count = len(tracks_snapshot)
-                tracks_snapshot = [t for t in tracks_snapshot if Path(t.filePath).is_file()]
-                self.missing_source_excluded = before_count - len(tracks_snapshot)
+                missing = [t for t in tracks_snapshot if not Path(t.filePath).is_file()]
+                if missing and self.keep_all:
+                    names = ", ".join(t.fileName or t.filePath for t in missing[:3])
+                    raise ValueError(
+                        f"{len(missing)} von {len(tracks_snapshot)} Titeln der Playlist sind gerade nicht "
+                        f"erreichbar: {names}. Verbinde das Laufwerk oder schalte die Audioprüfung aus."
+                    )
+                gone = set(map(id, missing))
+                tracks_snapshot = [t for t in tracks_snapshot if id(t) not in gone]
+                self.missing_source_excluded = len(missing)
             if self.isInterruptionRequested():
                 return
             # Vorauswahl und Audio-Pruefung bauen den Graphen mit einer
@@ -911,20 +923,11 @@ class VerifiedPlaylistEditWorker(QThread):
         self.audio_evidence = None
 
     def run(self):
-        from .playlist import rebuild_result_for_order
-        from .verified_playlist import verify_fixed_result_audio, audio_evidence_summary
+        from .verified_playlist import audio_evidence_summary, change_verified_order
 
         try:
-            proposal = rebuild_result_for_order(
-                self.base, self.ordered_ids, choice_snapshot=self.choices,
-                cancel_check=self.isInterruptionRequested,
-                fixed_candidate=self.selection,
-            )
-            if self.selection is not None:
-                index, _ = self.selection
-                if proposal.boundaries[index].selected is None:
-                    raise ValueError("Der gewählte Kandidat passt nicht in die Übergangskette.")
-            observations = verify_fixed_result_audio(proposal, self.isInterruptionRequested)
+            proposal, observations = change_verified_order(
+                self.base, self.ordered_ids, self.choices, self.isInterruptionRequested, self.selection)
             self.audio_evidence = audio_evidence_summary(
                 observations, max(0, len(proposal.tracks)-1))
             self.result = proposal
@@ -1041,7 +1044,7 @@ class TransitionRenderWorker(QThread):
                     # Timeout grosszuegig fuer lange Trance/Progressive-Blends (bis 64s Crossfade)
                     future.result(timeout=60.0)
                     render_success = True
-                except (BeatSyncError, TransitionLoudnessError, TransitionHarmonyError) as sync_err:
+                except TransitionRejectedError as sync_err:
                     if self._should_cancel:
                         break
                     logger.info("Vorschau bei Audioprüfung abgelehnt: %s", sync_err)

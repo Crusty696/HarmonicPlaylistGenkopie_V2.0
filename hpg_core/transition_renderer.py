@@ -55,7 +55,11 @@ MAX_SOLO_LOUDNESS_DELTA_LU = 0.5
 MAX_BLEND_LOUDNESS_DEVIATION_LU = 2.0
 
 
-class BeatSyncError(RuntimeError):
+class TransitionRejectedError(RuntimeError):
+    """Der Übergang besteht die Audioprüfung nicht. Ein anderer Kandidat ist erlaubt."""
+
+
+class BeatSyncError(TransitionRejectedError):
     """Der Preview-Renderer kann die verlangte Kick-Synchronitaet nicht belegen."""
 
 
@@ -114,12 +118,16 @@ def deck_a_window_key(spec):
             spec.phase_method_a, spec.target_sr, period, window, starts)
 
 
-class TransitionLoudnessError(RuntimeError):
+class TransitionLoudnessError(TransitionRejectedError):
     """Die gerenderte Lautheit liegt außerhalb der zulässigen Grenzen."""
 
 
-class TransitionHarmonyError(RuntimeError):
+class TransitionHarmonyError(TransitionRejectedError):
     """Clear local harmonic conflict or missing measurement in a strict blend."""
+
+
+class TransitionCoverageError(TransitionRejectedError):
+    """Die Audiodatei endet vor dem Ende der geplanten Blende."""
 
 
 class TransitionSourceError(RuntimeError):
@@ -261,7 +269,7 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str, *, diagno
     Gibt den output_path zurueck.
     """
     validate_transition_clip_spec(spec)
-    if weighted_harmony_scope not in ("off", "unconfirmed", "all"):
+    if weighted_harmony_scope not in ("off", "unconfirmed"):
         raise ValueError("Unbekannter Umfang der gewichteten Harmonie-Diagnose")
     if weighted_harmony_scope != "off" and diagnostics is None:
         raise ValueError("Gewichtete Harmonie-Diagnose braucht einen Diagnose-Ausgang")
@@ -360,7 +368,7 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str, *, diagno
         if _source_state(spec.track_a_path) != source_state_before:
             raise TransitionSourceError('Audioquelle waehrend A-Messung geaendert')
         if len(seg_a) < pre_frames + cf_frames:
-            raise TransitionSourceError('Originalaudio deckt die geplante Blende nicht vollstaendig ab')
+            raise TransitionCoverageError('Originalaudio deckt die geplante Blende nicht vollstaendig ab')
         if spec.phase_method_a in ('bass_fold', 'native_attack_v1') and spec.phase_method_b in ('bass_fold', 'native_attack_v1'):
             reference_a = (spec.first_downbeat_a - spec.mix_out_sec) % output_grid_sec
             a_crop = seg_a[pre_frames:pre_frames + cf_frames]
@@ -465,7 +473,7 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str, *, diagno
     # The overlap itself must contain decoded source samples; padding a short
     # source must never make a strict blend look verified.
     if spec.strict_beat_sync and (len(seg_a) < pre_frames + cf_frames or len(seg_b) < cf_frames):
-        raise TransitionSourceError('Originalaudio deckt die geplante Blende nicht vollstaendig ab')
+        raise TransitionCoverageError('Originalaudio deckt die geplante Blende nicht vollstaendig ab')
     # Sicherstellen dass Segmente lang genug sind (Null-Padding falls noetig)
     seg_a = _ensure_len(seg_a, pre_frames + cf_frames)
     seg_b = _ensure_len(seg_b, cf_frames + post_frames)
@@ -510,7 +518,8 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str, *, diagno
         local_proof["b"]["requested_lead_s"] = b_lead_sec
         local_proof["b"]["nominal_lead_frames"] = b_lead_frames
     harmony_windows = []
-    if spec.strict_beat_sync:
+    # Bei harten Schnitten erklingen die Decks nur 3 ms zusammen.
+    if spec.strict_beat_sync and spec.transition_type not in {"cold_cut", "halftime_switch"}:
         harmony_windows = measure_blend_harmony(seg_a[pre_frames:pre_frames + cf_frames], seg_b, sr, spec.bpm_a, cf_frames)
         if diagnostics is not None:
             diagnostics["local_blend_harmony"] = harmony_windows
@@ -665,21 +674,11 @@ def _render_clip_subprocess_wrapper(args):
     (AttributeError). Aus hpg_core.transition_renderer laedt der Child sauber
     ohne Qt/Audio-Stack.
     """
-    if len(args) == 4:
-        spec, out_path, capture_diagnostics, weighted_scope = args
-        if not capture_diagnostics:
-            raise ValueError("Detail-Diagnose braucht Diagnose-Ausgang")
+    spec, out_path, *options = args
+    if options and options[0]:
         diagnostics = {}
-        render_transition_clip(spec, out_path, diagnostics=diagnostics, weighted_harmony_scope=weighted_scope)
+        render_transition_clip(spec, out_path, diagnostics=diagnostics)
         return {"path": out_path, "diagnostics": diagnostics}
-    if len(args) == 3:
-        spec, out_path, capture_diagnostics = args
-        if capture_diagnostics:
-            diagnostics = {}
-            render_transition_clip(spec, out_path, diagnostics=diagnostics)
-            return {"path": out_path, "diagnostics": diagnostics}
-    else:
-        spec, out_path = args
     render_transition_clip(spec, out_path)
     return out_path
 
@@ -1588,7 +1587,7 @@ def _weighted_blend_diagnostics(config, mixed, bands, envelopes, phase_boundarie
     sr, frames = config.sr, config.cf_frames
     wanted = []
     for raw in raw_windows:
-        if scope == "all" or raw['status'] != 'measured_compatible':
+        if raw['status'] != 'measured_compatible':
             wanted.append((round(raw['start_s'] * sr), round(raw['end_s'] * sr)))
     base = {"scope": scope, "stage": "actual_eq_weighted_pre_global_dynamics",
             "musical_clearance": False, "independent_tuning": "not_measured",

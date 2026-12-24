@@ -39,6 +39,17 @@ def test_restored_mtime_does_not_reuse_old_audio(tmp_path, monkeypatch):
     assert caching.cached_folder_tracks(str(tmp_path)) == []
 
 
+def test_drive_without_change_time_uses_timestamps_and_never_reads_the_music(tmp_path, monkeypatch):
+    audio = tmp_path / "audio.wav"
+    audio.write_bytes(b"data")
+    monkeypatch.setattr(caching, "_windows_change_ns", lambda handle: None)
+    monkeypatch.setattr(caching.hashlib, "file_digest", lambda *_: (_ for _ in ()).throw(AssertionError("gelesen")))
+    before = caching.generate_cache_key(str(audio))
+    assert before is not None and before == caching.generate_cache_key(str(audio))
+    audio.write_bytes(b"longer data")
+    assert caching.generate_cache_key(str(audio)) != before
+
+
 def test_exact_copy_identity_distinguishes_bytes_not_paths(tmp_path):
     a, b = tmp_path / "a.wav", tmp_path / "b.wav"
     a.write_bytes(b"music")

@@ -443,6 +443,24 @@ class TestRekordboxExport:
         assert (report.status, report.tracks_written) == (status, 1)
         assert any("Weg" in error for error in report.errors)
 
+  def test_verschwundene_quelle_laesst_die_alte_xml_stehen(self, tmp_path, monkeypatch):
+    """Die Datei verschwindet, nachdem ihr Titel schon in die neue XML geschrieben ist."""
+    source, out = tmp_path / "da.mp3", tmp_path / "quelle.xml"
+    source.write_bytes(b"x")
+    out.write_text("bisher", encoding="utf-8")
+    monkeypatch.setattr("hpg_core.exporters.rekordbox_xml_exporter.source_is_available", os.path.isfile)
+
+    class Vanishing(FakeRekordboxXml):
+      def save(self, path):
+        super().save(path)
+        source.unlink()
+
+    with patch("hpg_core.exporters.rekordbox_xml_exporter.PYREKORDBOX_AVAILABLE", True), patch(
+        "hpg_core.exporters.rekordbox_xml_exporter.RekordboxXml", Vanishing, create=True):
+      with pytest.raises(IOError, match="bisherige Datei bleibt erhalten"):
+        RekordboxXMLExporter().export([make_track(title="Da", filePath=str(source), bpm=128.0)], str(out))
+    assert out.read_text(encoding="utf-8") == "bisher"
+
   def test_trackfehler_wird_atomar_aus_collection_zurueckgerollt(self, tmp_path):
     bad = make_track(title="Defekt", filePath="/test/bad.mp3", bpm=128.0)
     bad.bpm = "ungueltig"

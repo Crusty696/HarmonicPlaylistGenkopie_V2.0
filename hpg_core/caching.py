@@ -796,17 +796,14 @@ def generate_cache_key(file_path: str, source_signature: str = "") -> str | None
             f"{identifier}-{stat.st_size}-{stat.st_mtime}-"
             f"{stat.st_mtime_ns}-{stat.st_ctime_ns}"
         )
-        if os.name == "nt":
-            if change_ns is None:
-                digest = audio_content_identity(file_path)
-                if digest is None:
-                    return None
-                key += f"-sha256-{digest}"
-            elif (change_ns > max(stat.st_mtime_ns, stat.st_ctime_ns)
-                  or max(stat.st_mtime_ns, stat.st_ctime_ns) > time.time_ns()):
-                # Zurueckgesetzte mtime nach einer Aenderung: ChangeTime ist
-                # neuer. Sonst bleibt der bisherige Schluessel gueltig.
-                key += f"-change-{change_ns}"
+        # Laufwerke ohne ChangeTime (FAT, exFAT) behalten den Zeitstempel-Schluessel:
+        # Ein Inhalts-Hash laese bei jeder Vorschau den ganzen Ordner.
+        if change_ns is not None and (
+                change_ns > max(stat.st_mtime_ns, stat.st_ctime_ns)
+                or max(stat.st_mtime_ns, stat.st_ctime_ns) > time.time_ns()):
+            # Zurueckgesetzte mtime nach einer Aenderung: ChangeTime ist
+            # neuer. Sonst bleibt der bisherige Schluessel gueltig.
+            key += f"-change-{change_ns}"
         if source_signature:
             key = f"{key}-source-{source_signature}"
         return key

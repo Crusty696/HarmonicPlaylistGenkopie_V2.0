@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from hpg_core import transition_renderer
 from tools import rate_transitions as rt
 from tests.test_rate_transitions import (
     _FakeTrack, _plan_empfehlung, _pc, _ns_track, _dramaturgie_mocklauf,
@@ -383,9 +384,9 @@ def test_sink_fehler_aller_produzenten_propagiert(monkeypatch, tmp_path, mode, e
 def test_dramaturgie_beatsyncfehler_source_keine_reserve(monkeypatch, tmp_path):
     _, args, _ = _dramaturgie_mocklauf(monkeypatch, tmp_path)
     def sink(*a):
-        raise rt.BeatSyncError("beat abort")
+        raise transition_renderer.BeatSyncError("beat abort")
     args.hpg_render_sink = sink
-    with pytest.raises(rt.BeatSyncError, match="beat abort"):
+    with pytest.raises(transition_renderer.BeatSyncError, match="beat abort"):
         rt._befehl_prepare_dramaturgie_intern(args)
 
 

@@ -373,7 +373,7 @@ class TestOverlapCalculation:
   def test_mittlerer_track_verlangt_mix_in_vor_mix_out(self):
     tracks = [_make_track(duration=100.0) for _ in range(3)]
     plans = [_plan(70.0, 60.0, 10.0), _plan(60.0, 10.0, 10.0)]
-    with pytest.raises(ValueError, match="eingehender Mix-In muss vor"):
+    with pytest.raises(ValueError, match="eingehende Blende muss vor"):
       compute_set_timeline(tracks, transition_plans=plans)
 
   def test_kurze_positive_dauer_bleibt_exakt(self):

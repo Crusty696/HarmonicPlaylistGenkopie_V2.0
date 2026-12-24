@@ -5401,3 +5401,51 @@ def test_export_missing_saved_set_source_blocks_ui_export(qtbot, monkeypatch, tm
   warning.assert_called_once()
   dialog.assert_not_called()
   exporter.assert_not_called()
+
+
+def _generation_worker(tracks, **options):
+  worker = main.PlaylistGenerationWorker(
+    tracks, mode="Harmonic Flow", bpm_tolerance=2., advanced_params={},
+    scoring_context={}, candidate_choice_snapshot={}, **options)
+  results, errors = [], []
+  worker.generation_done.connect(results.append)
+  worker.generation_failed.connect(errors.append)
+  worker.run()
+  return results, errors
+
+
+def test_worker_never_drops_unreachable_members_of_an_existing_set(tmp_path):
+  from tests.fixtures.track_factories import make_track
+  tracks = [make_track(filePath=str(tmp_path / f"{name}.wav"), fileName=name, bpm=128.) for name in "ABC"]
+  for name in "AC":
+    (tmp_path / f"{name}.wav").write_bytes(b"x")
+  results, errors = _generation_worker(tracks, verify_audio=True, keep_all=True)
+  assert results == []
+  assert errors and "1 von 3 Titeln" in errors[0] and "B" in errors[0]
+
+
+def test_worker_generates_despite_a_damaged_transition_history(tmp_path):
+  from tests.fixtures.track_factories import make_track
+  history = tmp_path / "playlist_transition_history.json"
+  history.write_text("{kaputt", encoding="utf-8")
+  tracks = [make_track(filePath=str(tmp_path / f"{name}.wav"), fileName=name, bpm=128.) for name in "ABC"]
+  results, errors = _generation_worker(tracks, transition_history_path=history)
+  assert errors == [] and len(results) == 1
+  assert history.read_text(encoding="utf-8") == "{kaputt"
+
+
+def test_window_remembers_the_list_before_for_replacements(qtbot, monkeypatch, tmp_path):
+  from tests.fixtures.track_factories import make_track
+  from hpg_core.playlist_selection import song_key
+  monkeypatch.setattr(main.MainWindow, "check_dependencies_and_warn", lambda self: None)
+  window = main.MainWindow(settings=_MemorySettings())
+  qtbot.addWidget(window)
+  monkeypatch.setattr(window, "_playlist_history_file", lambda: tmp_path / "history.json")
+  one, two, three, four, five = (
+    make_track(filePath=f"{name}.wav", fileName=name, artist="A", title=name) for name in "abcde")
+  window._remember_songs([one, two])
+  window._remember_songs([three, four])
+  assert window._songs_before([three, four]) == {song_key(one), song_key(two)}
+  window._remember_songs([three, five], replacing=[three, four])
+  assert window._songs_before([three, five]) == {song_key(one), song_key(two)}
+  assert window._songs_before([one, five]) == frozenset()  # geladenes Set

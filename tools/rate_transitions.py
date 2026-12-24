@@ -100,7 +100,7 @@ from hpg_core.playlist import (
     transition_metrics_from_candidate,
 )
 from hpg_core.transition_renderer import (
-    BeatSyncError, KICK_SYNC_MAX_ERROR_SECONDS, TransitionLoudnessError,
+    KICK_SYNC_MAX_ERROR_SECONDS, TransitionRejectedError,
     SUPPORTED_TRANSITION_TYPES,
     TransitionClipSpec,
     render_transition_clip,
@@ -2121,7 +2121,7 @@ def _befehl_prepare_dramaturgie_intern(args: argparse.Namespace) -> int:
                 _producer_checkpoint(args)
             except InterruptedError:
                 raise
-            except (BeatSyncError, TransitionLoudnessError) as exc:
+            except TransitionRejectedError as exc:
                 if render_sink is not None:
                     raise
                 logger.info(

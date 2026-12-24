@@ -14,7 +14,7 @@ def main():
     from hpg_core import caching
     from hpg_core.playlist import generate_playlist_result, rebuild_result_for_order
     from hpg_core.candidate_choices import schluessel
-    from hpg_core.transition_renderer import TransitionClipSpec, BeatSyncError
+    from hpg_core.transition_renderer import TransitionClipSpec, TransitionRejectedError
     from hpg_core.hearing_playback import render_wav_bytes
     import numpy as np
     import soundfile as sf
@@ -54,8 +54,8 @@ def main():
             samples, sr = sf.read(io.BytesIO(audio), always_2d=True)
             row.update(status='rendered_ram', frames=len(samples), sr=sr,
                        finite=bool(np.isfinite(samples).all()), peak=float(np.max(np.abs(samples))))
-        except BeatSyncError as error:
-            row.update(status='beat_sync_rejected', error=str(error))
+        except TransitionRejectedError as error:
+            row.update(status='audio_rejected', error=str(error))
         output.write_text(json.dumps(rows, indent=2), encoding='utf-8')
         print(json.dumps({k:v for k,v in row.items() if k not in ('choice','spec')}), flush=True)
         if row['status'] == 'rendered_ram':

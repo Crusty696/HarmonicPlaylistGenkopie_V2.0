@@ -12,7 +12,7 @@ from .playlist import (PlaylistGenerationResult, rebuild_result_for_order,
                        _resolve_track_genre, _normalize_energy_direction)
 from .pair_candidates import rank_pair_candidates, MAX_RESERVE_COMBINATIONS
 from .candidate_choices import schluessel
-from .transition_renderer import (TransitionClipSpec, BeatSyncError, TransitionLoudnessError, TransitionHarmonyError,
+from .transition_renderer import (TransitionClipSpec, BeatSyncError, TransitionRejectedError,
                                   ReferenceDeckABeatSyncError, deck_a_window_key)
 from .hearing_playback import render_wav_bytes, MAX_PLAYBACK_BYTES
 
@@ -112,7 +112,7 @@ def render_with_reserve(result, index, sources, checkpoint, *, render=render_wav
                 diagnostic_summary = summarize_preview_diagnostics(diagnostics)
             else:
                 audio = render(asdict(spec), sources)
-        except (BeatSyncError, TransitionLoudnessError, TransitionHarmonyError) as error:
+        except TransitionRejectedError as error:
             if window is not None and isinstance(error, ReferenceDeckABeatSyncError):
                 failed_windows.add(window)
             rejected.append((identity, str(error)))

@@ -71,17 +71,13 @@ def _render_child(connection, spec, sources):
 
 def _preflight_child(connection, spec, sources):
     """Prueft exakten RAM-Renderer im Kindprozess, uebertraegt kein Audio."""
-    from hpg_core.transition_renderer import BeatSyncError, TransitionLoudnessError, TransitionHarmonyError
+    from hpg_core.transition_renderer import TransitionRejectedError
 
     try:
         data = render_wav_bytes(spec, sources)
         connection.send(("ok", len(data)))
-    except BeatSyncError:
-        connection.send(("beat_sync", None))
-    except TransitionLoudnessError:
-        connection.send(("loudness", None))
-    except TransitionHarmonyError:
-        connection.send(("harmony", None))
+    except TransitionRejectedError:
+        connection.send(("rejected", None))
     except Exception as exc:
         connection.send(("error", f"{type(exc).__name__}: {exc}"))
     finally:
@@ -130,7 +126,7 @@ def preflight_renderability(spec, sources, checkpoint, timeout=120.0) -> bool:
                 status, detail = result
                 if status == "ok" and type(detail) is int and 0 < detail <= MAX_PLAYBACK_BYTES:
                     return True
-                if status in ("beat_sync", "loudness", "harmony") and detail is None:
+                if status == "rejected" and detail is None:
                     return False
                 if status == "error" and type(detail) is str:
                     raise RuntimeError(f"Preflight-Renderfehler: {detail}")

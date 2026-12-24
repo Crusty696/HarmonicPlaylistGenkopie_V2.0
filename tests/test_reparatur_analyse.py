@@ -176,3 +176,21 @@ def test_abweichende_dateigroesse_braucht_einen_widerspruch(tmp_path, monkeypatc
                                    duration=300.0, file_size=groesse)
     found = _importer(monkeypatch, audio, record, tags).get_track_data(str(audio))
     assert (found is record) is gueltig
+
+
+@pytest.mark.parametrize("tags,gueltig", [
+    ({"TIT2": "Old Song", "TPE1": "Old Artist", "TCON": "Techno"}, True),
+    ({"TIT2": "Other", "TPE1": "Someone"}, False),
+    ({}, False),
+])
+def test_geaenderte_datei_wird_neu_mit_rekordbox_abgeglichen(tmp_path, monkeypatch, tags, gueltig):
+    audio = tmp_path / "titel.mp3"
+    audio.write_bytes(b"x" * 100)
+    record = rb.RekordboxTrackData(bpm=128.0, title="Old Song", artist="Old Artist",
+                                   duration=300.0, file_size=100)
+    importer = _importer(monkeypatch, audio, record, {"TIT2": "Old Song", "TPE1": "Old Artist"})
+    assert importer.get_track_data(str(audio)) is record
+    audio.write_bytes(b"y" * 120)
+    monkeypatch.setattr(rb.mutagen, "File", lambda *_a, **_k: SimpleNamespace(
+        info=SimpleNamespace(length=300.0), tags=tags))
+    assert (importer.get_track_data(str(audio)) is record) is gueltig

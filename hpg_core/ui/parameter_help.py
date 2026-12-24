@@ -9,7 +9,7 @@ HELP: dict[str, tuple[str, str, str, str]] = {
     ),
     "verify_audio": (
         "Jeder Übergang wird zur Probe gerendert; passt er nicht, wird eine Alternative gesucht.",
-        "Ein für das endgültige Set. Der Lauf dauert dann deutlich länger.",
+        "Ab Start eingeschaltet. Ausgeschaltet geht es schneller, die Übergänge sind dann aber nur berechnet.",
         "Damit nur Übergänge in der Playlist stehen, die auch als Audio funktionieren.",
         "",
     ),

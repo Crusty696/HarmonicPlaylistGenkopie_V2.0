@@ -6328,10 +6328,9 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             worker_selection = {"selection_length": playlist_length, "selection_history": history,
                                 "previous_songs": previous_songs}
         worker_selection["verify_audio"] = bool(settings.get("verify_audio") and finalize)
+        worker_selection["keep_all"] = preserve_membership
         if finalize and (not preserve_membership or settings.get("rotate_transitions")):
-            worker_selection["transition_history_path"] = self._playlist_history_file().with_name(
-                "playlist_transition_history.json"
-            )
+            worker_selection["transition_history_path"] = self._transition_history_file()
 
         worker = PlaylistGenerationWorker(
             generation_tracks,
@@ -6985,8 +6984,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             library = None
         dialog = TransitionRepairDialog(base, index, action, library, self,
                                         verify_audio=action == "positions" or self._requires_audio_verification())
-        if action == "positions":
+        if action != "reorder":
             dialog.worker.excluded = frozenset(self._replacement_excluded)
+            dialog.worker.previous = self._songs_before(base.tracks)
+            dialog.worker.transition_history = self._transition_history()
         try:
             dialog.worker.start()
             if (dialog.exec() == QDialog.DialogCode.Accepted
@@ -7004,8 +7005,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                     if self._repair_library is not None:
                         self._repair_library = tuple(merge_track_pool(
                             self._repair_library, base.tracks, dialog.worker.proposal.tracks))
-                    if action == "positions":
-                        self._replacement_excluded.update(dialog.worker.removed)
+                    self._replacement_excluded.update(dialog.worker.removed)
+                    self._count_new_transitions(dialog.worker.proposal, base.tracks)
                 except Exception as error:
                     QMessageBox.warning(self, "Vorschlag konnte nicht übernommen werden", str(error))
                 else:
@@ -7063,7 +7064,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             self._finish_run(previous_state, f"Übernahme fehlgeschlagen: {error}")
             return
         evidence = getattr(worker, "audio_evidence", None) or {}
-        if not evidence.get("fully_confirmed"):
+        # Eine abgelehnte Wahl ändert das Set nicht und meldet nur den Grund.
+        if self.current_generation_result is worker.result and not evidence.get("fully_confirmed"):
             status += (" | Nur technische Audiogates bestaetigt; "
                        "Harmonie/Takt/Phrasen nicht vollstaendig bestaetigt.")
             self._finish_run(RunState.PARTIAL, status)
@@ -7436,16 +7438,52 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         from hpg_core.playlist_selection import load_last_songs, record_last_songs, song_key
         try:
             path = self._last_songs_file()
-            known = ()
+            known, before = (), ()
             if replacing is not None:
                 known = load_last_songs(path)
                 if not {song_key(track) for track in replacing} <= set(known):
                     return
-            record_last_songs(path, tracks, keep=known)
+                before = load_last_songs(path, before=True)
+            else:
+                try:
+                    before = load_last_songs(path)
+                except ValueError:
+                    pass  # Eine beschädigte Liste wird hier ersetzt.
+            record_last_songs(path, tracks, keep=known, before=before)
         except (OSError, ValueError, TimeoutError) as exc:
             self._playlist_selection_warning += (
                 f" Titelliste nicht gespeichert, die nächste Liste kann Titel wiederholen: {exc}"
             )
+
+    def _songs_before(self, tracks) -> frozenset:
+        """Songs der Liste vor dieser. Leer bei geladenen Sets, dort gibt es keine."""
+        from hpg_core.playlist_selection import load_last_songs, song_key
+        try:
+            path = self._last_songs_file()
+            if {song_key(track) for track in tracks} <= set(load_last_songs(path)):
+                return frozenset(load_last_songs(path, before=True))
+        except (OSError, ValueError) as exc:
+            logger.warning("Letzte Titelliste nicht lesbar: %s", exc)
+        return frozenset()
+
+    def _transition_history_file(self) -> Path:
+        return self._playlist_history_file().with_name("playlist_transition_history.json")
+
+    def _transition_history(self) -> dict:
+        from hpg_core.playlist_selection import load_transition_history
+        try:
+            return load_transition_history(self._transition_history_file())
+        except (OSError, ValueError) as exc:
+            logger.warning("Übergangsrotation nicht lesbar: %s", exc)
+            return {}
+
+    def _count_new_transitions(self, result, before) -> None:
+        """Zählt nach einer Reparatur nur die neuen Paarungen."""
+        from hpg_core.playlist_selection import record_generated_transitions
+        try:
+            record_generated_transitions(self._transition_history_file(), result, unchanged=before)
+        except (OSError, ValueError, TimeoutError) as exc:
+            logger.warning("Neue Übergänge nicht für die Rotation gespeichert: %s", exc)
 
     def _record_successful_playlist_export(self, report, tracks=None) -> str:
         if getattr(report, "status", None) != "success":

@@ -21,7 +21,7 @@ from hpg_core.playlist import _build_generation_result, _rank_fixed_boundaries, 
 from hpg_core.playlist_results import TrackOccurrence, TransitionPlan
 from hpg_core.saved_set import save_result, load_result
 from hpg_core.transition_renderer import (
-    BeatSyncError, TransitionLoudnessError, TransitionSourceError, render_transition_clip,
+    BeatSyncError, TransitionRejectedError, TransitionSourceError, render_transition_clip,
 )
 from hpg_core.transition_spec import TransitionClipSpec
 from hpg_core.hearing_ratings import load_session
@@ -145,7 +145,7 @@ def prepare(cache, work, count, seed):
             path = work / f"baseline-{stats['edges']}.wav"
             try:
                 render(a, b, plan_for(a, b, pc), path)
-            except (BeatSyncError, TransitionLoudnessError, TransitionSourceError) as exc:
+            except (TransitionRejectedError, TransitionSourceError) as exc:
                 stats[type(exc).__name__] += 1
                 continue
             if incoming is None:
@@ -289,7 +289,7 @@ def evaluate_edge(a, b, options, mutable, base, control, folder, *, feedback=Non
                 else:
                     wav = render(a, b, plan, folder / f"{len(records)}.wav")
                 data, sr = sf.read(wav, dtype="float32", always_2d=True)
-            except (BeatSyncError, TransitionLoudnessError, TransitionSourceError) as exc:
+            except (TransitionRejectedError, TransitionSourceError) as exc:
                 record["rejection"] = str(exc)
                 # Die 6-ms-Prüfung liegt vor dem EQ. Derselbe Schnitt kann
                 # durch einen anderen Basswechsel nicht synchron werden.

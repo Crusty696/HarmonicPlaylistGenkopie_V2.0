@@ -7,14 +7,23 @@ import time
 from . import verified_playlist as verified
 from .candidate_path import _candidate_link_consistent, _check_cancel, _incoming_end
 from .genres import genre_world
-from .playlist import _build_generation_result, _rank_fixed_boundaries, calculate_compatibility
+from .playlist import (
+    _build_generation_result, _candidate_timing, _rank_fixed_boundaries, calculate_compatibility,
+)
 from .playlist_results import TrackOccurrence
-from .playlist_selection import direction_fits, song_key, song_pool
+from .playlist_selection import (
+    direction_fits, required_new, song_key, song_pool, transition_history_key,
+)
 from .theme import MIN_PASSEND_PERCENT
 
 
-def replace_positions(base, positions, library, cancel_check=None, *, excluded=()):
-    """Search fixed slots jointly. Return a proposal and its source-bound proof."""
+def replace_positions(base, positions, library, cancel_check=None, *, excluded=(), previous=(),
+                      transition_history=None):
+    """Search fixed slots jointly. Return a proposal and its source-bound proof.
+
+    ``previous`` sind die Songs der Liste davor: Auch nach dem Austausch bleibt
+    mindestens die Hälfte neu. Unbenutzte Paarungen kommen zuerst.
+    """
     n = len(base.tracks)
     slots = frozenset(positions)
     if not slots or len(slots) >= n or not slots <= set(range(n)):
@@ -42,9 +51,14 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
               for i, t in enumerate(song_pool(
                   [t for t in library if Path(t.filePath).is_file()], anchored=True))
               if song_key(t) not in forbidden and genre_world(t) in worlds]
-    if len(extras) < len(slots):
-        raise ValueError(f"Nur {len(extras)} weitere Titel mit Taktanker für {len(slots)} Plätze. "
+    known = {item.ordinal for item in extras if song_key(item.track) in previous}
+    max_known = max(0, n - required_new(n) - sum(
+        song in previous for i, song in enumerate(old) if i not in slots))
+    usable = len(extras) - len(known) + min(len(known), max_known)
+    if usable < len(slots):
+        raise ValueError(f"Nur {usable} weitere Titel mit Taktanker für {len(slots)} Plätze. "
                          "Das bisherige Set bleibt erhalten.")
+    history = transition_history or {}
     changed = {i for i in range(n-1) if i in slots or i+1 in slots}
     context = base.scoring_context_dict()
     choices = base.candidate_choice_snapshot_dict()
@@ -78,7 +92,9 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
         def priority(item):
             scores = [calculate_compatibility(a,b,base.bpm_tolerance,**context)
                       for a,b in ((left,item.track),(item.track,right)) if a and b]
-            return (-min(scores, default=0), -sum(scores), item.ordinal)
+            uses = sum(history.get(transition_history_key(a, b), 0)
+                       for a, b in ((left, item.track), (item.track, right)) if a and b) if history else 0
+            return (uses, item.ordinal in known, -min(scores, default=0), -sum(scores), item.ordinal)
         return sorted(extras, key=priority)
 
     def search():
@@ -99,6 +115,8 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
             track = item.track
             if any(other.ordinal == item.ordinal for other in path):
                 continue
+            if item.ordinal in known and sum(other.ordinal in known for other in path) >= max_known:
+                continue
             if pos and not direction_fits(path[-1].track, track, base.mode):
                 continue
             if pos+1 < n and pos+1 not in slots and pos in slots:
@@ -110,8 +128,9 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
                 candidates = snapshots[0]
                 if pos-1 not in changed:
                     fixed = base.boundaries[pos-1].selected
-                    candidates = [c for c in candidates if fixed and c.key[:-1] == fixed.key[:-1]
-                                  and (c.t_out,c.t_in,c.overlap_sec) == (fixed.t_out,fixed.t_in,fixed.overlap_sec)]
+                    # Der Schlüssel nennt auch Namen, die je Rangliste anders zusammengefasst sind.
+                    candidates = [c for c in candidates if fixed
+                                  and _candidate_timing(c) == _candidate_timing(fixed)]
                     if not candidates:
                         raise ValueError(f"Der bisherige Plan {pos} → {pos+1} ist nicht mehr verfügbar.")
                 elif remaining is not None:
@@ -193,4 +212,5 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
         raise ValueError("Kein passender Austausch mit sicheren Anschlüssen gefunden. Das bisherige Set bleibt erhalten.")
     proofs = [entry[1] for entry in evidence]
     verified._assert_current_observations(result, proofs)
-    return result, proofs, {old[i] for i in slots}
+    shown = [rank(a, b)[0][0] for a, b in zip(result.occurrences, result.occurrences[1:])]
+    return verified.offer_candidates(result, shown), proofs, {old[i] for i in slots}

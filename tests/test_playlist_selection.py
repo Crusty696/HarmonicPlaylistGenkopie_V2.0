@@ -274,3 +274,39 @@ def test_last_songs_survive_a_restart_and_reject_garbage(tmp_path):
         path.write_text(text, encoding="utf-8")
         with pytest.raises(ValueError, match="nicht lesbar"):
             load_last_songs(path)
+
+
+def test_last_songs_keep_the_list_before(tmp_path):
+    path = tmp_path / "last.json"
+    old, new = [_song("a"), _song("b")], [_song("c"), _song("d")]
+    record_last_songs(path, old)
+    assert load_last_songs(path, before=True) == ()
+    record_last_songs(path, new, before=load_last_songs(path))
+    assert load_last_songs(path) == tuple(map(song_key, new))
+    assert load_last_songs(path, before=True) == tuple(map(song_key, old))
+    # Dateien von vor dieser Änderung kennen die Liste davor nicht.
+    path.write_text('{"version": 1, "songs": ["c"]}', encoding="utf-8")
+    assert load_last_songs(path, before=True) == ()
+
+
+def test_advice_never_suggests_a_shorter_list_without_new_songs():
+    pool = [_song(str(i)) for i in range(4)]
+    with pytest.raises(ValueError) as error:
+        select_tracks(pool, 2, empty_history(), previous={song_key(track) for track in pool})
+    assert "kürzere" not in str(error.value) and "mehr Musik" in str(error.value)
+
+
+def test_a_repair_counts_only_new_pairs(tmp_path):
+    from types import SimpleNamespace
+    from hpg_core.playlist_selection import (
+        load_transition_history, record_generated_transitions, transition_history_key,
+    )
+    a, b, c = (_song(name) for name in "abc")
+    path = tmp_path / "pairs.json"
+
+    def result(*tracks):
+        return SimpleNamespace(tracks=tracks, recommendations=[SimpleNamespace(plan=1)] * (len(tracks) - 1))
+
+    record_generated_transitions(path, result(a, b))
+    record_generated_transitions(path, result(a, b, c), unchanged=(a, b))
+    assert load_transition_history(path) == {transition_history_key(a, b): 1, transition_history_key(b, c): 1}

@@ -77,8 +77,8 @@ def check_new_songs(length: int, new: int) -> None:
         raise ValueError(
             f"Zu wenig neue Titel: {length} Titel brauchen mindestens {required_new(length)}, "
             f"die nicht in der letzten Liste waren. Es gibt {new}, es fehlen {missing}. "
-            + (f"Möglich sind höchstens {2 * new} Titel. " if new else "")
-            + "Wähle eine kürzere Liste, mehr Musik oder die Länge „Alle“."
+            + (f"Möglich sind höchstens {2 * new} Titel. Wähle eine kürzere Liste, " if new else "Wähle ")
+            + "mehr Musik oder die Länge „Alle“."
         )
 
 
@@ -227,13 +227,14 @@ def record_successful_export(
         return history
 
 
-def load_last_songs(path: str | os.PathLike[str]) -> tuple[str, ...]:
-    """Songs der zuletzt erzeugten Liste mit fester Länge."""
+def load_last_songs(path: str | os.PathLike[str], *, before: bool = False) -> tuple[str, ...]:
+    """Songs der zuletzt erzeugten Liste mit fester Länge, mit ``before`` der Liste davor."""
     try:
-        songs = json.loads(Path(path).read_text(encoding="utf-8"))["songs"]
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        songs = data.get("before", []) if before else data["songs"]
     except FileNotFoundError:
         return ()
-    except (UnicodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+    except (UnicodeError, json.JSONDecodeError, KeyError, TypeError, AttributeError) as exc:
         raise ValueError("Letzte Titelliste ist nicht lesbar") from exc
     if not isinstance(songs, list) or not all(isinstance(song, str) and song for song in songs):
         raise ValueError("Letzte Titelliste ist nicht lesbar")
@@ -241,12 +242,16 @@ def load_last_songs(path: str | os.PathLike[str]) -> tuple[str, ...]:
 
 
 def record_last_songs(path: str | os.PathLike[str], tracks: Sequence[object], *,
-                      keep: Collection[str] = ()) -> None:
-    """Merkt die Songs der aktuellen Liste; ``keep`` zählt weiter als bekannt."""
+                      keep: Collection[str] = (), before: Collection[str] = ()) -> None:
+    """Merkt die Songs der aktuellen Liste; ``keep`` zählt weiter als bekannt.
+
+    ``before`` sind die Songs der Liste davor. Der Austausch einzelner Titel
+    braucht sie, damit die Hälfte der Liste neu bleibt.
+    """
     target = Path(path)
     songs = dict.fromkeys((*(song_key(track) for track in tracks), *keep))
     with file_lock(f"{target}.lock", timeout=_LOCK_TIMEOUT):
-        _atomic_write(target, {"version": 1, "songs": list(songs)})
+        _atomic_write(target, {"version": 1, "songs": list(songs), "before": list(before)})
 
 
 def transition_history_key(first, second):
@@ -286,12 +291,15 @@ def load_transition_history(path):
     return load_transition_rotation(path)[0]
 
 
-def record_generated_transitions(path, result):
-    """Zählt ausschließlich veröffentlichte und tatsächlich geplante Grenzen."""
+def record_generated_transitions(path, result, *, unchanged=()):
+    """Zählt ausschließlich veröffentlichte und tatsächlich geplante Grenzen.
+
+    Nach einer Reparatur zählen Paare aus ``unchanged`` (Titel vorher) nicht noch einmal.
+    """
+    counted = {transition_history_key(a, b) for a, b in zip(unchanged, unchanged[1:])}
     pairs = [
-        transition_history_key(first, second)
-        for rec, first, second in zip(result.recommendations, result.tracks, result.tracks[1:])
-        if rec.plan is not None
+        key for rec, first, second in zip(result.recommendations, result.tracks, result.tracks[1:])
+        if rec.plan is not None and (key := transition_history_key(first, second)) not in counted
     ]
     if not pairs:
         return

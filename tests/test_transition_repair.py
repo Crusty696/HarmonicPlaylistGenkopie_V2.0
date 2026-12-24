@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from hpg_core import verified_playlist
@@ -17,7 +19,7 @@ def make_set(*tracks):
 
 @pytest.fixture
 def tracks():
-    return {name: make_track(filePath=f"{name}.wav", fileName=name, bpm=bpm)
+    return {name: make_track(filePath=f"{name}.wav", fileName=name, title=name, bpm=bpm)
             for name, bpm in [("A", 124), ("C", 126), ("B", 130), ("X", 128), ("Y", 130)]}
 
 
@@ -208,7 +210,7 @@ def test_repair_dialog_follows_the_audio_verification_setting(
     window._run_settings = {"verify_audio": run_verified}
     seen = []
 
-    def search(base, index, action, library, cancel_check=None, *, verify_audio=False):
+    def search(base, index, action, library, cancel_check=None, *, verify_audio=False, **_rules):
         seen.append(verify_audio)
         raise ValueError("kein Vorschlag")
 
@@ -379,3 +381,171 @@ def test_transition_card_publishes_only_after_accept(qtbot, monkeypatch, tmp_pat
         fallback.stop()
     assert seen == [original]
     assert "".join(track.fileName for track in window.playlist) == ("ACXB" if apply else "ACB")
+
+
+def _short_blend_set(tracks):
+    """Ein geprüftes Set, dessen Pläne nicht die der normalen Rangliste sind."""
+    original = make_set(*tracks)
+    ranks = [verified_playlist._rank_fixed_boundaries(
+        pair, 2., original.scoring_context_dict(), {}, None, 30, render_reserve=True)
+        for pair in zip(original.occurrences, original.occurrences[1:])]
+    edges, previous = [], None
+    for i, (snapshots, _, _) in enumerate(ranks):
+        shown = {verified_playlist._candidate_timing(c) for c in original.boundaries[i].snapshots}
+        fitting = [c for c in snapshots[0] if previous is None or verified_playlist._candidate_link_consistent(
+            previous, c, tracks[i], tracks[i-1].bpm)]
+        previous = next((c for c in fitting if verified_playlist._candidate_timing(c) not in shown), None) or min(
+            fitting, key=lambda c: c.overlap_sec)
+        edges.append(previous)
+    return _build_generation_result(
+        run_id="repair", mode="Harmonic Flow", occurrences=original.occurrences,
+        input_tracks=len(tracks), invalid_bpm_excluded=0, bpm_tolerance=2.,
+        context=original.scoring_context_dict(), choice_snapshot={},
+        ranked_boundaries=(tuple((c,) for c in edges), tuple(r[1][0] for r in ranks), 0))
+
+
+def _render_only(monkeypatch, allowed):
+    """Audioprüfung, die nur bestimmte Übergänge besteht."""
+    from contextlib import contextmanager
+    import numpy as np
+    import soundfile as sf
+    from hpg_core.transition_renderer import BeatSyncError
+    rendered = []
+
+    @contextmanager
+    def session(enabled, cancel_check):
+        def render(spec, destination):
+            rendered.append(spec)
+            if not allowed(spec):
+                raise BeatSyncError("nicht synchron")
+            sf.write(destination, np.full((64, 2), .5, dtype="float32"), 44100)
+        yield render
+
+    monkeypatch.setattr(verified_playlist, "_render_session", session)
+    return rendered
+
+
+def _plans(result):
+    names = [track.fileName for track in result.tracks]
+    return {a + b: rec.plan for a, b, rec in zip(names, names[1:], result.recommendations)}
+
+
+@pytest.fixture
+def even_tracks():
+    return [make_track(filePath=f"{name}.wav", fileName=name, title=name, bpm=126.) for name in "ABCDE"]
+
+
+def test_moving_a_track_keeps_every_verified_plan_of_unchanged_neighbours(monkeypatch, even_tracks):
+    original = _short_blend_set(even_tracks)
+    assert verified_playlist.transitions_fit(original)
+    before = _plans(original)
+    specs = [verified_playlist.TransitionClipSpec.from_plan(rec.plan, a, b)
+             for rec, a, b in zip(original.recommendations, original.tracks, original.tracks[1:])]
+    old_pairs = set(before)
+    # Bisherige Nachbarn bestehen nur mit ihrem bisherigen Plan.
+    _render_only(monkeypatch, lambda spec: spec in specs
+                 or spec.track_a_path[0] + spec.track_b_path[0] not in old_pairs)
+    ids = [item.occurrence_id for item in original.occurrences]
+
+    same, _ = verified_playlist.change_verified_order(original, ids, {})
+    assert _plans(same) == before
+
+    moved, evidence = verified_playlist.change_verified_order(original, [*ids[:3], ids[4], ids[3]], {})
+    assert [track.fileName for track in moved.tracks] == list("ABCED")
+    assert len(evidence) == 4
+    after = _plans(moved)
+    assert {pair: after[pair] for pair in ("AB", "BC")} == {pair: before[pair] for pair in ("AB", "BC")}
+
+
+def test_torn_chain_replans_distant_transitions_before_it_gives_up(monkeypatch, even_tracks):
+    original = _short_blend_set(even_tracks)
+    _render_only(monkeypatch, lambda spec: True)
+    real, freed = verified_playlist._build_generation_result, []
+
+    def build(**kwargs):
+        result = real(**kwargs)
+        options = kwargs["ranked_boundaries"][0]
+        freed.append([len(edge) > 1 for edge in options])
+        if kwargs["include_dj_notes"] or len(options[0]) > 1:
+            return result
+        # Solange der erste Übergang fest bleibt, passt der letzte nicht.
+        return SimpleNamespace(boundaries=result.boundaries, recommendations=tuple(
+            SimpleNamespace(index=rec.index, compatibility_score=rec.compatibility_score,
+                            plan=None if rec.index == 3 else rec.plan) for rec in result.recommendations))
+
+    monkeypatch.setattr(verified_playlist, "_build_generation_result", build)
+    ids = [item.occurrence_id for item in original.occurrences]
+    result, _ = verified_playlist.change_verified_order(original, ids, {})
+    assert [track.fileName for track in result.tracks] == list("ABCDE")
+    assert [step[0] for step in freed] == [False, False, False, False, True, False]
+
+
+def test_new_neighbours_try_another_plan_after_a_rejected_one(monkeypatch, even_tracks):
+    original = _short_blend_set(even_tracks[:3])
+    ids = [item.occurrence_id for item in original.occurrences]
+    first = []
+
+    def allowed(spec):
+        if spec.track_a_path[0] + spec.track_b_path[0] != "CB":
+            return True
+        first.append(spec)
+        return spec != first[0]
+
+    _render_only(monkeypatch, allowed)
+    result, _ = verified_playlist.change_verified_order(original, [ids[0], ids[2], ids[1]], {})
+    assert [track.fileName for track in result.tracks] == list("ACB")
+    assert len(first) == 2 and first[0] != first[1]
+
+
+def test_verified_set_offers_other_mixpoints_and_uses_the_chosen_one(monkeypatch, even_tracks):
+    _render_only(monkeypatch, lambda spec: True)
+    context = resolve_run_scoring_context("Harmonic Flow")
+    result = verified_playlist.generate_verified_set(even_tracks, 5, 2., context, {}, None)
+    boundary = result.boundaries[2]
+    assert 1 < len(boundary.snapshots) <= 13 and boundary.selected in boundary.snapshots
+    assert result.recommendations[2].candidates == boundary.snapshots
+    ids = [item.occurrence_id for item in result.occurrences]
+    usable = 0
+    for candidate in boundary.snapshots:
+        try:
+            changed, _ = verified_playlist.change_verified_order(result, ids, {}, None, (2, candidate))
+        except ValueError:
+            continue
+        usable += 1
+        chosen = changed.boundaries[2].selected
+        assert verified_playlist._candidate_timing(chosen) == verified_playlist._candidate_timing(candidate)
+    assert usable > 1
+
+
+@pytest.mark.parametrize("action,before", [("insert", "ACB"), ("replace", "ACBY")])
+def test_repair_respects_removed_songs_copies_and_the_half_rule(tracks, action, before):
+    from hpg_core.playlist_selection import song_key
+    original = make_set(*(tracks[name] for name in before))
+    copy_of_b = make_track(filePath="B.aiff", fileName="B2", title="B", bpm=128.)
+    library = [*(tracks[name] for name in "ACB"), copy_of_b, tracks["X"]]
+    for rules in ({"excluded": {song_key(tracks["X"])}},
+                  {"previous": {song_key(tracks[name]) for name in "ACX"}}):
+        with pytest.raises(ValueError):
+            verified_playlist.propose_transition_repair(original, 1, action, library, **rules)
+    proposed = verified_playlist.propose_transition_repair(original, 1, action, library)
+    names = [track.fileName for track in proposed.tracks]
+    assert "X" in names and "B2" not in names
+
+
+def test_rejected_choice_reports_only_the_reason(qtbot, monkeypatch, tmp_path, tracks):
+    from types import SimpleNamespace
+    from PyQt6.QtCore import QSettings
+    from main import MainWindow, RunState
+    monkeypatch.setattr(MainWindow, "check_dependencies_and_warn", lambda self: None)
+    window = MainWindow(settings=QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat))
+    qtbot.addWidget(window)
+    original = make_set(tracks["A"], tracks["C"])
+    window._publiziere_generation_result(original)
+    worker = SimpleNamespace(base=original, result=make_set(tracks["A"], tracks["C"]), error="",
+                             audio_evidence={}, deleteLater=lambda: None)
+    window._verified_edit_worker = worker
+    window.run_state = RunState.PLAYLIST
+    states = []
+    monkeypatch.setattr(window, "_finish_run", lambda *args: states.append(args))
+    window._finish_verified_playlist_edit(worker, RunState.SUCCESS, lambda result: "Wahl nicht übernommen.")
+    assert states == [(RunState.SUCCESS, "Wahl nicht übernommen.")]

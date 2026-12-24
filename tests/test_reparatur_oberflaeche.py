@@ -39,10 +39,8 @@ def _replace_same_size(path):
         before.st_size, before.st_mtime_ns, before.st_ino)
 
 
-@pytest.fixture(params=["change_time", "no_change_time"])
-def preview(request, qtbot, monkeypatch, tmp_path):
-    if request.param == "no_change_time":  # z. B. FAT-Datenträger
-        monkeypatch.setattr(caching, "_windows_change_ns", lambda handle: None)
+@pytest.fixture
+def preview(qtbot, monkeypatch, tmp_path):
     paths = [tmp_path / "a.wav", tmp_path / "b.wav"]
     for path in paths:
         path.write_bytes(b"A" * 500_000)

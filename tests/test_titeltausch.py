@@ -2,6 +2,7 @@
 import json
 import sqlite3
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +10,7 @@ import pytest
 from hpg_core import analysis, caching, verified_playlist as verified
 from hpg_core.ai_models import cue_service
 from hpg_core.playlist_replacement import replace_positions
-from hpg_core.playlist_selection import song_key
+from hpg_core.playlist_selection import song_key, transition_history_key
 from hpg_core.replacement_library import load_replacement_library
 from tests.test_reparatur_suche import _generate, _tracks
 
@@ -75,3 +76,49 @@ def test_library_offers_the_whole_direction_from_the_cache(monkeypatch, tmp_path
     base = SimpleNamespace(tracks=[tracks[str(tmp_path / "set.wav")]])
     found = load_replacement_library(base)
     assert {track.track_id for track in found} == {"set", "melodic", "house"}
+
+
+def test_replacement_keeps_half_of_the_set_new(rendered):
+    tracks = _tracks("abcdefgh")
+    base = _generate(tracks, 4)
+    names = _names(base)
+    unused = [track for track in tracks if track.fileName not in names]
+    # Zwei Titel des Sets und alle freien außer einem standen schon in der Liste davor.
+    before = {song_key(base.tracks[0]), song_key(base.tracks[1]), *(song_key(t) for t in unused[1:])}
+    changed, _proofs, _removed = replace_positions(base, {3}, tracks, previous=before)
+    assert _names(changed)[3] == unused[0].fileName
+    with pytest.raises(ValueError, match="Nur 1 weitere Titel"):
+        replace_positions(base, {2, 3}, tracks, previous=before)
+    # Ein alter Titel darf einen alten ersetzen.
+    swapped, _proofs, _removed = replace_positions(base, {0, 3}, tracks, previous=before)
+    assert sum(song_key(track) in before for track in swapped.tracks) == 2
+
+
+def test_replacement_prefers_unused_pairs(rendered):
+    tracks = _tracks("abcdef")
+    base = _generate(tracks, 3)
+    free = [track for track in tracks if track.fileName not in _names(base)]
+    first, _proofs, _removed = replace_positions(base, {2}, tracks)
+    used = {transition_history_key(base.tracks[1], first.tracks[2]): 1}
+    second, _proofs, _removed = replace_positions(base, {2}, tracks, transition_history=used)
+    assert second.tracks[2].fileName != first.tracks[2].fileName
+    everything = {transition_history_key(base.tracks[1], track): 1 for track in free}
+    third, _proofs, _removed = replace_positions(base, {2}, tracks, transition_history=everything)
+    assert verified.transitions_fit(third)
+
+
+def test_plan_is_found_again_when_only_its_label_differs(rendered, monkeypatch):
+    from hpg_core import playlist_replacement
+    tracks = _tracks("abcdefgh")
+    base = _generate(tracks, 4)
+    real = playlist_replacement._rank_fixed_boundaries
+
+    def relabelled(*args, **kwargs):
+        snapshots, maps, saved = real(*args, **kwargs)
+        renamed = tuple(replace(c, out_schemas=("anders",), key=(*c.key[:4], ("anders",), *c.key[5:])) for c in snapshots[0])
+        lookup = {new.key: maps[0][old.key] for new, old in zip(renamed, snapshots[0])}
+        return (renamed,), (lookup,), saved
+
+    monkeypatch.setattr(playlist_replacement, "_rank_fixed_boundaries", relabelled)
+    changed, _proofs, _removed = replace_positions(base, {3}, tracks)
+    assert [rec.plan for rec in changed.recommendations[:2]] == [rec.plan for rec in base.recommendations[:2]]
