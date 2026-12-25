@@ -324,7 +324,7 @@ def test_release_publishes_only_verified_sha_bound_candidate():
     "Upload verified release candidate"
   )
   assert publish.index("Verify candidate boundary and manifest") < publish.index(
-    "softprops/action-gh-release@v2"
+    "softprops/action-gh-release@v"
   )
   for marker in (
     "Manifest commit does not match release commit",
