@@ -12,6 +12,15 @@ from hpg_core.ui.track_filter_row import TrackFilterRow, parse_bpm_values
 from tests.test_track_filter import LIBRARY
 
 
+@pytest.fixture
+def hints(monkeypatch):
+    """Meldungsfenster mitschreiben statt auf einen Klick zu warten."""
+    import main
+    shown = []
+    monkeypatch.setattr(main.QMessageBox, "information", lambda _parent, *texts: shown.append(texts))
+    return shown
+
+
 def test_empty_row_restricts_nothing(qtbot):
     row = TrackFilterRow()
     qtbot.addWidget(row)
@@ -145,7 +154,8 @@ def test_row_ignores_tracks_without_tempo_like_the_final_check(qtbot):
     assert row.mixed_worlds() == []
 
 
-def test_reordering_an_old_mixed_set_names_the_directions(qtbot, monkeypatch, tmp_path):
+@pytest.mark.parametrize("unattended", [False, True])
+def test_reordering_an_old_mixed_set_names_the_directions(qtbot, monkeypatch, tmp_path, hints, unattended):
     from tests.test_gui_einbau import _window
 
     window = _window(qtbot, monkeypatch, tmp_path)
@@ -155,13 +165,18 @@ def test_reordering_an_old_mixed_set_names_the_directions(qtbot, monkeypatch, tm
     window._run_settings = {
         "strategy": "Harmonic Flow", "bpm_tolerance": 2., "advanced_params": {},
         "scoring_context": {}, "preserve_playlist_membership": True}
+    window._exit_when_done = unattended
+    monkeypatch.setattr(window, "_close_and_exit", lambda: None)
     window.on_ai_worker_finished(ai_completed=False)
-    assert "Techno und Psytrance" in window.status_bar.status_label.text()
+    status = window.status_bar.status_label.text()
+    assert "Techno und Psytrance" in status
+    # Ohne Zuschauer darf kein Fenster das Beenden aufhalten.
+    assert hints == ([] if unattended else [("Richtung wählen", status)])
     assert window.playlist_worker is None
 
 
 @pytest.mark.parametrize("restrict", ["", "genre", "bpm"])
-def test_start_asks_for_a_direction_before_the_long_analysis(qtbot, monkeypatch, tmp_path, restrict):
+def test_start_asks_for_a_direction_before_the_long_analysis(qtbot, monkeypatch, tmp_path, hints, restrict):
     import main
     from tests.test_gui_einbau import _window
 
@@ -186,9 +201,12 @@ def test_start_asks_for_a_direction_before_the_long_analysis(qtbot, monkeypatch,
     if restrict:
         with pytest.raises(Started):
             window.start_analysis()
+        assert hints == []
     else:
         assert window.start_analysis() is False
-        assert "Techno und Psytrance" in window.status_bar.status_label.text()
+        status = window.status_bar.status_label.text()
+        assert "Techno und Psytrance" in status
+        assert hints == [("Richtung wählen", status)]
 
 
 def test_folder_change_answers_at_once_and_drops_stale_reply(qtbot, monkeypatch, tmp_path):
@@ -282,7 +300,7 @@ def test_locked_cache_is_read_only_and_gives_up(tmp_path, monkeypatch):
         holder.close()
 
 
-def test_generation_receives_only_the_selected_tracks(qtbot, monkeypatch, tmp_path):
+def test_generation_receives_only_the_selected_tracks(qtbot, monkeypatch, tmp_path, hints):
     import main
     from hpg_core.models import Track
     from tests.test_gui_einbau import _window
@@ -314,6 +332,7 @@ def test_generation_receives_only_the_selected_tracks(qtbot, monkeypatch, tmp_pa
     window._run_settings = {**base, "genre_filter": [], "bpm_values": []}
     window.on_ai_worker_finished(ai_completed=False)
     assert len(seen) == 2
+    assert len(hints) == 1
     assert "Techno und Psytrance" in window.status_bar.status_label.text()
 
 

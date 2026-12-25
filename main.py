@@ -5977,7 +5977,9 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 and not self.library_panel.three_sets_box.isChecked()
                 and not settings.get("bpm_range") and not settings.get("bpm_values")
                 and (mixed := self.library_panel.track_filter.mixed_worlds())):
-            self.status_bar.set_status(mixed_message(mixed))
+            message = mixed_message(mixed)
+            self.status_bar.set_status(message)
+            QMessageBox.information(self, "Richtung wählen", message)
             return False
 
         try:
@@ -6299,7 +6301,12 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 return
         # Gilt auch für ein älteres, gemischt gespeichertes Set.
         if finalize and (mixed := mixed_worlds(generation_tracks)):
-            self._finish_run(RunState.ERROR, mixed_message(mixed))
+            message = mixed_message(mixed)
+            # Ein unbeaufsichtigter Lauf beendet sich selbst und darf nicht warten.
+            unattended = getattr(self, "_exit_when_done", False) is True
+            self._finish_run(RunState.ERROR, message)
+            if not unattended:
+                QMessageBox.information(self, "Richtung wählen", message)
             return
         worker_selection = {}
         if not preserve_membership and finalize and playlist_length:
