@@ -109,7 +109,7 @@ def test_invalid_first_window_does_not_hide_alternative(monkeypatch, repair):
     from hpg_core.playlist_results import TrackOccurrence
 
     a, b, c = [Track(name, name, duration=100., bpm=120.) for name in "abc"]
-    options = tuple(SimpleNamespace(key=(t,), score=.9, t_out=t, t_in=5.)
+    options = tuple(SimpleNamespace(key=(t,), score=.9, t_out=t, t_in=5., overlap_sec=10., bpm_relation="direct")
                     for t in (95., 90.))
 
     def build(**kwargs):
@@ -126,6 +126,7 @@ def test_invalid_first_window_does_not_hide_alternative(monkeypatch, repair):
 
     monkeypatch.setattr(verified, "_rank_fixed_boundaries", lambda *a, **kw: ((options,), ({},), 0))
     monkeypatch.setattr(verified, "_build_generation_result", build)
+    monkeypatch.setattr(verified, "offer_candidates", lambda result, ranked: result)
     monkeypatch.setattr(verified, "calculate_compatibility", lambda *a, **kw: 90)
     if repair:
         base = SimpleNamespace(

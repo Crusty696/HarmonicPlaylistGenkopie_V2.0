@@ -30,7 +30,7 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
         raise ValueError("Markiere einen Teil der Playlist und behalte mindestens einen Titel.")
     if not verified.transitions_fit(base):
         raise ValueError("Das bisherige Set hat keine vollständige Übergangskette.")
-    deadline = time.monotonic() + verified.MAX_TOTAL_SEARCH_SECONDS
+    deadline = time.monotonic() + verified.search_time_limit(n)
 
     def stop():
         if cancel_check and cancel_check():

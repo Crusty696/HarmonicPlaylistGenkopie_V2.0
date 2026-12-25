@@ -505,16 +505,12 @@ def test_verified_set_offers_other_mixpoints_and_uses_the_chosen_one(monkeypatch
     assert 1 < len(boundary.snapshots) <= 13 and boundary.selected in boundary.snapshots
     assert result.recommendations[2].candidates == boundary.snapshots
     ids = [item.occurrence_id for item in result.occurrences]
-    usable = 0
-    for candidate in boundary.snapshots:
-        try:
-            changed, _ = verified_playlist.change_verified_order(result, ids, {}, None, (2, candidate))
-        except ValueError:
-            continue
-        usable += 1
-        chosen = changed.boundaries[2].selected
-        assert verified_playlist._candidate_timing(chosen) == verified_playlist._candidate_timing(candidate)
-    assert usable > 1
+    # Jeder angebotene Mixpunkt lässt sich auch wählen, auf jeder Kante.
+    for edge, offered in enumerate(result.boundaries):
+        for candidate in offered.snapshots:
+            changed, _ = verified_playlist.change_verified_order(result, ids, {}, None, (edge, candidate))
+            chosen = changed.boundaries[edge].selected
+            assert verified_playlist._candidate_timing(chosen) == verified_playlist._candidate_timing(candidate)
 
 
 @pytest.mark.parametrize("action,before", [("insert", "ACB"), ("replace", "ACBY")])
@@ -549,3 +545,55 @@ def test_rejected_choice_reports_only_the_reason(qtbot, monkeypatch, tmp_path, t
     monkeypatch.setattr(window, "_finish_run", lambda *args: states.append(args))
     window._finish_verified_playlist_edit(worker, RunState.SUCCESS, lambda result: "Wahl nicht übernommen.")
     assert states == [(RunState.SUCCESS, "Wahl nicht übernommen.")]
+
+
+@pytest.mark.parametrize("action,before", [("insert", "ACB"), ("replace", "ACBY")])
+def test_repair_takes_an_unused_pair_first_but_blocks_none(tracks, action, before):
+    from hpg_core.playlist_selection import transition_history_key
+    original = make_set(*(tracks[name] for name in before))
+    twin = make_track(filePath="Z.wav", fileName="Z", title="Z", bpm=128.)
+    library = [*tracks.values(), twin]
+
+    def third(history, titles=library):
+        result = verified_playlist.propose_transition_repair(
+            original, 1, action, titles, transition_history=history)
+        return result.tracks[2]
+
+    first = third({})
+    assert first.fileName in "XZ"
+    used = {transition_history_key(tracks["C"], first): 1, transition_history_key(first, tracks["B"]): 1}
+    other = third(used)
+    assert {first.fileName, other.fileName} == {"X", "Z"}
+    # Ohne unbenutzte Paarung bleibt die benutzte erlaubt.
+    assert third(used, [t for t in library if t is not other]) is first
+
+
+def test_long_sets_get_more_time_to_change(monkeypatch, even_tracks):
+    assert verified_playlist.search_time_limit(20) == verified_playlist.MAX_TOTAL_SEARCH_SECONDS
+    assert verified_playlist.search_time_limit(100) == 5 * verified_playlist.MAX_TOTAL_SEARCH_SECONDS
+    original = _short_blend_set(even_tracks)
+    _render_only(monkeypatch, lambda spec: True)
+    monkeypatch.setattr(verified_playlist, "MAX_TOTAL_SEARCH_SECONDS", 0.)
+    ids = [item.occurrence_id for item in original.occurrences]
+    with pytest.raises(ValueError, match="Zeitlimit"):
+        verified_playlist.change_verified_order(original, ids, {})
+    monkeypatch.setattr(verified_playlist, "search_time_limit", lambda length: 60. if length == 5 else 0.)
+    verified_playlist.change_verified_order(original, ids, {})
+
+
+def test_reorder_names_the_titles_or_the_audio_check_as_reason(monkeypatch, even_tracks):
+    original = _short_blend_set(even_tracks[:3])
+    ids = [item.occurrence_id for item in original.occurrences]
+    order = [ids[0], ids[2], ids[1]]
+    _render_only(monkeypatch, lambda spec: False)
+    with pytest.raises(ValueError, match="Audioprüfung"):
+        verified_playlist.change_verified_order(original, order, {})
+    real = verified_playlist._rank_fixed_boundaries
+
+    def none_for_the_new_pair(*args, **kwargs):
+        ranked, maps, saved = real(*args, **kwargs)
+        return (ranked[0], ()), maps, saved
+
+    monkeypatch.setattr(verified_playlist, "_rank_fixed_boundaries", none_for_the_new_pair)
+    with pytest.raises(ValueError, match="„C“ und „B“ haben zusammen keinen passenden Mixpunkt"):
+        verified_playlist.change_verified_order(original, order, {})

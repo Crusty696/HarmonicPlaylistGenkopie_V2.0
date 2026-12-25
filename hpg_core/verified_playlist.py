@@ -281,16 +281,33 @@ def _source_evidence_current(first, second, evidence):
                for old, measured, now in zip(before, after, current))
 
 
+def search_time_limit(length):
+    """Zeit für ein ganzes Set in Sekunden; lange Listen brauchen mehr Audioprüfungen."""
+    return MAX_TOTAL_SEARCH_SECONDS * max(1., length / 20)
+
+
+def _chainable(ranked, tracks):
+    """Nur Kandidaten, zu denen es für alle anderen Übergänge einen passenden Plan gibt."""
+    def fits(i, before, after):
+        return _candidate_link_consistent(before, after, tracks[i], tracks[i-1].bpm)
+
+    lists = [[c for c in edge if hasattr(c, "t_out")] for edge in ranked]
+    for i in range(1, len(lists)):
+        lists[i] = [c for c in lists[i] if any(fits(i, p, c) for p in lists[i-1])]
+    for i in range(len(lists)-1, 0, -1):
+        lists[i-1] = [p for p in lists[i-1] if any(fits(i, p, c) for c in lists[i])]
+    return lists
+
+
 def offer_candidates(result, ranked):
-    """Zeigt neben dem geprüften Plan auch die übrigen Kandidaten zur Wahl."""
+    """Zeigt neben dem geprüften Plan auch die übrigen wählbaren Kandidaten."""
     boundaries = []
-    for boundary, candidates in zip(result.boundaries, ranked):
+    for boundary, candidates in zip(result.boundaries, _chainable(ranked, result.tracks)):
         chosen, shown = boundary.selected, []
         for c in candidates:
             if c is chosen or c.key == chosen.key:
                 shown.append(chosen)
-            elif (len(shown) < 12 and hasattr(c, "t_out")
-                  and _candidate_timing(c) != _candidate_timing(chosen)):
+            elif len(shown) < 12 and _candidate_timing(c) != _candidate_timing(chosen):
                 shown.append(c)
         if chosen not in shown:
             shown.append(chosen)
@@ -422,7 +439,7 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
     items = tuple(by_id[item] for item in ordered_ids)
     tracks = [item.track for item in items]
     context = base.scoring_context_dict()
-    deadline = time.monotonic() + MAX_TOTAL_SEARCH_SECONDS
+    deadline = time.monotonic() + search_time_limit(len(items))
 
     def stop():
         if cancel_check is not None and cancel_check():
@@ -438,6 +455,10 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
             if pair in plans and i != fixed}
     ranked, maps, saved = _rank_fixed_boundaries(
         items, base.bpm_tolerance, context, choices, stop, 30, render_reserve=True, preferred=keep)
+    for edge, a, b in zip(ranked, tracks, tracks[1:]):
+        if not edge:
+            names = " und ".join(f"„{t.title or t.fileName}“" for t in (a, b))
+            raise ValueError(f"{names} haben zusammen keinen passenden Mixpunkt. Die bisherige Liste bleibt erhalten.")
     lists = [sorted(edge, key=lambda c: (not _is_saved_choice(c), *_audio_candidate_priority(c, a, b)))
              for edge, a, b in zip(ranked, tracks, tracks[1:])]
     if selection is not None:
@@ -473,6 +494,7 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
             raise ValueError(f"Übergang {i+1}→{i+2} {reason}")
 
     proofs = {}
+    rejected = False
     with TemporaryDirectory(prefix="hpg-verified-edit-") as directory, _render_session(True, stop) as renderer:
         render_clip = _skip_dead_deck_a_windows(renderer)
         clip = Path(directory) / "transition.wav"
@@ -491,7 +513,9 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
                         keep.pop(j, None)
                     continue
                 if rec.plan is None:
-                    raise ValueError(f"Übergang {rec.index+1}→{rec.index+2} passt nicht in die Übergangskette.")
+                    raise ValueError(f"Übergang {rec.index+1}→{rec.index+2} " + (
+                        "hat keinen weiteren Plan, der die Audioprüfung besteht." if rejected
+                        else "passt nicht in die Übergangskette."))
                 discard(rec.index, proposed.boundaries[rec.index].selected, "hat keinen passenden Plan.")
                 continue
             for rec, edge in zip(proposed.recommendations, proposed.boundaries):
@@ -501,6 +525,7 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
                 passed, evidence = _render_with_evidence(
                     render_clip, clip, rec.plan, tracks[rec.index], tracks[rec.index+1])
                 if not passed:
+                    rejected = True
                     discard(rec.index, edge.selected, "hat die Audioprüfung nicht bestanden.")
                     break
                 proofs[rec.index] = rec.plan, evidence
@@ -515,10 +540,11 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
 
 
 def propose_transition_repair(base, index, action, library, cancel_check=None, *, verify_audio=False,
-                              excluded=(), previous=()):
+                              excluded=(), previous=(), transition_history=None):
     """Return a proposal using the current set's analyses, choices and tolerances.
 
     ``excluded`` sind schon ausgetauschte Songs, ``previous`` die der Liste davor.
+    Paarungen aus ``transition_history`` kommen erst nach unbenutzten.
     """
     if not 0 <= index < len(base.tracks) - 1:
         raise ValueError("Der Übergang ist in der aktuellen Playlist nicht vorhanden.")
@@ -644,7 +670,9 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
             _check_cancel(cancel_check)
             score = min(calculate_compatibility(anchor, item, base.bpm_tolerance, **context),
                         calculate_compatibility(item, following, base.bpm_tolerance, **context))
-            return -score, item.track_id
+            uses = sum((transition_history or {}).get(transition_history_key(a, b), 0)
+                       for a, b in ((anchor, item), (item, following)))
+            return uses, -score, item.track_id
 
         bridges = sorted(extras, key=bridge_priority)
         _check_cancel(cancel_check)
@@ -667,7 +695,7 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
     revised = generate_verified_set(
         (*preferred, *extras), len(preferred), base.bpm_tolerance, context, choices, cancel_check,
         mode=base.mode, render_audio=verify_audio, preferred=preferred,
-        start_track=prefix[-1].track, incoming_candidate=incoming,
+        start_track=prefix[-1].track, incoming_candidate=incoming, transition_history=transition_history,
         incoming_bpm=prefix[-2].track.bpm if incoming is not None else None,
     )
     pinned.update({index + i: boundary.selected for i, boundary in enumerate(revised.boundaries)})
@@ -745,7 +773,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
     states_entered = 0
     started = time.monotonic()
     deadline = started + MAX_SEARCH_SECONDS
-    total_seconds = MAX_TOTAL_SEARCH_SECONDS * max(1., length / 20)
+    total_seconds = search_time_limit(length)
     external_cancel = cancel_check
     phase = "suchen"
 

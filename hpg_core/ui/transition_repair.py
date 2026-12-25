@@ -38,7 +38,7 @@ class TransitionRepairWorker(QThread):
                 return
             self.proposal = propose_transition_repair(
                 *self.arguments, self.isInterruptionRequested, verify_audio=self.verify_audio,
-                excluded=self.excluded, previous=self.previous)
+                excluded=self.excluded, previous=self.previous, transition_history=self.transition_history)
             if action == "replace":
                 self.removed = {song_key(t) for t in base.tracks} - {song_key(t) for t in self.proposal.tracks}
         except InterruptedError:
