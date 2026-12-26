@@ -529,7 +529,7 @@ class RekordboxImporter:
         return identity if identity and all(identity.values()) else None
 
     @staticmethod
-    def _names_agree(left, right, *, artist=None):
+    def _names_agree(left, right, *, artist=None, is_title=True):
         """Vollstaendige Namen vergleichen, nur erkennbare Tag-Zusaetze ausnehmen."""
         def normalized(text):
             plain = "".join(char for char in unicodedata.normalize("NFKD", text)
@@ -538,9 +538,10 @@ class RekordboxImporter:
 
         def matches_with_extras(text, expected):
             # Titel-Tags koennen das Dateischema "Cm - 136.00 - Artist - Titel" tragen.
-            if artist:
+            if is_title:
                 text = re.sub(r"^\s*(?:[A-G][#b]?m?|(?:1[0-2]|[1-9])[AB])\s+-\s+"
                               r"\d{2,3}(?:[.,]\d+)?\s+-\s+", "", text, flags=re.I)
+            if is_title and artist:
                 artist_key = normalized(artist)
                 for separator in re.finditer(r"\s+-\s+", text):
                     if artist_key and normalized(text[:separator.start()]) == artist_key:
@@ -579,7 +580,7 @@ class RekordboxImporter:
         if all(isrc):
             left, right = (re.sub(r"\W", "", value).casefold() for value in isrc)
             return left == right
-        names = [cls._names_agree(*pair, artist=pairs["artist"][0] if field == "title" else None)
+        names = [cls._names_agree(*pair, artist=pairs["artist"][0], is_title=field == "title")
                  for field, pair in pairs.items() if all(pair)]
         if not all(names):
             return False
