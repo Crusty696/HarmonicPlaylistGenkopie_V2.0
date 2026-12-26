@@ -27,9 +27,11 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sys
 import tempfile
 import threading
+from contextlib import ExitStack
 from dataclasses import fields
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -52,7 +54,52 @@ NOTEN = NOTES
 # Player weiterspringt.
 BLOCK = 256 * 1024
 MAX_POST_BYTES = 64 * 1024
-CSV_SCHREIB_LOCK = threading.RLock()
+
+
+class _RatingTransaction:
+    """Gemeinsamer Kontext für native und HTTP-Aufrufe in hearing_ratings."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._local = threading.local()
+
+    def __enter__(self):
+        self._lock.acquire()
+        if not self._is_owned():
+            self._local.stack = ExitStack()
+            self._local.folders = set()
+            self._local.depth = 0
+        self._local.depth += 1
+        return self
+
+    def _is_owned(self):
+        return bool(getattr(self._local, "depth", 0))
+
+    def bind(self, folder):
+        # Erst bei der Schemaprüfung ist der Satz bekannt. Die Sperre bleibt
+        # über Lesen, Zusammenführen und os.replace bis zum Kontextende aktiv.
+        if not self._is_owned():
+            return
+        key = os.path.normcase(str(folder.resolve()))
+        if key in self._local.folders:
+            return
+        from hpg_core.caching import file_lock
+        base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
+        name = hashlib.sha256(os.fsencode(key)).hexdigest() + ".lock"
+        path = base / "HPG" / "hearing_locks" / name
+        self._local.stack.enter_context(file_lock(str(path), timeout=0.4))
+        self._local.folders.add(key)
+
+    def __exit__(self, *_):
+        try:
+            self._local.depth -= 1
+            if not self._local.depth:
+                self._local.stack.close()
+        finally:
+            self._lock.release()
+
+
+CSV_SCHREIB_LOCK = _RatingTransaction()
 
 # Nachlauf von Track B hinter der Blende, aus tools/rate_transitions.py. Der
 # Clip ist [pre_roll | crossfade | post_roll] (transition_renderer.py:10). Der
@@ -330,6 +377,7 @@ def lies_csv(pfad: Path) -> list[dict]:
 
 
 def bewertungsschema(pfad: Path) -> tuple[str, ...]:
+  CSV_SCHREIB_LOCK.bind(pfad.parent)
   with pfad.open("r", encoding="utf-8-sig", newline="") as handle:
     return tuple(csv.DictReader(handle).fieldnames or ())
 
@@ -596,6 +644,60 @@ def lade_dramaturgie_daten(ordner: Path, manifest: dict) -> list[dict]:
 # Seite
 # ===========================================================================
 
+_BROWSER_TRANSPORT = """
+const sitzung = '__SESSION__';
+const sitzungsSuffix = sitzung ? '?session=' + sitzung : '';
+let warteschlange = Promise.resolve();
+let ausstehend = 0;
+
+function speicherStatus(text) {
+  const feld = document.getElementById('fuss') || document.getElementById('status');
+  feld.textContent = text;
+}
+
+async function ladeDaten(pfad) {
+  try {
+    const antwort = await fetch(pfad + sitzungsSuffix);
+    if (antwort.ok === false) throw new Error();
+    return await antwort.json();
+  } catch (fehler) {
+    speicherStatus('Hörtest nicht verfügbar. Seite neu laden.');
+    throw fehler;
+  }
+}
+
+// Pro Seite nur eine offene Änderung. Die Startkennung bleibt auch bei
+// Wiederverwendung desselben Ports fest an das geladene Dokument gebunden.
+function sende(pfad, koerper) {
+  ausstehend++;
+  speicherStatus('Speicherung ausstehend …');
+  const ergebnis = warteschlange.then(async () => {
+    try {
+      const antwort = await fetch(pfad, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-HPG-Session': sitzung},
+        body: JSON.stringify(koerper)
+      });
+      if (!antwort.ok) {
+        speicherStatus(antwort.status === 409
+          ? 'Hörtest gewechselt. Nicht gespeichert. Seite neu laden.'
+          : 'Speichern fehlgeschlagen: ' + antwort.status);
+        return false;
+      }
+      return true;
+    } catch (fehler) {
+      speicherStatus('Speicherstand unklar. Verbindung prüfen und Seite neu laden.');
+      throw fehler;
+    } finally {
+      ausstehend--;
+    }
+  });
+  warteschlange = ergebnis.catch(() => {});
+  return ergebnis;
+}
+"""
+
+
 SEITE = """<!doctype html>
 <html lang="de">
 <head>
@@ -731,7 +833,7 @@ function zeichne() {
         (tonart ? '<span class="marke">' + tonart + '</span>' : '') +
       '</div>' +
       '<div class="titel">' + z.track_a + '<br>&rarr; ' + z.track_b + '</div>' +
-      '<audio controls preload="metadata" src="/' + z.clip + '"></audio>' +
+      '<audio controls preload="metadata" src="/' + z.clip + sitzungsSuffix + '"></audio>' +
       '<div class="spur" title="Klicken springt an die Stelle">' +
         '<div class="mix"></div>' +
         '<div class="marke-a">A</div><div class="marke-b">B</div>' +
@@ -769,6 +871,7 @@ function zeichne() {
 }
 
 function zaehleFuss() {
+  if (ausstehend) return;
   const fertigAlle = daten.filter(z => z.bewertung).length;
   const fertigHier = sichtbar.filter(z => z.bewertung).length;
   const teil = filter === 'alle' ? ''
@@ -827,22 +930,13 @@ document.addEventListener('keydown', e => {
 });
 
 async function setze(pairId, note) {
-  const antwort = await fetch('/note', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({pair_id: pairId, note: note})
-  });
-  if (!antwort.ok) {
-    document.getElementById('fuss').textContent =
-      'Speichern fehlgeschlagen: ' + antwort.status;
-    return;
-  }
+  if (!await sende('/note', {pair_id: pairId, note: note})) return;
   // Nicht neu zeichnen: ein Neuaufbau wuerde das <audio>-Element ersetzen und
   // damit die laufende Wiedergabe abbrechen. Nur die betroffene Karte anfassen.
   const z = daten.find(x => x.pair_id === pairId);
   if (z) z.bewertung = String(note);
   const i = sichtbar.findIndex(x => x.pair_id === pairId);
-  if (i < 0) return;
+  if (i < 0) { zeichneFilter(); zaehleFuss(); return; }
   const box = document.querySelectorAll('.clip')[i];
   box.classList.add('fertig');
   box.querySelectorAll('.noten button').forEach((b, k) =>
@@ -852,7 +946,7 @@ async function setze(pairId, note) {
 }
 
 async function laden() {
-  daten = await (await fetch('/daten')).json();
+  daten = await ladeDaten('/daten');
   zeichne();
 }
 laden();
@@ -998,7 +1092,7 @@ function zeichne() {
     box.innerHTML =
       '<div class="clipkopf"><span class="id">Kandidat ' + (i + 1) + '</span>' +
       '<span class="meta">' + dauer + '</span></div>' +
-      '<audio controls preload="metadata" src="/' + c.clip + '"></audio>' +
+      '<audio controls preload="metadata" src="/' + c.clip + sitzungsSuffix + '"></audio>' +
       '<div class="spur" title="Klicken springt an die Stelle">' +
         '<div class="mix"><span class="mixphase mixanfang">ANFANG</span>' +
           '<span class="mixphase mixmitte">MITTE</span>' +
@@ -1060,6 +1154,7 @@ function zeichne() {
 }
 
 function zaehleFuss() {
+  if (ausstehend) return;
   const p = paare[pi];
   const noten = p.clips.filter(c => DREINOTEN
     ? c.track_note && c.technik_note && c.gesamt_note : c.note).length;
@@ -1128,26 +1223,6 @@ document.addEventListener('keydown', e => {
   }
 });
 
-// Bewertungen einzeln nacheinander senden: gleichzeitig offene Anfragen koennen
-// sich ueberholen, dann bliebe eine aeltere Note in CSV und Anzeige stehen.
-let warteschlange = Promise.resolve();
-
-function sende(pfad, koerper) {
-  const ergebnis = warteschlange.then(() => sendeJetzt(pfad, koerper));
-  warteschlange = ergebnis.catch(() => {});
-  return ergebnis;
-}
-
-async function sendeJetzt(pfad, koerper) {
-  const antwort = await fetch(pfad, {method: 'POST', headers: {'Content-Type': 'application/json'},
-                                     body: JSON.stringify(koerper)});
-  if (!antwort.ok) {
-    document.getElementById('fuss').textContent = 'Speichern fehlgeschlagen: ' + antwort.status;
-    return false;
-  }
-  return true;
-}
-
 async function setzeNote(pairId, clipId, note, dimension='note') {
   if (!await sende('/note', {pair_id: pairId, clip_id: clipId, dimension: dimension, note: note})) return;
   const p = paare.find(x => x.pair_id === pairId);
@@ -1173,8 +1248,8 @@ async function setzeNote(pairId, clipId, note, dimension='note') {
   const wahl = box.querySelector('button.wahl');
   if (wahl && !DREINOTEN) wahl.disabled = note < 2;
   if (!DREINOTEN && note === 1) {
-    document.querySelectorAll('.clip').forEach(element => element.classList.remove('bester'));
-    document.querySelectorAll('button.wahl').forEach(button => button.classList.remove('aktiv'));
+    box.classList.remove('bester');
+    if (wahl) wahl.classList.remove('aktiv');
   }
   zaehleFuss();
 }
@@ -1203,7 +1278,7 @@ async function setzeKeinBester(pairId) {
 }
 
 async function laden() {
-  paare = await (await fetch('/daten')).json();
+  paare = await ladeDaten('/daten');
   pi = paarAusUrl();
   zeichne();
 }
@@ -1230,22 +1305,76 @@ const transitionDims=[['track_note','Track-Passung'],['technik_note','Technik'],
 function esc(x){return String(x).replace(/[&<>\"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function notenZeile(label,wert,fn){let s='<div>'+esc(label)+'</div>';for(const n of __NOTES__)s+=`<button class="${String(wert)===String(n)?'aktiv':''}" onclick="${fn}(${n})">${n}</button>`;return s;}
 function zeichne(){const v=varianten[vi];if(!v)return;history.replaceState(null,'','?variant='+(vi+1));document.getElementById('status').textContent=`Variante ${vi+1} von ${varianten.length}`;let html=`<section class="karte"><h2>${esc(v.strategy)} — ${esc(v.label)}</h2><div class="parameter">${esc(JSON.stringify(v.parameters,null,2))}</div><h3>Ganze Playlist bewerten</h3><div class="noten">`;for(const [d,l] of dimensionen)html+=notenZeile(l,v.ratings[d],`sequenzNote.bind(null,'${d}')`);html+='</div>';
-v.transitions.forEach((t,i)=>{html+=`<div class="transition"><b>Übergang ${i+1}</b> · Playlist-Kante ${t.index+1} · ${esc(t.transition_type)} · ${esc(t.overlap)} s Blende<audio id="audio-${i}" controls preload="metadata" src="${esc(t.clip)}"></audio><div class="noten">`;for(const [d,l] of transitionDims)html+=notenZeile(l,t[d],`transitionNote.bind(null,'${esc(t.transition_id)}','${d}')`);html+='</div></div>';});html+='</section>';document.getElementById('inhalt').innerHTML=html;}
-async function sende(url,payload){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!r.ok){alert(await r.text());return false}return true;}
+v.transitions.forEach((t,i)=>{html+=`<div class="transition"><b>Übergang ${i+1}</b> · Playlist-Kante ${t.index+1} · ${esc(t.transition_type)} · ${esc(t.overlap)} s Blende<audio id="audio-${i}" controls preload="metadata" src="${esc(t.clip + sitzungsSuffix)}"></audio><div class="noten">`;for(const [d,l] of transitionDims)html+=notenZeile(l,t[d],`transitionNote.bind(null,'${esc(t.transition_id)}','${d}')`);html+='</div></div>';});html+='</section>';document.getElementById('inhalt').innerHTML=html;}
 async function sequenzNote(d,n){const v=varianten[vi];if(await sende('/dramaturgie-note',{variant_id:v.variant_id,dimension:d,note:n})){v.ratings[d]=String(n);zeichne();}}
 async function transitionNote(id,d,n){const v=varianten[vi],t=v.transitions.find(x=>x.transition_id===id);if(await sende('/transition-note',{transition_id:id,dimension:d,note:n})){t[d]=String(n);zeichne();}}
 function wechsel(delta){vi=Math.max(0,Math.min(varianten.length-1,vi+delta));spielIndex=-1;zeichne();}
 function sequenzStart(){spielIndex=0;spieleNaechsten();}
 function spieleNaechsten(){const v=varianten[vi];if(spielIndex<0||spielIndex>=v.transitions.length){spielIndex=-1;return}const a=document.getElementById('audio-'+spielIndex);a.onended=()=>{spielIndex++;spieleNaechsten()};a.play();}
-async function laden(){varianten=await (await fetch('/daten-dramaturgie')).json();const q=Number(new URLSearchParams(location.search).get('variant')||1);vi=Math.max(0,Math.min(varianten.length-1,q-1));zeichne();}
+async function laden(){varianten=await ladeDaten('/daten-dramaturgie');const q=Number(new URLSearchParams(location.search).get('variant')||1);vi=Math.max(0,Math.min(varianten.length-1,q-1));zeichne();}
 document.addEventListener('keydown',e=>{if(e.key==='PageDown')wechsel(1);if(e.key==='PageUp')wechsel(-1);});laden();
 </script></body></html>"""
 
 
 SEITE, SEITE_KANDIDATEN, SEITE_DRAMATURGIE = (
-    page.replace("__NOTES__", json.dumps(NOTES, separators=(",", ":")))
+    page.replace("<script>", "<script>" + _BROWSER_TRANSPORT).replace("__NOTES__", json.dumps(NOTES, separators=(",", ":")))
     for page in (SEITE, SEITE_KANDIDATEN, SEITE_DRAMATURGIE)
 )
+
+
+def _session_binding(folder, ratings):
+    """Nur die Zuordnung binden. Neue Noten ändern die Sitzung nicht."""
+    if (folder / "hearing_source_manifest.json").exists():
+        return None
+    def digest(name):
+        path = folder / name
+        return hashlib.sha256(path.read_bytes()).digest() if path.exists() else None
+
+    return (
+        tuple(ratings[0]) if ratings else (),
+        tuple((r.get("pair_id"), r.get("clip_id"), r.get("clip")) for r in ratings),
+        digest("merkmale.csv"),
+        digest("reihenfolge.json"),
+        digest(DRAMATURGIE_MANIFEST_NAME),
+    )
+
+
+def _read_order(folder):
+    from hpg_core.hearing_ratings import _unique_json_object
+    path = folder / "reihenfolge.json"
+    if not path.is_file():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
+
+
+def _validated_candidates(folder):
+    """Alte Browsersätze ohne Blindfolge verwenden die Reihenfolge der CSV."""
+    from hpg_core.hearing_ratings import _clip, _metadata, _rows, load_session
+    root = _metadata(folder)
+    features = lies_csv(folder / "merkmale.csv")
+    if (folder / "reihenfolge.json").exists():
+        if load_session(folder)["mode"] not in ("kandidaten", "dreinoten"):
+            raise ValueError("Kandidatenzuordnung während der Prüfung geändert")
+        return features, _read_order(folder)
+
+    # Der native Loader verlangt eine Blindfolge. Ohne sie bleiben dieselben
+    # Anforderungen an eindeutige Paar-IDs, Merkmale und sichere WAV-Pfade.
+    mode, _, rows, _ = _rows(root)
+    schema = bewertungsschema(root / "merkmale.csv")
+    if (mode not in ("kandidaten", "dreinoten") or len(set(schema)) != len(schema)
+            or not {"pair_id", "clip_id", "clip"} <= set(schema)):
+        raise ValueError("Kandidatenschema ungültig")
+    remaining = {r["clip_id"]: r["pair_id"] for r in rows}
+    for feature in features:
+        cid = feature.get("clip_id")
+        if (None in feature or None in feature.values() or cid not in remaining
+                or feature["pair_id"] != remaining.pop(cid)
+                or feature["clip"] != f"clips/{cid}.wav"):
+            raise ValueError("Merkmale passen nicht zur Bewertung")
+        _clip(root, feature["clip"])
+    if remaining:
+        raise ValueError("Merkmale fehlen")
+    return features, {}
 
 
 class HoertestHandler(BaseHTTPRequestHandler):
@@ -1253,10 +1382,26 @@ class HoertestHandler(BaseHTTPRequestHandler):
     /note, /bester (POST). Alles andere ist 404."""
 
     ordner: Path = Path(".")
-    track_infos: dict = {}
+    track_infos: dict | None = {}
+    track_cache: str | None = None
+    _track_lock = threading.Lock()
+
+    @classmethod
+    def _track_infos(cls) -> dict:
+        # Die Startprüfung benötigt keine Bibliotheksdaten. Erst /daten lädt sie.
+        with cls._track_lock:
+            if cls.track_infos is None:
+                cls.track_infos = lade_track_infos(cls.track_cache)
+            return cls.track_infos
+
     reihenfolge: dict = {}
     dramaturgie_manifest: dict | None = None
     launch_token: str | None = None
+    # main() erstellt für jeden Start eine eigene Handlerklasse. Direkt
+    # eingebettete Handler behalten den bisherigen Python-Transportvertrag.
+    session_id: str | None = None
+    session_binding: tuple | None = None
+    candidate_features: list[dict] | None = None
 
     server_version = "HPG-Hoertest"
 
@@ -1267,12 +1412,21 @@ class HoertestHandler(BaseHTTPRequestHandler):
     # --- Hilfen ---------------------------------------------------------
     def _sende(self, status: int, typ: str, koerper: bytes) -> None:
         self.send_response(status)
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", typ)
         self.send_header("Content-Length", str(len(koerper)))
         if self.launch_token is not None:
             self.send_header("X-HPG-Launch-Token", self.launch_token)
         self.end_headers()
         self.wfile.write(koerper)
+
+    def _page(self, template):
+        page = template.replace("__SESSION__", self.session_id or "")
+        self._sende(200, "text/html; charset=utf-8", page.encode("utf-8"))
+
+    def _expired(self):
+        self._sende(409, "text/plain; charset=utf-8",
+                    b"Hoertest gewechselt. Seite neu laden.")
 
     def _bewertung_pfad(self) -> Path:
         return self.ordner / "bewertung.csv"
@@ -1311,13 +1465,15 @@ class HoertestHandler(BaseHTTPRequestHandler):
 
     # --- Routen ---------------------------------------------------------
     def do_GET(self) -> None:  # noqa: N802 - Name der Basisklasse
-        pfad = self.path.split("?", 1)[0]
+        pfad, _, query = self.path.partition("?")
+        if (self.session_id is not None
+                and (pfad in ("/daten", "/daten-dramaturgie") or pfad.startswith("/clips/"))
+                and query != "session=" + self.session_id):
+            self._expired()
+            return
         if pfad in ("/", "/index.html"):
             if self._dramaturgiemodus():
-                self._sende(
-                    200, "text/html; charset=utf-8",
-                    SEITE_DRAMATURGIE.encode("utf-8"),
-                )
+                self._page(SEITE_DRAMATURGIE)
                 return
             try:
                 bewertung = lies_csv(self._bewertung_pfad())
@@ -1344,7 +1500,7 @@ class HoertestHandler(BaseHTTPRequestHandler):
                     "<b>Bild auf/ab</b> wechselt das Paar. Alles wird sofort gespeichert."
                 )
             seite = seite.replace("__ANLEITUNG__", anleitung)
-            self._sende(200, "text/html; charset=utf-8", seite.encode("utf-8"))
+            self._page(seite)
             return
         if pfad == "/reihenfolge":
             koerper = json.dumps(self.reihenfolge).encode("utf-8")
@@ -1370,16 +1526,23 @@ class HoertestHandler(BaseHTTPRequestHandler):
         if pfad == "/daten":
             try:
                 bewertung = lies_csv(self._bewertung_pfad())
-                merkmale = lies_csv(self.ordner / "merkmale.csv")
+                if (self.session_binding is not None
+                        and _session_binding(self.ordner, bewertung) != self.session_binding):
+                    self._expired()
+                    return
+                if self.candidate_features is not None:
+                    merkmale = self.candidate_features
+                else:
+                    merkmale = lies_csv(self.ordner / "merkmale.csv")
                 if ist_kandidatensatz(bewertung):
                     uebersicht = lade_uebersicht_kandidaten(
-                        merkmale, bewertung, self.reihenfolge, self.track_infos,
+                        merkmale, bewertung, self.reihenfolge, self._track_infos(),
                     )
                 else:
                     uebersicht = lade_uebersicht(
-                        merkmale, bewertung, self.track_infos,
+                        merkmale, bewertung, self._track_infos(),
                     )
-            except (OSError, csv.Error):
+            except (OSError, csv.Error, ValueError, KeyError):
                 self._sende(500, "text/plain; charset=utf-8", b"CSV-Lesen fehlgeschlagen")
                 return
             koerper = json.dumps(uebersicht, ensure_ascii=False).encode("utf-8")
@@ -1387,9 +1550,16 @@ class HoertestHandler(BaseHTTPRequestHandler):
             return
         if pfad == "/daten-dramaturgie" and self._dramaturgiemodus():
             try:
+                if (self.session_binding is not None and
+                        _session_binding(self.ordner, lies_csv(self._bewertung_pfad())) != self.session_binding):
+                    self._expired()
+                    return
                 manifest = validiere_dramaturgie_satz(
                     self.ordner, pruefe_dateien=False
                 )
+                if self.session_binding is not None and manifest != self.dramaturgie_manifest:
+                    self._expired()
+                    return
                 uebersicht = lade_dramaturgie_daten(self.ordner, manifest)
             except (OSError, csv.Error, ValueError):
                 self._sende(500, "text/plain; charset=utf-8", b"Dramaturgie-Satz ungueltig")
@@ -1511,14 +1681,27 @@ class HoertestHandler(BaseHTTPRequestHandler):
         if pfad not in ("/note", "/bester", "/transition-note", "/dramaturgie-note"):
             self._sende(404, "text/plain; charset=utf-8", b"nicht gefunden")
             return
+        if self.session_id is not None and self.headers.get("X-HPG-Session") != self.session_id:
+            self._expired()
+            return
         daten = self._lies_json()
         if daten is None:
             return
         from hpg_core.hearing_ratings import RatingError, save_rating
         try:
-            save_rating(self.ordner, pfad, daten)
+            with CSV_SCHREIB_LOCK:
+                if self.session_binding is not None:
+                    CSV_SCHREIB_LOCK.bind(self.ordner)
+                    rows = lies_csv(self._bewertung_pfad())
+                    if _session_binding(self.ordner, rows) != self.session_binding:
+                        self._expired()
+                        return
+                save_rating(self.ordner, pfad, daten)
         except RatingError as exc:
             self._sende(exc.status, "text/plain; charset=utf-8", str(exc).encode("utf-8"))
+            return
+        except TimeoutError:
+            self._sende(503, "text/plain; charset=utf-8", b"Bewertung belegt. Bitte erneut speichern.")
             return
         except (OSError, csv.Error, UnicodeError):
             self._sende(500, "text/plain; charset=utf-8", b"Speichern oder CSV-Lesen fehlgeschlagen")
@@ -1553,42 +1736,43 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     ordner = Path(args.dir)
-    HoertestHandler.launch_token = args.launch_token
+
+    class SessionHandler(HoertestHandler):
+        launch_token = args.launch_token
+        session_id = secrets.token_hex(24)
+
+    if (ordner / "hearing_source_manifest.json").exists():
+        print("Quellsätze bitte direkt in der App öffnen.")
+        return 2
     if not (ordner / "bewertung.csv").exists():
         print(f"Keine bewertung.csv in {ordner} — erst `prepare` laufen lassen.")
         return 2
 
+    try:
+        SessionHandler.session_binding = _session_binding(ordner, lies_csv(ordner / "bewertung.csv"))
+        if SessionHandler.session_binding is None:
+            raise ValueError("Quellsätze bitte direkt in der App öffnen.")
+    except (OSError, csv.Error, ValueError) as exc:
+        print(f"Bewertungszuordnung nicht lesbar: {exc}")
+        return 2
     dramaturgie = (ordner / DRAMATURGIE_MANIFEST_NAME).is_file()
     if dramaturgie:
         try:
-            HoertestHandler.dramaturgie_manifest = validiere_dramaturgie_satz(
+            SessionHandler.dramaturgie_manifest = validiere_dramaturgie_satz(
                 ordner, pruefe_dateien=True
             )
         except (OSError, csv.Error, ValueError) as exc:
             print(f"Dramaturgie-Satz ist ungueltig: {exc}")
             return 2
     else:
-        HoertestHandler.dramaturgie_manifest = None
+        SessionHandler.dramaturgie_manifest = None
 
-    HoertestHandler.ordner = ordner
-    HoertestHandler.track_infos = {} if dramaturgie else lade_track_infos(args.cache)
-    reihenfolge_pfad = ordner / "reihenfolge.json"
-    from hpg_core.hearing_ratings import _unique_json_object
+    SessionHandler.ordner = ordner
+    SessionHandler.track_cache = args.cache
+    SessionHandler.track_infos = {} if dramaturgie else None
     try:
-        HoertestHandler.reihenfolge = (
-            json.loads(
-                reihenfolge_pfad.read_text(encoding="utf-8"),
-                object_pairs_hook=_unique_json_object,
-            )
-            if reihenfolge_pfad.is_file() else {}
-        )
-    except (OSError, UnicodeError, ValueError) as exc:
-        print(f"reihenfolge.json ist nicht lesbar: {exc}")
-        return 2
-    try:
-        lies_csv(ordner / "bewertung.csv")
         schema = bewertungsschema(ordner / "bewertung.csv")
-    except (OSError, csv.Error) as exc:
+    except (OSError, csv.Error, UnicodeError) as exc:
         print(f"bewertung.csv ist nicht lesbar: {exc}")
         return 2
     erlaubte_schemata = {
@@ -1599,14 +1783,21 @@ def main(argv=None) -> int:
     if schema not in erlaubte_schemata:
         print(f"bewertung.csv hat ein unbekanntes Schema: {schema}")
         return 2
-    if schema in {BEWERTUNG_KANDIDATEN_SPALTEN, BEWERTUNG_KANDIDATEN_CLUSTER_SPALTEN,
-                  BEWERTUNG_DREINOTEN_SPALTEN, BEWERTUNG_DREINOTEN_CLUSTER_SPALTEN}:
-        if dramaturgie:
-            print("Dramaturgiemodus erkannt: Playlist-Sequenznoten + getrennte Uebergangsnoten.")
-        else:
-            print("Kandidatenmodus erkannt (Spalte clip_id): Seite je Paar, Note + bester.")
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), HoertestHandler)
+        if not dramaturgie and "clip_id" in schema:
+            SessionHandler.candidate_features, SessionHandler.reihenfolge = _validated_candidates(ordner)
+            print("Kandidatenmodus erkannt (Spalte clip_id): Seite je Paar, Note + bester.")
+        else:
+            SessionHandler.reihenfolge = _read_order(ordner)
+            if dramaturgie:
+                print("Dramaturgiemodus erkannt: Playlist-Sequenznoten + getrennte Uebergangsnoten.")
+        if _session_binding(ordner, lies_csv(ordner / "bewertung.csv")) != SessionHandler.session_binding:
+            raise ValueError("Zuordnung während der Prüfung geändert")
+    except (OSError, csv.Error, ValueError) as exc:
+        print(f"Bewertungszuordnung oder reihenfolge.json ungültig: {exc}")
+        return 2
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), SessionHandler)
     except OSError as exc:
         print(f"Server konnte nicht gestartet werden: {exc}")
         return 2

@@ -229,7 +229,7 @@ def _sort_key(path: Path) -> tuple[int, str]:
 
 
 def discover_sets(root: Path, cancelcheck: Callable[[], None] | None = None) -> tuple[SetSummary, ...]:
-    """Nur ausgewaehlte Wurzel und direkte Kinder; keine automatische Laufwerkssuche.
+    """Direkte Kinder sowie die verwaltete Struktur hearing_sets/<UUID>/set.
 
     Ungueltige Wurzeln werfen ValueError/OSError. Fehlerhafte/unsichere Kinder
     bleiben als Fehlerzeilen sichtbar. ``cancelcheck()`` darf InterruptedError
@@ -246,6 +246,13 @@ def discover_sets(root: Path, cancelcheck: Callable[[], None] | None = None) -> 
     selected = selected.resolve(strict=True)
     if not selected.is_dir():
         raise ValueError("Selected root is not a directory")
+    from .hearing_managed import managed_root
+    from uuid import UUID
+
+    try:
+        managed = selected == managed_root()
+    except (OSError, ValueError):
+        managed = False
     result = []
     if any(_present(selected / name) for name in _MARKERS):
         checkpoint()
@@ -262,6 +269,19 @@ def discover_sets(root: Path, cancelcheck: Callable[[], None] | None = None) -> 
                 raise ValueError("Child escapes selected root")
             if any(_present(child / name) for name in _MARKERS):
                 result.append(_summary(child))
+            elif managed:
+                try:
+                    identifier = UUID(child.name)
+                except ValueError:
+                    continue
+                folder = child / "set"
+                if str(identifier) != child.name:
+                    continue
+                if _linked(folder):
+                    raise ValueError("Managed set symlink/junction rejected")
+                if (folder.is_dir() and folder.resolve(strict=True).parent == child
+                        and any(_present(folder / name) for name in _MARKERS)):
+                    result.append(_summary(folder))
         except (OSError, ValueError) as exc:
             result.append(SetSummary(child, "unbekannt", 0, 0, "error", (f"{type(exc).__name__}: {exc}",)))
     checkpoint()

@@ -1,12 +1,64 @@
 """Strategien mit explizitem Bewertungskontext, unabhängig von der Fassade."""
 from __future__ import annotations
 
+import bisect
 import math
 import heapq
 from dataclasses import dataclass
 from functools import lru_cache, wraps
 from typing import Callable, List, Optional, Tuple
+from . import models as _models
 from .models import Track, effective_bpm_diff
+
+
+def _build_bpm_index(tracks: list[Track]) -> tuple[list[float], list[int]]:
+    """Sortierter BPM-Index fuer schnelle Bereichsabfragen ohne Ordnungsverlust."""
+    pairs = sorted((float(track.bpm), idx) for idx, track in enumerate(tracks))
+    return [p[0] for p in pairs], [p[1] for p in pairs]
+
+
+def _compatible_active_indices(
+    bpm: float,
+    bpm_tolerance: float,
+    sorted_bpms: list[float],
+    sorted_orig: list[int],
+    active: list[bool],
+    excluded_idx: int = -1,
+) -> list[int]:
+    """Liefert aktive Indizes im BPM-Toleranzfenster in exakter Eingabereihenfolge."""
+    eps = 1e-9
+    lo1 = bpm - bpm_tolerance - eps
+    hi1 = bpm + bpm_tolerance + eps
+    i0 = bisect.bisect_left(sorted_bpms, lo1)
+    i1 = bisect.bisect_right(sorted_bpms, hi1)
+    if not _models.BPM_HALF_DOUBLE_ENABLED:
+        matched = [
+            sorted_orig[k] for k in range(i0, i1)
+            if active[sorted_orig[k]] and sorted_orig[k] != excluded_idx
+        ]
+        matched.sort()
+        return matched
+
+    lo2 = (bpm - bpm_tolerance) * 0.5 - eps
+    hi2 = (bpm + bpm_tolerance) * 0.5 + eps
+    lo3 = (bpm - bpm_tolerance) * 2.0 - eps
+    hi3 = (bpm + bpm_tolerance) * 2.0 + eps
+    seen: set[int] = set()
+    for lo, hi in ((lo1, hi1), (lo2, hi2), (lo3, hi3)):
+        a = bisect.bisect_left(sorted_bpms, lo)
+        b = bisect.bisect_right(sorted_bpms, hi)
+        for k in range(a, b):
+            orig = sorted_orig[k]
+            if active[orig] and orig != excluded_idx:
+                seen.add(orig)
+    return sorted(seen)
+
+
+def _effective_energy_context(options: dict) -> dict:
+    """Nur Context Flow hat ein festes Ziel. Die Bedienwerte bleiben unveraendert."""
+    if options.get("target_energy") is not None and options.get("energy_direction") != "Auto":
+        return dict(options, energy_direction="Auto")
+    return options
 
 
 def _report_order(order, options):
@@ -126,91 +178,130 @@ class PlaylistStrategies:
         compat_kwargs = kwargs.copy()
         compat_kwargs["compat_cache"] = compat_cache
 
-        def _lookahead_score(
-            current: Track, remaining: List[Track], depth: int = 2
-        ) -> Tuple[Track, float]:
-            """Look ahead to find the best path with given depth."""
-            if not remaining or depth <= 0:
+        use_bpm_index = (
+            math.isfinite(float(bpm_tolerance))
+            and float(bpm_tolerance) >= 0.0
+            and all(math.isfinite(float(t.bpm)) for t in tracks)
+        )
+        sorted_bpms, sorted_orig = _build_bpm_index(tracks) if use_bpm_index else ([], [])
+        active = [True] * len(tracks)
+        track_to_indices: dict[int, list[int]] = {}
+        for idx, track in enumerate(tracks):
+            track_to_indices.setdefault(id(track), []).append(idx)
+
+        def _obj_cached(src: Track, dst: Track) -> float:
+            cache_key = (self.services._track_cache_key(src), self.services._track_cache_key(dst))
+            cached = compat_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            val = self.services.calculate_transition_objective(
+                src, dst, bpm_tolerance, **kwargs
+            )
+            compat_cache[cache_key] = val
+            return val
+
+        def _best_future_score(candidate: Track, cand_idx: int) -> float:
+            """Leaf of depth-2 lookahead without allocating next_remaining."""
+            best_future = -1.0
+            if use_bpm_index:
+                cand_indices = _compatible_active_indices(
+                    float(candidate.bpm), float(bpm_tolerance),
+                    sorted_bpms, sorted_orig, active, excluded_idx=cand_idx,
+                )
+                for other_idx in cand_indices:
+                    self.services._check_cancel(cancel_check)
+                    other = tracks[other_idx]
+                    if other is candidate:
+                        continue
+                    sc = _obj_cached(candidate, other)
+                    if sc == 0:
+                        continue
+                    if sc > best_future:
+                        best_future = sc
+            else:
+                for other_idx, other in enumerate(tracks):
+                    if not active[other_idx] or other is candidate:
+                        continue
+                    self.services._check_cancel(cancel_check)
+                    sc = _obj_cached(candidate, other)
+                    if sc == 0:
+                        continue
+                    if sc > best_future:
+                        best_future = sc
+            return best_future
+
+        def _lookahead_best(current: Track, remaining_count: int) -> Tuple[Optional[int], float]:
+            """Depth-2 lookahead with BPM index and zero list allocations."""
+            if remaining_count <= 0:
                 return None, 0.0
 
-            # H6-Fix: Immediate-Scores zuerst berechnen, Rekursion nur fuer die
-            # Top-K Kandidaten — reduziert O(n^3) auf O(n^2 * K) bei grossen Listen
             scored = []
-            for candidate in remaining:
-                self.services._check_cancel(cancel_check)
-                cache_key = (self.services._track_cache_key(current), self.services._track_cache_key(candidate))
-                if cache_key in compat_cache:
-                    immediate_score = compat_cache[cache_key]
-                else:
-                    immediate_score = self.services.calculate_transition_objective(
-                        current, candidate, bpm_tolerance, **kwargs
-                    )
-                    compat_cache[cache_key] = immediate_score
+            if use_bpm_index:
+                cand_indices = _compatible_active_indices(
+                    float(current.bpm), float(bpm_tolerance),
+                    sorted_bpms, sorted_orig, active,
+                )
+            else:
+                cand_indices = [idx for idx in range(len(tracks)) if active[idx]]
 
-                if immediate_score == 0:  # Skip incompatible tracks
+            for cand_idx in cand_indices:
+                self.services._check_cancel(cancel_check)
+                candidate = tracks[cand_idx]
+                immediate_score = _obj_cached(current, candidate)
+                if immediate_score == 0:
                     continue
-                scored.append((immediate_score, candidate))
+                scored.append((immediate_score, cand_idx))
 
             if not scored:
                 return None, -1
 
-            scored = heapq.nlargest(
+            top_scored = heapq.nlargest(
                 self.services.LOOKAHEAD_TOP_K,
                 scored,
                 key=lambda item: item[0],
             )
 
-            best_candidate = None
+            best_idx = None
             best_total_score = -1
-            for immediate_score, candidate in scored[:self.services.LOOKAHEAD_TOP_K]:
+            for immediate_score, cand_idx in top_scored[:self.services.LOOKAHEAD_TOP_K]:
                 self.services._check_cancel(cancel_check)
+                candidate = tracks[cand_idx]
                 future_score = 0.0
-                if depth > 1 and len(remaining) > 1:
-                    next_remaining = [t for t in remaining if t is not candidate]
-                    _, future_score = _lookahead_score(candidate, next_remaining, depth - 1)
-
-                # Konstante statt Literal: derselbe Wert stand hier doppelt, ein
-                # Aendern von LOOKAHEAD_FUTURE_WEIGHT haette nur die andere
-                # Fundstelle erwischt und die Gewichtung still auseinanderlaufen
-                # lassen. Sofort-Score wiegt schwerer als die Vorausschau.
+                if remaining_count > 1:
+                    future_score = _best_future_score(candidate, cand_idx)
                 total_score = immediate_score + self.services.LOOKAHEAD_FUTURE_WEIGHT * future_score
                 if total_score > best_total_score:
                     best_total_score = total_score
-                    best_candidate = candidate
+                    best_idx = cand_idx
 
-            return best_candidate, best_total_score
+            return best_idx, best_total_score
 
-        unprocessed = list(tracks)
         # Start with a track that has good overall connectivity
         start_track = self.services._find_best_starting_track(tracks, bpm_tolerance, **compat_kwargs)
+        start_idx = track_to_indices[id(start_track)].pop(0)
+        active[start_idx] = False
+        remaining_count = len(tracks) - 1
         final_playlist = [start_track]
         _report_order(final_playlist, kwargs)
-        self.services._remove_track(unprocessed, start_track)
 
         current_track = start_track
-        while unprocessed:
+        while remaining_count > 0:
             self.services._check_cancel(cancel_check)
-            best_next, score = _lookahead_score(
-                current_track, unprocessed, depth=2
-            )  # Optimized: depth=2 (was 3)
+            best_idx, score = _lookahead_best(current_track, remaining_count)
 
-            if best_next and score > 0:
-                final_playlist.append(best_next)
-                self.services._remove_track(unprocessed, best_next)
-                current_track = best_next
+            if best_idx is not None and score > 0:
+                chosen_idx = best_idx
             else:
-                # Fallback (Strategien-Merge 2026-07-17, portiert aus der frueheren
-                # Plain-Variante): kein harmonisch kompatibler Kandidat mehr —
-                # waehle den Track mit der kleinsten EFFEKTIVEN BPM-Differenz
-                # (Half/Double-Time-bewusst) statt roher Kompatibilitaets-Maxima
-                fallback = min(
-                    unprocessed,
-                    key=lambda t: effective_bpm_diff(current_track.bpm, t.bpm)[0],
+                chosen_idx = min(
+                    (idx for idx in range(len(tracks)) if active[idx]),
+                    key=lambda idx: effective_bpm_diff(current_track.bpm, tracks[idx].bpm)[0],
                 )
-                final_playlist.append(fallback)
-                self.services._remove_track(unprocessed, fallback)
-                current_track = fallback
 
+            active[chosen_idx] = False
+            remaining_count -= 1
+            chosen = tracks[chosen_idx]
+            final_playlist.append(chosen)
+            current_track = chosen
             _report_order(final_playlist, kwargs)
 
         return final_playlist
@@ -248,53 +339,110 @@ class PlaylistStrategies:
                 _report_order(result, kwargs)
                 continue
 
+            # Gerichtete Paarwerte genau einmal je eindeutigem Track in der
+            # BPM-Gruppe berechnen und beste verbleibende Nachfolger per
+            # monotonem Zeiger fortschreiben (O(m^2) statt O(m^3)).
+            unique_tracks: list[Track] = []
+            id_to_idx: dict[int, int] = {}
+            rem_count: list[int] = []
+            for track in group:
+                tid = id(track)
+                idx = id_to_idx.get(tid)
+                if idx is None:
+                    idx = len(unique_tracks)
+                    id_to_idx[tid] = idx
+                    unique_tracks.append(track)
+                    rem_count.append(1)
+                else:
+                    rem_count[idx] += 1
+
+            u = len(unique_tracks)
+            obj_matrix: list[list[float]] = [[0.0] * u for _ in range(u)]
+            ranked_out: list[list[tuple[float, int]]] = [[] for _ in range(u)]
+            for i in range(u):
+                self.services._check_cancel(cancel_check)
+                src = unique_tracks[i]
+                row = obj_matrix[i]
+                out_list: list[tuple[float, int]] = []
+                for j in range(u):
+                    if i == j:
+                        continue
+                    self.services._check_cancel(cancel_check)
+                    score = self.services.calculate_transition_objective(
+                        src, unique_tracks[j], bpm_tolerance, **kwargs
+                    )
+                    row[j] = score
+                    out_list.append((score, j))
+                out_list.sort(key=lambda item: item[0], reverse=True)
+                ranked_out[i] = out_list
+
+            best_ptr = [0] * u
+
             remaining = list(group)
             if result:
                 current = result[-1]
+                cur_idx: Optional[int] = id_to_idx.get(id(current))
             else:
                 current = max(
                     remaining,
                     key=lambda candidate: sum(
-                        self.services.calculate_transition_objective(
-                            candidate, other, bpm_tolerance, **kwargs
-                        )
-                        for other in remaining
-                        if other is not candidate
+                        obj_matrix[id_to_idx[id(candidate)]][j] * rem_count[j]
+                        for j in range(u)
+                        if j != id_to_idx[id(candidate)]
                     ),
                 )
                 result.append(current)
                 _report_order(result, kwargs)
                 self.services._remove_track(remaining, current)
+                cur_idx = id_to_idx[id(current)]
+                rem_count[cur_idx] -= 1
+
+            self_obj_cache: dict[int, float] = {}
 
             while remaining:
                 self.services._check_cancel(cancel_check)
-                def _tie_break_score(candidate: Track) -> float:
-                    immediate = self.services.calculate_transition_objective(
-                        current, candidate, bpm_tolerance, **kwargs
-                    )
-                    # AUDIT-FIX 2026-08-14: Guard (len(remaining) > 1) passte nicht
-                    # zum Filter (other is not candidate). Steht DASSELBE Track-
-                    # Objekt mehrfach in der BPM-Gruppe (Nutzer laedt eine Datei
-                    # doppelt), filtert der Generator alle Kopien heraus und max()
-                    # lief auf einer leeren Sequenz -> ValueError mitten in
-                    # Warm-Up/Cool-Down. default=0.0 ist bei nicht-leerer Sequenz
-                    # verhaltensgleich.
-                    future = max(
-                        (
-                            self.services.calculate_transition_objective(
-                                candidate, other, bpm_tolerance, **kwargs
+                if cur_idx is None:
+                    imm_by_idx = {}
+                    for idx in range(u):
+                        if rem_count[idx] > 0:
+                            imm_by_idx[idx] = self.services.calculate_transition_objective(
+                                current, unique_tracks[idx], bpm_tolerance, **kwargs
                             )
-                            for other in remaining
-                            if other is not candidate
-                        ),
-                        default=0.0,
-                    )
-                    return immediate + self.services.LOOKAHEAD_FUTURE_WEIGHT * future
+                else:
+                    imm_row = obj_matrix[cur_idx]
+
+                future_by_idx: dict[int, float] = {}
+                for idx in range(u):
+                    if rem_count[idx] <= 0:
+                        continue
+                    ptr = best_ptr[idx]
+                    out_list = ranked_out[idx]
+                    n_out = len(out_list)
+                    while ptr < n_out and rem_count[out_list[ptr][1]] == 0:
+                        ptr += 1
+                    best_ptr[idx] = ptr
+                    future_by_idx[idx] = out_list[ptr][0] if ptr < n_out else 0.0
+
+                def _tie_break_score(candidate: Track) -> float:
+                    c_idx = id_to_idx[id(candidate)]
+                    if cur_idx is None:
+                        immediate = imm_by_idx[c_idx]
+                    elif c_idx == cur_idx:
+                        if c_idx not in self_obj_cache:
+                            self_obj_cache[c_idx] = self.services.calculate_transition_objective(
+                                current, candidate, bpm_tolerance, **kwargs
+                            )
+                        immediate = self_obj_cache[c_idx]
+                    else:
+                        immediate = imm_row[c_idx]
+                    return immediate + self.services.LOOKAHEAD_FUTURE_WEIGHT * future_by_idx[c_idx]
 
                 next_track = max(remaining, key=_tie_break_score)
                 result.append(next_track)
                 _report_order(result, kwargs)
                 self.services._remove_track(remaining, next_track)
+                cur_idx = id_to_idx[id(next_track)]
+                rem_count[cur_idx] -= 1
                 current = next_track
 
         return result
@@ -439,7 +587,8 @@ class PlaylistStrategies:
 
             if position < len(ordered_tracks):
                 ordered_tracks[position] = track
-                _report_order([item for item in ordered_tracks if item is not None], kwargs)
+                if kwargs.get("order_progress") is not None:
+                    _report_order([item for item in ordered_tracks if item is not None], kwargs)
 
         # Apply harmonic smoothing pass
         result = [track for track in ordered_tracks if track is not None]
@@ -666,6 +815,7 @@ class PlaylistStrategies:
         if not tracks:
             return []
 
+        kwargs = _effective_energy_context(kwargs)
         raw_energy_dir = str(kwargs.get("energy_direction", "Auto"))
         energy_dir = {
             "auto": "Auto",
@@ -726,21 +876,30 @@ class PlaylistStrategies:
 
             return self.services._small_pool_order(tracks, small_score, cancel_check)
 
-        unprocessed = list(tracks)
+        use_bpm_index = (
+            math.isfinite(float(bpm_tolerance))
+            and float(bpm_tolerance) >= 0.0
+            and all(math.isfinite(float(t.bpm)) for t in tracks)
+        )
+        sorted_bpms, sorted_orig = _build_bpm_index(tracks) if use_bpm_index else ([], [])
+        active = [True] * len(tracks)
         total = len(tracks)
         # Start-Track passend zur Richtung: Build Up/Auto = ruhigster Track,
         # Cool Down = energiereichster, Maintain = naechster am Durchschnitt
-        if energy_dir == "Cool Down":
-            start = max(unprocessed, key=lambda t: t.energy)
+        if configured_target is not None:
+            start_idx = min(range(total), key=lambda idx: abs(tracks[idx].energy - configured_target))
+        elif energy_dir == "Cool Down":
+            start_idx = max(range(total), key=lambda idx: tracks[idx].energy)
         elif energy_dir == "Maintain":
-            start = min(unprocessed, key=lambda t: abs(t.energy - pool_avg_energy))
+            start_idx = min(range(total), key=lambda idx: abs(tracks[idx].energy - pool_avg_energy))
         else:
-            start = min(unprocessed, key=lambda t: t.energy)
-        final_playlist = [start]
+            start_idx = min(range(total), key=lambda idx: tracks[idx].energy)
+        active[start_idx] = False
+        remaining_count = total - 1
+        final_playlist = [tracks[start_idx]]
         _report_order(final_playlist, kwargs)
-        self.services._remove_track(unprocessed, start)
 
-        while unprocessed:
+        while remaining_count > 0:
             self.services._check_cancel(cancel_check)
             current = final_playlist[-1]
             target_energy = _target_energy(len(final_playlist), total)
@@ -759,10 +918,19 @@ class PlaylistStrategies:
                 else:
                     break
 
-            best_next = None
+            best_idx = None
             highest_score = -999999.0
-            for candidate in unprocessed:
+            if use_bpm_index:
+                cand_indices = _compatible_active_indices(
+                    float(current.bpm), float(bpm_tolerance),
+                    sorted_bpms, sorted_orig, active,
+                )
+            else:
+                cand_indices = [idx for idx in range(total) if active[idx]]
+
+            for cand_idx in cand_indices:
                 self.services._check_cancel(cancel_check)
+                candidate = tracks[cand_idx]
                 # Lokale Uebergangsguete als Basis. genre_weight=0 deaktiviert nur
                 # die zusaetzlichen Context-Boni, nicht den lokalen Genre-Teilwert.
                 base = self.services.calculate_transition_objective(
@@ -805,15 +973,16 @@ class PlaylistStrategies:
 
                 if score > highest_score:
                     highest_score = score
-                    best_next = candidate
+                    best_idx = cand_idx
 
-            if best_next is None:
-                best_next = min(
-                    unprocessed,
-                    key=lambda t: effective_bpm_diff(current.bpm, t.bpm)[0],
+            if best_idx is None:
+                best_idx = min(
+                    (idx for idx in range(total) if active[idx]),
+                    key=lambda idx: effective_bpm_diff(current.bpm, tracks[idx].bpm)[0],
                 )
-            final_playlist.append(best_next)
+            active[best_idx] = False
+            remaining_count -= 1
+            final_playlist.append(tracks[best_idx])
             _report_order(final_playlist, kwargs)
-            self.services._remove_track(unprocessed, best_next)
 
         return final_playlist

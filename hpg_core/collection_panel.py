@@ -136,7 +136,6 @@ class CollectionDialog(QDialog):
             return
         for item in self.roots_list.selectedItems():
             self.roots_list.takeItem(self.roots_list.row(item))
-        self._invalidate_mapping()
 
     def _mapping_ready(self):
         roots = {os.path.normcase(self.roots_list.item(i).text()) for i in range(self.roots_list.count())}

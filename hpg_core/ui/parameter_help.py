@@ -1,5 +1,7 @@
 """Parameter explanations from the accepted GUI design."""
 
+from ..config import PARALLEL_ADAPTIVE_MAX_WORKERS, PARALLEL_AUTO_MAX_WORKERS
+
 HELP: dict[str, tuple[str, str, str, str]] = {
     "bpm_tolerance": (
         "Wie weit das Tempo zweier Nachbartitel auseinander liegen darf.",
@@ -21,7 +23,9 @@ HELP: dict[str, tuple[str, str, str, str]] = {
     ),
     "analysis_workers": (
         "Wie viele Titel gleichzeitig analysiert werden.",
-        "Automatisch nimmt höchstens 4. Mehr ist schneller, braucht aber mehr Arbeitsspeicher.",
+        f"Die Automatik startet mit bis zu {PARALLEL_AUTO_MAX_WORKERS} Prozessen. "
+        f"Sie kann die Zahl ab 20 Dateien je nach CPU und freiem Arbeitsspeicher "
+        f"auf bis zu {PARALLEL_ADAPTIVE_MAX_WORKERS} erhöhen.",
         "Hochstellen bei großen Sammlungen, wenn der PC sonst nichts zu tun hat.",
         "",
     ),

@@ -35,15 +35,30 @@ CANONICAL_GENRES: tuple[str, ...] = (
 )
 
 
+# Nur eindeutige ID3-Tags korrigieren, keine mehrdeutigen Kombinationen.
+PROGRESSIVE_PSY_TAGS = (
+    "progressive psytrance", "progressive psy-trance", "progressive psy trance",
+)
+
+
 def resolve_track_genre(track: object) -> str:
-    """Wirksames Track-Genre: Klassifikation vor ID3, sonst Unknown."""
-    for attribute in ("detected_genre", "genre"):
-        value = getattr(track, attribute, "") or ""
-        if not isinstance(value, str):
-            continue
-        value = value.strip()
-        if value and value.casefold() != "unknown":
-            return value
+    """Wirksames Track-Genre, ohne gespeicherte Analysen zu verändern."""
+    detected = getattr(track, "detected_genre", "")
+    detected = detected.strip() if isinstance(detected, str) else ""
+    classified = detected and detected.casefold() != "unknown"
+    # Ältere ID3-Treffer bevorzugten das längere Teilwort „progressive“.
+    if classified and not (
+        detected == "Progressive" and getattr(track, "genre_source", "") == "id3_tag"
+    ):
+        return detected
+    raw = getattr(track, "genre", "")
+    raw = raw.strip() if isinstance(raw, str) else ""
+    if raw.lower() in PROGRESSIVE_PSY_TAGS:
+        return "Psytrance"
+    if classified:
+        return detected
+    if raw and raw.casefold() != "unknown":
+        return raw
     return "Unknown"
 
 
@@ -205,6 +220,7 @@ GENRE_PROFILES: dict[str, GenreProfile] = {
 # Mapping of common ID3 genre tag strings to our target genres
 ID3_GENRE_MAP: dict[str, str] = {
     # Psytrance variants
+    **dict.fromkeys(PROGRESSIVE_PSY_TAGS, "Psytrance"),
     "psytrance": "Psytrance",
     "psy trance": "Psytrance",
     "psy-trance": "Psytrance",

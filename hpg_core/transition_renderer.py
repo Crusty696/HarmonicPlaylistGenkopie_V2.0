@@ -519,7 +519,8 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str, *, diagno
         local_proof["b"]["nominal_lead_frames"] = b_lead_frames
     harmony_windows = []
     # Bei harten Schnitten erklingen die Decks nur 3 ms zusammen.
-    if spec.strict_beat_sync and spec.transition_type not in {"cold_cut", "halftime_switch"}:
+    hard_cut = spec.transition_type in {"cold_cut", "halftime_switch"}
+    if spec.strict_beat_sync and not hard_cut:
         harmony_windows = measure_blend_harmony(seg_a[pre_frames:pre_frames + cf_frames], seg_b, sr, spec.bpm_a, cf_frames)
         if diagnostics is not None:
             diagnostics["local_blend_harmony"] = harmony_windows
@@ -659,7 +660,7 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str, *, diagno
             and source_b_before is not None and source_b_before == b_after
             else "unconfirmed")
     if local_proof is not None:
-        local_proof["technical_audio_gate_passed"] = bool(phase_evidence and harmony_windows)
+        local_proof["technical_audio_gate_passed"] = bool(phase_evidence and (harmony_windows or hard_cut))
         diagnostics["local_proof"] = local_proof
     return output_path
 

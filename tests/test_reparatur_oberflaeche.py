@@ -155,9 +155,11 @@ def test_resort_and_filters_know_the_replacement_from_the_cache(window, repair, 
     window._finish_run(main.RunState.SUCCESS, "Testende")
     window.playlist_worker = None
 
-    # Auch eine weitere Reparatur sucht im neuen Bestand.
-    library = repair.apply(None, "insert", 0).call_args.args[3]
-    assert _names(library) == "ABF"
+    # Geladene Sets beziehen Ersatz aus dem Cache. Die aktuelle Auswahl
+    # bleibt vom erneuten Einfügen ausgeschlossen.
+    dialog = repair.apply(None, "insert", 0)
+    assert dialog.call_args.args[3] is None
+    assert {playlist_selection.song_key(t) for t in window.playlist} <= dialog.return_value.worker.excluded
 
 
 def test_inserted_title_is_known_and_going_back_loses_nothing(window, repair):
@@ -207,9 +209,7 @@ def _finish(window, tmp_path, count, evidence):
         tracks.append(make_track(filePath=str(path), fileName=str(number), bpm=128.))
     result = make_set(*tracks)
     window._set_run_state(main.RunState.PLAYLIST)
-    # Die Generierungshistorie gehört nicht zu diesen Meldungen.
-    window._run_settings = {**(window._run_settings or {}), "preserve_playlist_membership": True}
-    worker = NS(verify_audio=True, audio_evidence=evidence, finalize_run=True, ai_failure="")
+    worker = NS(verify_audio=True, audio_evidence=evidence, finalize_run=True, ai_failure="", isRunning=lambda: False)
     window.playlist_worker = worker
     window._on_playlist_generation_done(result, worker)
     window.playlist_worker = None
@@ -245,8 +245,13 @@ def collection(window, monkeypatch, tmp_path):
 def test_three_sets_are_saved_when_technically_confirmed(collection, tmp_path):
     for length in (15, 30, 100):
         text = _finish(collection, tmp_path, length, _evidence(length - 1))
-        assert collection.run_state == main.RunState.SUCCESS, text
-        assert "icht musikalisch bestätigt" in text
+        if length < 100:
+            assert collection.run_state == main.RunState.PLAYLIST, text
+            assert collection._run_is_active()
+            assert collection._run_settings["collection_set_length"] == {15: 30, 30: 100}[length]
+        else:
+            assert collection.run_state == main.RunState.SUCCESS, text
+            assert "icht musikalisch bestätigt" in text
     lengths = [len(call.args[0]) for call in main.M3U8Exporter.export.call_args_list]
     assert lengths == [15, 30, 100]
     assert saved_set.save_result.call_count == 3

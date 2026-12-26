@@ -50,6 +50,7 @@ class ResultPublicationMixin:
             (playlist_panel.transition_preview_requested, self._open_transition_preview),
             (playlist_panel.restart_clicked, self.restart_app),
             (playlist_panel.playlist_reordered, self._on_playlist_reordered),
+            (playlist_panel.replace_requested, self._replace_marked_tracks),
             (playlist_panel.reorder_failed, self._on_playlist_reorder_failed),
             (mix_tips_panel.preview_state_changed, self._on_preview_state_changed),
             (mix_tips_panel.candidate_chosen, self._on_candidate_chosen),
@@ -84,6 +85,9 @@ class ResultPublicationMixin:
             for name, button in vars(self.analytics_panel).items():
                 if name.startswith("hearing_") and isinstance(button, QPushButton):
                     getattr(analytics_panel, name).setEnabled(button.isEnabled())
+            analytics_panel.hearing_server_button.setText(
+                self.analytics_panel.hearing_server_button.text()
+            )
             analytics_panel.hearing_status.setText(
                 self.analytics_panel.hearing_status.text()
             )
@@ -99,9 +103,19 @@ class ResultPublicationMixin:
             mix_tips_panel._generation_result = generation_result
             mix_tips_panel.set_recommendations(transition_plan, playlist)
             mix_tips_panel.setup_transition_previews(transition_plan)
-            timeline_panel.set_timeline(
-                playlist, transition_plan, scoring_context
+            # Das Peak-Ziel gehört nur zur Darstellung, nicht zur Paarbewertung.
+            timeline_context = scoring_context
+            settings = self._published_settings
+            params = settings.get("advanced_params", {})
+            mode = getattr(generation_result, "mode", None)
+            uses_peak = mode == "Peak-Time" or (
+                mode == "Context Flow" and params.get("target_energy") is None
+                and params.get("energy_direction", "Auto") == "Auto"
             )
+            if (uses_peak and mode == settings.get("strategy") and "peak_position" in params
+                    and "peak_position" not in (scoring_context or {})):
+                timeline_context = dict(scoring_context or {}, peak_position=params["peak_position"])
+            timeline_panel.set_timeline(playlist, transition_plan, timeline_context)
             analytics_panel.set_analytics(
                 quality_metrics, playlist, bpm_tolerance,
                 transition_plan, scoring_context,
@@ -110,6 +124,9 @@ class ResultPublicationMixin:
             toolbar.set_run_state(self.run_state)
             toolbar.set_generate_enabled(self.toolbar.generate_btn.isEnabled())
             toolbar.set_export_enabled(self.toolbar.export_btn.isEnabled())
+            playlist_panel.export_button.setEnabled(
+                bool(playlist) and not self._export_blocked and self.run_state not in ACTIVE_RUN_STATES
+            )
             toolbar.set_quality(quality_metrics.get("overall_score", 0))
             playlist_panel.set_reorder_locked(
                 self.run_state in ACTIVE_RUN_STATES
@@ -144,12 +161,14 @@ class ResultPublicationMixin:
         finally:
             if not any(worker.isRunning() for worker in panel._render_workers):
                 self._retired_mix_tips_panels.discard(panel)
+                self.mix_tips_panel._take_pending_preview_cleanup(panel)
                 panel.deleteLater()
 
     def _finish_retired_mix_tips_panel(self, panel):
         if panel._render_worker is not None or panel._render_workers:
             return
         self._retired_mix_tips_panels.discard(panel)
+        self.mix_tips_panel._take_pending_preview_cleanup(panel)
         panel.deleteLater()
         self._try_finish_cancelled_run()
 
@@ -165,8 +184,11 @@ class ResultPublicationMixin:
         new_panels = (new_playlist, new_mix, new_timeline, new_analytics)
         old_toolbar = self.toolbar
         current_index = self.content_stack.currentIndex()
+        old_layout = self.playlist_panel.layout()
+        library_index = old_layout.indexOf(self.library_panel)
         toolbar_swapped = False
         try:
+            new_mix.select_transition(self.mix_tips_panel.selected_transition())
             for panel in old_panels:
                 self.content_stack.removeWidget(panel)
             for index, panel in enumerate(new_panels, start=1):
@@ -177,7 +199,11 @@ class ResultPublicationMixin:
             toolbar_swapped = True
             new_toolbar.hide()
             self.content_stack.setCurrentIndex(current_index)
+            new_playlist.layout().insertWidget(0, self.library_panel)
         except Exception:
+            # Qt kann das gemeinsame Widget schon vor der Ausnahme umgehängt haben.
+            if old_layout.indexOf(self.library_panel) != library_index:
+                old_layout.insertWidget(library_index, self.library_panel)
             if toolbar_swapped or self._right_layout.indexOf(new_toolbar) >= 0:
                 self._right_layout.replaceWidget(new_toolbar, old_toolbar)
             for panel in reversed(new_panels):
@@ -203,8 +229,6 @@ class ResultPublicationMixin:
                 widget.deleteLater()
             raise
 
-        new_playlist.layout().insertWidget(0, self.library_panel)
-        new_mix.select_transition(old_panels[1].selected_transition())
         self.playlist_panel = new_playlist
         self.mix_tips_panel = new_mix
         self.timeline_panel = new_timeline
@@ -266,6 +290,19 @@ class ResultPublicationMixin:
         self._commit_uebergangs_views(
             prepared, ziel_playlist, ziel_quality, generation_result
         )
+
+    def _publish_with_settings(self, result, settings):
+        """Manuelle Folgeänderungen behalten die Parameter der veröffentlichten Liste."""
+        previous = self._published_settings
+        self._published_settings = {
+            name: settings[name] for name in ("strategy", "advanced_params", "verify_audio")
+            if settings and name in settings
+        }
+        try:
+            self._publiziere_generation_result(result)
+        except Exception:
+            self._published_settings = previous
+            raise
 
     def _publiziere_generation_result(self, result) -> None:
         """Publiziert genau einen vollstaendigen Result-Zustand atomar."""

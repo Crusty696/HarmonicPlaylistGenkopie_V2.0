@@ -271,7 +271,8 @@ def _choice_snapshot(value) -> dict:
     return result
 
 
-def _load_manifest(path: Path, cache: Path | None = None, *, text: str | None = None) -> dict:
+def _load_manifest(path: Path, cache: Path | None = None, *, text: str | None = None,
+                   require_current_build: bool = True) -> dict:
     try:
         manifest = json.loads(
             path.read_text(encoding="utf-8") if text is None else text,
@@ -291,7 +292,9 @@ def _load_manifest(path: Path, cache: Path | None = None, *, text: str | None = 
         raise AuditError("format_version ist nicht unterstuetzt")
     if version == DREINOTEN_MANIFEST_VERSION and manifest.get("rating_schema") != "three_notes_v1":
         raise AuditError("Dreinoten-Manifest kennzeichnet das Bewertungsschema nicht korrekt")
-    if manifest["app_version"] != APP_VERSION:
+    if not isinstance(manifest["app_version"], str) or not manifest["app_version"].strip():
+        raise AuditError("app_version fehlt")
+    if require_current_build and manifest["app_version"] != APP_VERSION:
         raise AuditError("app_version stimmt nicht mit dem lokalen Build")
     algorithm_build = _exact_dict(
         manifest["algorithm_build"], {"scheme", "files", "sha256"},
@@ -303,7 +306,7 @@ def _load_manifest(path: Path, cache: Path | None = None, *, text: str | None = 
     build_digest = algorithm_build.get("sha256")
     if type(build_digest) is not str or re.fullmatch(r"[0-9a-f]{64}", build_digest) is None:
         raise AuditError("algorithm_build.sha256 ist kein kanonischer SHA-256")
-    if algorithm_build != _algorithm_build_fingerprint():
+    if require_current_build and algorithm_build != _algorithm_build_fingerprint():
         raise AuditError("Algorithmus-/Build-Digest stimmt nicht mit lokalem Code")
     hearing_contract = _exact_dict(
         manifest["hearing_test_contract"],

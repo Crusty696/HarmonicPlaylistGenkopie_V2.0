@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayo
 from .media_player import release_player_source
 from .hearing_sources import strict_json_bytes
 from tools.hoertest_server import (
+    BEWERTUNG_SPALTEN,
     BEWERTUNG_DREINOTEN_CLUSTER_SPALTEN,
     BEWERTUNG_DREINOTEN_SPALTEN,
     BEWERTUNG_KANDIDATEN_CLUSTER_SPALTEN,
@@ -60,16 +61,21 @@ class HearingPreviewDialog(QDialog):
         self.previous_pair_button.clicked.connect(lambda: self._move_pair(-1))
         self.next_pair_button.clicked.connect(lambda: self._move_pair(1))
         self.play_button.clicked.connect(self._toggle_playback)
+        self.player.errorOccurred.connect(self._playback_error)
         self._show_clip()
 
     def _show_clip(self):
         release_player_source(self.player)
         path = self.pairs[self.pair_index][self.clip_index]
-        self.player.setSource(QUrl.fromLocalFile(str(path)))
         self.pair_label.setText(f"Paar {self.pair_index + 1}/{len(self.pairs)}")
         self.clip_label.setText(
             f"Variante {self.clip_index + 1}/{len(self.pairs[self.pair_index])}"
         )
+        self.player.setSource(QUrl.fromLocalFile(str(path)))
+
+    def _playback_error(self, error, message):
+        if error != QMediaPlayer.Error.NoError:
+            self.clip_label.setText(f"Wiedergabefehler: {message or error.name}")
 
     def _move_clip(self, step):
         count = len(self.pairs[self.pair_index])
@@ -105,10 +111,20 @@ def load_candidate_preview(folder):
     ratings_path = root / "bewertung.csv"
     features_path = root / "merkmale.csv"
     order_path = root / "reihenfolge.json"
-    for metadata_path in (ratings_path, features_path, order_path):
+    if ratings_path.resolve(strict=True).parent != resolved_root:
+        raise ValueError("Metadaten-Datei liegt ausserhalb des Satzes")
+    schema = bewertungsschema(ratings_path)
+    if schema == BEWERTUNG_SPALTEN:
+        from .hearing_ratings import load_session
+        from .hearing_sources import SOURCE_MANIFEST_NAME
+        if (root / SOURCE_MANIFEST_NAME).exists():
+            raise ValueError("Quellsatz benötigt die native Wiedergabe")
+        session = load_session(root)
+        return [[group["clips"][0]["path"]] for group in session["groups"]]
+    for metadata_path in (features_path, order_path):
         if metadata_path.resolve(strict=True).parent != resolved_root:
             raise ValueError("Metadaten-Datei liegt ausserhalb des Satzes")
-    if bewertungsschema(ratings_path) not in (
+    if schema not in (
         BEWERTUNG_KANDIDATEN_SPALTEN, BEWERTUNG_KANDIDATEN_CLUSTER_SPALTEN,
         BEWERTUNG_DREINOTEN_SPALTEN, BEWERTUNG_DREINOTEN_CLUSTER_SPALTEN,
     ):

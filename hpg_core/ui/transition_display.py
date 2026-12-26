@@ -84,7 +84,7 @@ def kandidat_teilwerte_kurz(teilwerte: dict) -> str:
         wert = teilwerte.get(name) if teilwerte else None
         if wert is None:
             text = "-"
-        elif float(wert) >= 1.0:
+        elif round(float(wert), 2) >= 1.0:
             text = "1.0"
         else:
             text = f"{float(wert):.2f}"[1:]   # ".75"

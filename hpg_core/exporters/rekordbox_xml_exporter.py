@@ -22,6 +22,7 @@ from ..downbeat import (
     REFERENCE_BEATGRID_CONFIDENCE,
 )
 from ..config import METER
+from ..genres import resolve_track_genre
 from ..source_availability import source_is_available
 from ..transition_index import recommendations_by_index
 from ..mix_candidates import quantize_to_points
@@ -184,64 +185,128 @@ class RekordboxXMLExporter(BaseExporter):
         unique_by_location = {}
         points_by_location = {}
         occurrence_locations = []
-        # TransitionPlan-Zeitpunkte je Playlist-Position (Spec Abschnitt 4); die
-        # Zuordnung folgt der Playlist-Reihenfolge, nicht der Dedupe-Liste.
-        punkte_je_track = self._kandidaten_punkte(playlist, transitions)
+        # Verfuegbarkeit zuerst pruefen, damit fehlende Dateien keine verwaisten
+        # Uebergangs-Cues an Nachbartracks hinterlassen.
+        available_positions = set()
+        skipped_tracks = 0
+        skipped_names: list[str] = []
         for pos, track in enumerate(playlist):
             if not source_is_available(track.filePath):
+                skipped_tracks += 1
+                skipped_names.append(
+                    track.fileName
+                    or track.title
+                    or (os.path.basename(track.filePath) if track.filePath else "")
+                    or "?"
+                )
                 errors.append(
                     "Track uebersprungen (Quelldatei fehlt, ist unlesbar oder Pfad ungueltig): "
                     + (track.title or track.fileName or "?")
                     + (f" [{track.filePath}]" if track.filePath else "")
                 )
                 continue
-            loc = os.path.normcase(os.path.abspath(track.filePath))
-            occurrence_locations.append(loc)
-            unique_by_location.setdefault(loc, track)
-            points_by_location.setdefault(loc, []).append(
-                punkte_je_track.get(pos, {})
-            )
-
-        unique_tracks = []
-        for loc, track in unique_by_location.items():
-            punkte, conflicts = self._merge_occurrence_points(
-                points_by_location[loc]
-            )
-            for side in conflicts:
-                errors.append(
-                    f"{track.filePath}: mehrere Occurrences haben "
-                    f"widerspruechliche {side}-Punkte; generischer Cue ausgelassen"
-                )
-            unique_tracks.append((loc, track, punkte))
+            available_positions.add(pos)
 
         try:
-            # Create new Rekordbox XML
-            xml = RekordboxXml()
-
-            # Add tracks to collection — nur erfolgreich geschriebene IDs merken,
-            # damit die Playlist-Referenzen nie auf fehlende TrackIDs zeigen.
-            id_by_location = {}
-            for idx, (loc, track, punkte) in enumerate(unique_tracks, start=1):
-                try:
-                    if not source_is_available(track.filePath):
-                        errors.append(f"Track {track.filePath}: Quelle vor XML-Schreiben nicht mehr verfuegbar")
+            # Bei spaetem Quellausfall oder Schreibfehler wird die XML mit den
+            # verbliebenen Positionen neu aufgebaut, damit keine verwaisten
+            # Nachbar-Cues stehen bleiben.
+            while True:
+                unique_by_location = {}
+                points_by_location = {}
+                occurrence_locations = []
+                punkte_je_track = self._kandidaten_punkte(
+                    playlist, transitions, available_positions=available_positions
+                )
+                for pos, track in enumerate(playlist):
+                    if pos not in available_positions:
                         continue
-                    cue_count, beatgrid_count, track_errors = (
-                        self._add_track_to_collection(
-                            xml, track, idx,
-                            mix_in=punkte.get("mix_in"), mix_out=punkte.get("mix_out"),
-                            extra=punkte.get("extra", ()),
-                            suppress_mix_in=punkte.get("suppress_mix_in", False),
-                            suppress_mix_out=punkte.get("suppress_mix_out", False),
-                        )
+                    loc = os.path.normcase(os.path.abspath(track.filePath))
+                    occurrence_locations.append(loc)
+                    unique_by_location.setdefault(loc, track)
+                    points_by_location.setdefault(loc, []).append(
+                        punkte_je_track.get(pos, {})
                     )
-                    tracks_written += 1
-                    id_by_location[loc] = str(idx)
-                    cues_written += cue_count
-                    beatgrids_written += beatgrid_count
-                    errors.extend(track_errors)
-                except Exception as exc:
-                    errors.append(f"Track {track.filePath}: {exc}")
+
+                unique_tracks = []
+                pass_errors = []
+                for loc, track in unique_by_location.items():
+                    punkte, conflicts = self._merge_occurrence_points(
+                        points_by_location[loc]
+                    )
+                    for side in conflicts:
+                        pass_errors.append(
+                            f"{track.filePath}: mehrere Occurrences haben "
+                            f"widerspruechliche {side}-Punkte; generischer Cue ausgelassen"
+                        )
+                    unique_tracks.append((loc, track, punkte))
+
+                xml = RekordboxXml()
+                tracks_written = 0
+                cues_written = 0
+                beatgrids_written = 0
+                id_by_location = {}
+                omitted_beatgrids = 0
+                failed_locations = set()
+                for idx, (loc, track, punkte) in enumerate(unique_tracks, start=1):
+                    try:
+                        if not source_is_available(track.filePath):
+                            failed_locations.add(loc)
+                            skipped_tracks += 1
+                            skipped_names.append(
+                                track.fileName
+                                or track.title
+                                or (os.path.basename(track.filePath) if track.filePath else "")
+                                or "?"
+                            )
+                            errors.append(
+                                f"Track {track.filePath}: Quelle vor XML-Schreiben nicht mehr verfuegbar"
+                            )
+                            continue
+                        cue_count, beatgrid_count, track_errors = (
+                            self._add_track_to_collection(
+                                xml, track, idx,
+                                mix_in=punkte.get("mix_in"), mix_out=punkte.get("mix_out"),
+                                extra=punkte.get("extra", ()),
+                                suppress_mix_in=punkte.get("suppress_mix_in", False),
+                                suppress_mix_out=punkte.get("suppress_mix_out", False),
+                            )
+                        )
+                        tracks_written += 1
+                        id_by_location[loc] = str(idx)
+                        cues_written += cue_count
+                        beatgrids_written += beatgrid_count
+                        for err in track_errors:
+                            if ": Beatgrid ausgelassen (" in err:
+                                omitted_beatgrids += 1
+                            else:
+                                pass_errors.append(err)
+                    except Exception as exc:
+                        failed_locations.add(loc)
+                        skipped_tracks += 1
+                        skipped_names.append(
+                            track.fileName
+                            or track.title
+                            or (os.path.basename(track.filePath) if track.filePath else "")
+                            or "?"
+                        )
+                        errors.append(f"Track {track.filePath}: {exc}")
+
+                if failed_locations:
+                    available_positions = {
+                        pos for pos in available_positions
+                        if os.path.normcase(os.path.abspath(playlist[pos].filePath))
+                        not in failed_locations
+                    }
+                    if available_positions and transitions:
+                        continue
+                errors.extend(pass_errors)
+                break
+            if omitted_beatgrids:
+                logger.info(
+                    "Rekordbox XML: %d Beatgrid(s) ohne verlaesslichen Downbeat bewusst ausgelassen.",
+                    omitted_beatgrids,
+                )
 
             # Create playlist -- get_playlist() wirft auf frischem XML ValueError,
             # Ordner und Playlist muessen explizit angelegt werden
@@ -275,6 +340,15 @@ class RekordboxXMLExporter(BaseExporter):
                 errors.append(
                     f"{len(unique_tracks) - tracks_written} von {len(unique_tracks)} "
                     "Tracks uebersprungen (Details oben)"
+                )
+            if skipped_tracks > 0 and os.path.exists(output_path):
+                names = ", ".join(skipped_names[:3])
+                if len(skipped_names) > 3:
+                    names += f" und {len(skipped_names) - 3} weitere"
+                raise IOError(
+                    f"Unvollstaendiger XML-Export ueberschreibt keine vorhandene Datei "
+                    f"(fehlende/uebersprungene Titel: {names or 'unbekannt'}). "
+                    "Bisherige Datei bleibt erhalten; fuer den Teilexport einen anderen Dateinamen waehlen."
                 )
             # Recheck after XML creation, immediately before atomic publication.
             # If an already-written source disappeared, abort rather than
@@ -335,7 +409,7 @@ class RekordboxXMLExporter(BaseExporter):
             detected_genre = (track.detected_genre or "").strip()
             raw_genre = (track.genre or "").strip()
             rb_track["Genre"] = (
-                detected_genre
+                resolve_track_genre(track)
                 if detected_genre and detected_genre.casefold() != "unknown"
                 else raw_genre
             )
@@ -375,15 +449,35 @@ class RekordboxXMLExporter(BaseExporter):
             raise
 
     @staticmethod
-    def _kandidaten_punkte(playlist: List[Track], transitions) -> dict:
+    def _kandidaten_punkte(
+        playlist: List[Track],
+        transitions,
+        available_positions: Optional[set[int]] = None,
+    ) -> dict:
         """Je Playlist-Position: Mixpunkte aus dem aktiven TransitionPlan
         und Memory-Cues aller Kandidaten — MIX OUT/K..OUT aus dem Paar (i, i+1),
         MIX IN/K..IN aus dem Paar (i-1, i). Ohne Empfehlungen: leer (Track-Werte)."""
         punkte: dict = {}
+        if available_positions is not None:
+            for pos in range(len(playlist)):
+                if pos in available_positions:
+                    continue
+                if pos - 1 in available_positions:
+                    punkte.setdefault(pos - 1, {})["suppress_mix_out"] = True
+                if pos + 1 in available_positions:
+                    punkte.setdefault(pos + 1, {})["suppress_mix_in"] = True
         if not transitions:
             return punkte
         for i, rec in recommendations_by_index(transitions).items():
             if i + 1 >= len(playlist):
+                continue
+            if available_positions is not None and (
+                i not in available_positions or (i + 1) not in available_positions
+            ):
+                if i in available_positions:
+                    punkte.setdefault(i, {})["suppress_mix_out"] = True
+                if (i + 1) in available_positions:
+                    punkte.setdefault(i + 1, {})["suppress_mix_in"] = True
                 continue
             plan = getattr(rec, "plan", None)
             if plan is None:
@@ -441,12 +535,17 @@ class RekordboxXMLExporter(BaseExporter):
         gesehen: list[float] = []
         for k in getattr(rec, "kandidaten", []) or []:
             t = _optional_cue_time(k.get("t_out" if seite == "OUT" else "t_in"))
-            if any(abs(t - g) <= QUANTIZE_TOLERANCE_SEC for g in gesehen):
-                continue
-            gesehen.append(t)
+            if math.isfinite(t):
+                if any(abs(t - g) <= QUANTIZE_TOLERANCE_SEC for g in gesehen):
+                    continue
+                gesehen.append(t)
+                nummer = len(gesehen)
+            else:
+                # Für die Warnung in _add_cue_points behalten, ohne einen Platz zu belegen.
+                nummer = len(cues) + 1
             cand = k.get("out_a" if seite == "OUT" else "in_b", {}) or {}
             schema = (cand.get("schema") or [""])[0]
-            cues.append((f"HPG K{len(gesehen)} {seite} {schema}".rstrip(), t))
+            cues.append((f"HPG K{nummer} {seite} {schema}".rstrip(), t))
             if len(gesehen) >= 6:
                 break
         return cues

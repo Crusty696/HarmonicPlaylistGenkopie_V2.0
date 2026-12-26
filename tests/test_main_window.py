@@ -460,10 +460,10 @@ def test_native_prepare_calls_service_worker_not_cli(qtbot, monkeypatch, tmp_pat
     monkeypatch.setattr(hearing_panel, "HearingPrepareDialog", AcceptedDialog)
     starts = []
     monkeypatch.setattr(window, "_start_hearing_worker", lambda worker, action: starts.append((worker, action)))
-    # Kein DSP in diesem Steuerungstest; Start muss eine neue Analyse binden.
+    # Hörtest an den aktuellen Lauf binden und vorhandene Analysen verwenden.
     source = SimpleNamespace(isRunning=lambda: False)
     def start_analysis(*, cache_policy="reuse", _hearing_config=None):
-        assert cache_policy == "fresh"
+        assert cache_policy == "reuse"
         window.worker = source
         window._run_id = "hearing-test-run"
         window._hearing_analysis_pending = (_hearing_config, source, window._run_id)

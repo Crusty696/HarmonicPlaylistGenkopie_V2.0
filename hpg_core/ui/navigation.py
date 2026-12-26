@@ -281,9 +281,11 @@ class StatusBarWidget(QWidget):
     def show_progress(self):
         """Analyse gestartet — Progress und Cancel sichtbar."""
         self.progress_bar.setValue(0)
-        self.progress_bar.setFormat("0.00%")
+        self.progress_bar.setFormat("0%")
+        self.progress_bar.show()
         self.cancel_btn.show()
 
     def hide_progress(self):
         """Analyse beendet — Progress und Cancel verstecken."""
+        self.progress_bar.hide()
         self.cancel_btn.hide()

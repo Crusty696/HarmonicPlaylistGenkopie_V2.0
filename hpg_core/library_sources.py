@@ -8,6 +8,13 @@ from .config import LIBRARY_EXTRA_LIST_NAME, SUPPORTED_AUDIO_EXTENSIONS
 
 def inside_scan_root(root: str, resolved: str) -> bool:
     """Beide Pfade sind bereits aufgelöst, auch bei Windows-Junctions."""
+    root = os.path.normpath(root)
+    # commonpath braucht bei einer nackten UNC-Freigabe den Root-Trenner.
+    if root.startswith("\\\\"):
+        if not os.path.splitdrive(root)[1]:
+            root += os.sep
+        if not os.path.splitdrive(resolved)[1]:
+            resolved = os.fspath(resolved) + os.sep
     try:
         return os.path.commonpath([root, resolved]) == root
     except ValueError:  # Verschiedene Laufwerke

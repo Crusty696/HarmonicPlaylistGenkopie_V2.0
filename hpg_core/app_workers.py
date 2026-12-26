@@ -476,7 +476,7 @@ class AnalysisWorker(QThread):
         if coverage.degraded:
             logger.warning(
                 "Rekordbox-Abdeckung: %d von %d Tracks ohne nutzbare Daten "
-                "(%d unanalysiert, %d mehrdeutig) -> Librosa-Vollanalyse.",
+                "(%d unanalysiert, %d mehrdeutig).",
                 coverage.degraded, coverage.total,
                 coverage.without_analysis, coverage.ambiguous,
             )
@@ -493,23 +493,43 @@ class AnalysisWorker(QThread):
             logger.info("Audiodateien werden gesucht …")
 
             # Scan for audio files
-            audio_files = []
-            seen = set()
+            requested_by_identity = {}
+            hearing_only = getattr(self, "hearing_folder_only", False) is True
+            issues = []
+
+            def report_directory_error(error):
+                issues.append(AnalysisIssue(
+                    "scan_directory_error",
+                    str(error.filename or folder),
+                    f"Verzeichnis nicht vollständig lesbar: {error.strerror or error}",
+                ))
+
             for folder in self.scan_folders:
                 if not os.path.isdir(folder):
                     raise FileNotFoundError(f"Bibliotheksordner nicht erreichbar: {folder}")
                 scan_root = os.path.realpath(folder)
-                for root, directories, files in os.walk(folder):
+                visited_directories = set()
+                for root, directories, files in os.walk(folder, onerror=report_directory_error):
                     if self._should_cancel:
                         raise InterruptedError("Analysis cancelled by user")
-                    # Windows folgt Junctions auch bei followlinks=False. Fremde
-                    # Verzeichnisse vor dem Abstieg überspringen, nicht je Titel.
+                    # Ein interner Alias kann vor dem regulären Ordner dran sein.
+                    current = os.path.normcase(os.path.realpath(root))
+                    if current in visited_directories:
+                        directories.clear()
+                        continue
+                    visited_directories.add(current)
+                    # Windows folgt Junctions auch bei followlinks=False.
+                    # Rückverweise und externe Ziele vor dem Abstieg kappen.
                     for name in directories.copy():
                         child = os.path.join(root, name)
-                        if os.path.isjunction(child) and not inside_scan_root(
-                                scan_root, os.path.realpath(child)):
+                        if not os.path.isjunction(child):
+                            continue
+                        target = os.path.realpath(child)
+                        if not inside_scan_root(scan_root, target):
                             directories.remove(name)
                             logger.info("Externer Bibliotheksordner übersprungen: %s", child)
+                        elif os.path.normcase(target) in visited_directories:
+                            directories.remove(name)
                     for file in files:
                         if file.lower().endswith(self.supported_formats):
                             candidate = os.path.abspath(os.path.join(root, file))
@@ -521,21 +541,30 @@ class AnalysisWorker(QThread):
                                 )
                                 continue
                             identity = os.path.normcase(real_candidate)
-                            if identity not in seen:
-                                seen.add(identity)
-                                audio_files.append(candidate)
+                            requested_by_identity.setdefault(identity, candidate)
 
+                # „Nur diesen Musikordner“ im Hörtest schließt Zusatzlisten aus.
+                if hearing_only:
+                    continue
                 # Ausdruecklich aufgelistete Dateien duerfen ausserhalb liegen.
                 for candidate in listed_audio_files(folder, self.supported_formats):
                     identity = os.path.normcase(os.path.realpath(candidate))
-                    if identity not in seen:
-                        seen.add(identity)
-                        audio_files.append(candidate)
+                    requested_by_identity.setdefault(identity, candidate)
 
+            audio_files = list(requested_by_identity.values())
             total_files = len(audio_files)
             self.scan_count = total_files
+            # Ohne vollständige Eingabe darf auch die Serie nicht anlaufen.
+            # Wartung und Hörtest werten die lesbaren Titel weiterhin getrennt aus.
+            if issues and not hearing_only and not getattr(self, "prepare_only", False):
+                self.phase_changed.emit(0, "inactive")
+                self.analysis_issues.emit(tuple(issues))
+                self.analysis_done.emit([], {})
+                return
             if total_files == 0:
                 self.phase_changed.emit(0, "inactive")
+                if issues:
+                    self.analysis_issues.emit(tuple(issues))
                 self.status_update.emit(
                     "Keine Audiodateien im ausgewählten Ordner gefunden."
                 )
@@ -608,12 +637,35 @@ class AnalysisWorker(QThread):
                 self.analysis_done.emit([], {})
                 return
 
+            # Auch später ausgeschlossene Ergebnisse erfüllen die Anfrage.
+            # Nur abweichende Pfade erneut auflösen (z. B. Alias im Cache).
+            missing = Counter(audio_files)
+            for track in analyzed_tracks:
+                if self._should_cancel:
+                    self.phase_changed.emit(1, "inactive")
+                    raise InterruptedError("Analysis cancelled by user")
+                path = str(getattr(track, "filePath", "") or "")
+                if not path:
+                    continue
+                if path not in missing:
+                    try:
+                        identity = os.path.normcase(os.path.realpath(path))
+                    except (OSError, ValueError):
+                        continue
+                    path = requested_by_identity.get(identity)
+                if missing[path] > 0:
+                    missing[path] -= 1
+            issues.extend(
+                AnalysisIssue("analysis_result_missing", path,
+                              "Für diese Datei liegt kein Analyseergebnis vor.")
+                for path in missing.elements()
+            )
             invalid_analysis_tracks = [
                 track
                 for track in analyzed_tracks
                 if getattr(track, "analysis_mode", "") not in VALID_ANALYSIS_MODES
             ]
-            issues = [
+            invalid_issues = [
                 AnalysisIssue(
                     (
                         "rekordbox_decode_degraded"
@@ -635,8 +687,9 @@ class AnalysisWorker(QThread):
                 )
                 for track in invalid_analysis_tracks
             ]
-            if issues:
-                for issue in issues:
+            if invalid_issues:
+                issues.extend(invalid_issues)
+                for issue in invalid_issues:
                     logger.error(
                         "Track wegen ungueltigem Analyseergebnis ausgeschlossen: %s",
                         issue.path,
@@ -675,6 +728,9 @@ class AnalysisWorker(QThread):
                 )
                 logger.warning(f"Ressourcenfilter entfernte {removed} von {pre_count} Tracks.")
 
+            if self._should_cancel:
+                self.phase_changed.emit(1, "inactive")
+                raise InterruptedError("Analysis cancelled by user")
             try:
                 self.analysis_issues.emit(tuple(issues))
             except Exception as exc:
@@ -695,7 +751,8 @@ class AnalysisWorker(QThread):
                         self.cache_policy, total_files, len(analyzed_tracks), self.cache_hits,
                         self.new_analyses, total_files - len(analyzed_tracks))
             logger.info(f"Feature extraction complete: {len(analyzed_tracks)} tracks successfully analyzed.")
-            self._report_rekordbox_coverage(analyzed_tracks)
+            if self.new_analyses > 0:
+                self._report_rekordbox_coverage(analyzed_tracks)
             self.phase_changed.emit(1, "completed")
             self.status_update.emit(
                 f"Audioanalyse für {len(analyzed_tracks)} Titel abgeschlossen. Playlist wird vorbereitet …"
@@ -768,7 +825,9 @@ class PlaylistGenerationWorker(QThread):
             from hpg_core.playlist import _complete_run_scoring_context, generate_playlist_result
             from .models import is_valid_bpm
             from .playlist_results import OrderProgress
-            from .playlist_selection import load_transition_rotation, transition_history_key
+            from .playlist_selection import (
+                direction_fits, load_transition_rotation, transition_history_key,
+            )
 
             # Auswahl, Sortierung und Audio-Prüfung brauchen denselben Profilstand.
             context = _complete_run_scoring_context(
@@ -803,6 +862,16 @@ class PlaylistGenerationWorker(QThread):
             # Teilmenge neu auf. BPM-Ausschluesse am Eingang sichern.
             valid = [track for track in tracks_snapshot if is_valid_bpm(getattr(track, "bpm", None))]
             self.invalid_bpm_excluded = len(tracks_snapshot) - len(valid)
+            if self.invalid_bpm_excluded and self.keep_all:
+                invalid_tracks = [
+                    track for track in tracks_snapshot
+                    if not is_valid_bpm(getattr(track, "bpm", None))
+                ]
+                names = ", ".join(t.fileName or t.filePath for t in invalid_tracks[:3])
+                raise ValueError(
+                    f"{self.invalid_bpm_excluded} von {len(tracks_snapshot)} Titeln der Playlist "
+                    f"haben ungültige BPM: {names}. Umsortieren abgebrochen, damit kein Titel verloren geht."
+                )
             if not self.selection_length:
                 from .pair_candidates import _phrase_points_usable
 
@@ -824,7 +893,7 @@ class PlaylistGenerationWorker(QThread):
             library = tracks_snapshot
             if self.selection_length:
                 from .playlist import calculate_compatibility, calculate_transition_objective
-                from .playlist_selection import check_song_list, direction_fits, select_tracks, song_pool
+                from .playlist_selection import check_song_list, select_tracks, song_pool
                 from .pair_candidates import preliminary_ordering
 
                 # Kopien desselben Songs zählen einmal. Ohne sicheren Taktanfang
@@ -867,13 +936,12 @@ class PlaylistGenerationWorker(QThread):
                 transition_history_key(a, b) in transition_history
                 for a, b in zip(preferred, preferred[1:])
             )
-            wrong_direction = bool(self.selection_length and any(
-                not direction_fits(a, b, self.mode) for a,b in zip(preferred, preferred[1:])
-            ))
+            wrong_direction = not self.verify_audio and any(
+                not direction_fits(a, b, self.mode) for a, b in zip(preferred, preferred[1:])
+            )
             if (wrong_direction or (self.verify_audio and preferred)
                     or (not self.verify_audio and (repeats or not transitions_fit(result)))):
                 progress.update(())
-                # Richtung und BPM hat die Oberfläche bereits gefiltert.
                 result = generate_verified_set(
                     library, len(preferred), self.bpm_tolerance, context,
                     self.candidate_choice_snapshot, self.isInterruptionRequested,
@@ -883,10 +951,23 @@ class PlaylistGenerationWorker(QThread):
                     **({"previous_songs": self.previous_songs} if self.selection_length else {}),
                     **({"transition_history": transition_history, "last_order": last_order}
                        if transition_history else {}),
+                    **({"keep_all": True} if self.keep_all else {}),
                 )
+                if self.verify_audio and not self.selection_length and not self.keep_all:
+                    # Nur bei „Alle“ darf die Suche nach Quellfehlern schrumpfen.
+                    # preferred enthält bereits nur erreichbare Titel mit gültigen BPM.
+                    self.missing_source_excluded += len(preferred) - len(result.tracks)
             elif self.selection_length and preferred:
                 # Die Suche oben prüft ihre Liste selbst.
                 check_song_list(result.tracks, len(preferred), self.previous_songs)
+            if self.keep_all:
+                expected_ids = Counter(t.track_id for t in self.tracks)
+                actual_ids = Counter(t.track_id for t in result.tracks)
+                if actual_ids != expected_ids:
+                    raise ValueError(
+                        "Umsortieren hätte Titel aus der Playlist verloren; "
+                        "bisherige Playlist bleibt erhalten."
+                    )
             if self.verify_audio:
                 self.audio_evidence = audio_evidence_summary(
                     self.audio_diagnostics, max(0, len(result.tracks)-1))
@@ -912,25 +993,33 @@ class PlaylistGenerationWorker(QThread):
 class VerifiedPlaylistEditWorker(QThread):
     """Baut und prüft genau die angeforderte Reihenfolge und Kandidatenwahl."""
 
-    def __init__(self, base, ordered_ids, choices, selection=None, parent=None):
+    def __init__(self, base, ordered_ids, choices, selection=None, parent=None, *, rejected_timings=None):
         super().__init__(parent)
         self.base = base
         self.ordered_ids = ordered_ids
         self.choices = choices
         self.selection = selection
+        self.rejected_sources = None
+        self.rejected_timings = rejected_timings
         self.result = None
         self.error = ""
         self.audio_evidence = None
+        self.audio_diagnostics = []
 
     def run(self):
-        from .verified_playlist import audio_evidence_summary, change_verified_order
+        from .verified_playlist import RejectedSelection, audio_evidence_summary, change_verified_order
 
         try:
             proposal, observations = change_verified_order(
-                self.base, self.ordered_ids, self.choices, self.isInterruptionRequested, self.selection)
+                self.base, self.ordered_ids, self.choices, self.isInterruptionRequested, self.selection,
+                rejected_timings=self.rejected_timings)
             self.audio_evidence = audio_evidence_summary(
                 observations, max(0, len(proposal.tracks)-1))
+            self.audio_diagnostics = observations
             self.result = proposal
+        except RejectedSelection as error:
+            self.rejected_sources = error.sources
+            self.error = str(error)
         except InterruptedError:
             return
         except Exception as error:
@@ -1064,35 +1153,40 @@ class TransitionRenderWorker(QThread):
                 except TimeoutError:
                     # L7-Fix: kein doppelter _terminate_executor — der finally-Block
                     # unten raeumt den Executor ohnehin ab.
-                    logger.error(f"Render-Timeout bei Clip {i}")
-                    self.clip_error.emit(i, "Zeitueberschreitung")
+                    if not self._should_cancel:
+                        logger.error(f"Render-Timeout bei Clip {i}")
+                        self.clip_error.emit(i, "Zeitueberschreitung")
                 except Exception as render_err:
-                    logger.error(f"Fehler bei Transition-Render {i}: {render_err}")
-                    self._error_reporter().log_error(
-                        "transition_render", str(render_err), {"clip": i}
-                    )
-                    self.clip_error.emit(i, f"Fehler: {render_err}")
+                    if not self._should_cancel:
+                        logger.error(f"Fehler bei Transition-Render {i}: {render_err}")
+                        self._error_reporter().log_error(
+                            "transition_render", str(render_err), {"clip": i}
+                        )
+                        self.clip_error.emit(i, f"Fehler: {render_err}")
                 finally:
                     with self._exec_lock:
                         self._executor = None
                     self._terminate_executor(executor)
 
-                if render_success:
+                if render_success and not self._should_cancel:
                     self.clip_ready.emit(i, out_path)
 
             except Exception as e:
-                self.clip_error.emit(i, str(e))
+                if not self._should_cancel:
+                    self.clip_error.emit(i, str(e))
 
     def cleanup(self):
-        """Loescht alle temporaeren WAV-Dateien."""
+        """Loescht alle temporaeren WAV-Dateien; gesperrte Pfade bleiben fuer den naechsten Aufruf erhalten."""
+        remaining = []
         for path in self._temp_files:
             try:
                 if os.path.exists(path):
                     os.remove(path)
             except OSError:
-                pass
-        self._temp_files.clear()
-        if self._temp_dir:
+                if os.path.exists(path):
+                    remaining.append(path)
+        self._temp_files = remaining
+        if self._temp_dir and not self._temp_files:
             try:
                 os.rmdir(self._temp_dir)
             except OSError:

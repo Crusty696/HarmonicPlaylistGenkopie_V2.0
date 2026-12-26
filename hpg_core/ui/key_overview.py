@@ -2,8 +2,9 @@
 
 from collections.abc import Sequence
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
+from PyQt6.QtCore import QEvent, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QPainter, QPixmap
+from PyQt6.QtWidgets import QFrame, QLabel, QPushButton, QScrollArea, QToolTip, QVBoxLayout, QWidget
 
 from hpg_core import theme
 from hpg_core.config import BPM_HALF_DOUBLE_PENALTY
@@ -24,7 +25,7 @@ class KeyOverview(QWidget):
     def __init__(self, wheel: QWidget | None = None):
         super().__init__()
         self._wheel = wheel
-        self._segments: list[tuple[QFrame, str]] = []
+        self._segments: list[tuple[str, str]] = []
         self._problems: list[tuple[QPushButton, str]] = []
 
         layout = QVBoxLayout(self)
@@ -39,11 +40,11 @@ class KeyOverview(QWidget):
         self._count = QLabel("Noch keine Playlist.")
         self._count.setStyleSheet("font-size: 16px; font-weight: bold;")
         overview.addWidget(self._count)
-        self._strip = QWidget()
+        self._strip = QLabel()
         self._strip.setFixedHeight(12)
+        self._strip.setMinimumWidth(1)  # Sonst haelt das gemalte Bild das Fenster breit.
+        self._strip.installEventFilter(self)
         self._strip.hide()
-        self._strip_layout = QHBoxLayout(self._strip)
-        self._strip_layout.setContentsMargins(0, 0, 0, 0)
         overview.addWidget(self._strip)
         self._hint = QLabel()
         self._hint.setWordWrap(True)
@@ -74,13 +75,12 @@ class KeyOverview(QWidget):
 
     def set_playlist(self, playlist: Sequence[Track], harmonic_strictness: int = 7,
                      allow_experimental: bool = True) -> None:
-        for widget, _ in self._segments + self._problems:
+        for widget, _ in self._problems:
             widget.hide()
             widget.setParent(None)
             widget.deleteLater()
         self._segments.clear()
         self._problems.clear()
-        self._strip_layout.setSpacing(2 if len(playlist) <= 50 else 0)
 
         for index, (track_a, track_b) in enumerate(zip(playlist, playlist[1:])):
             code_a, code_b = (
@@ -98,10 +98,7 @@ class KeyOverview(QWidget):
                 level = "passt" if score >= 80 else "gewagt" if score >= 60 else "passt nicht"
 
             summary = f"Titel {index + 1} → {index + 2} · {level}"
-            segment = QFrame()
-            segment.setToolTip(summary)
-            self._strip_layout.addWidget(segment, 1)
-            self._segments.append((segment, level))
+            self._segments.append((level, summary))
             if level != "passt":
                 problem = QPushButton(f"{summary}\nTonart {code_a} → {code_b}")
                 problem.clicked.connect(lambda checked=False, i=index: self.transition_requested.emit(i))
@@ -119,12 +116,58 @@ class KeyOverview(QWidget):
         self._strip.setVisible(bool(total))
         self.refresh_theme()
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._segments:
+            self._render_strip()
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self._strip and event.type() == QEvent.Type.ToolTip:
+            if self._segments:
+                width = self._strip.width()
+                if width > 0:
+                    count = len(self._segments)
+                    gap = 2.0 if count < 50 else 0.0
+                    step = (width - gap * max(0, count - 1)) / count + gap
+                    x = float(event.pos().x())
+                    index = min(count - 1, max(0, int(x / step) if step > 0 else 0))
+                    QToolTip.showText(event.globalPos(), self._segments[index][1], self._strip)
+                    return True
+        return super().eventFilter(watched, event)
+
+    def _render_strip(self) -> None:
+        if not self._segments:
+            self._strip.clear()
+            return
+        colors = theme.COLORS
+        count = len(self._segments)
+        width = self._strip.width()
+        if width <= 0:
+            width = max(210, self.width() - 8)
+        height = 12
+        pixmap = QPixmap(width, height)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setPen(Qt.PenStyle.NoPen)
+        # Schwelle wie HEAD: 2 px Abstand bei <= 50 Titeln (<= 49 Wechseln), sonst 0 px.
+        gap = 2.0 if count < 50 else 0.0
+        total_gap = gap * max(0, count - 1)
+        seg_w = max(0.0, (width - total_gap) / count)
+        for index, (level, _) in enumerate(self._segments):
+            x = index * (seg_w + gap)
+            w = max(1.0, seg_w) if gap == 0.0 else seg_w
+            color = QColor(colors[_LEVEL_COLORS[level]])
+            painter.setBrush(color)
+            radius_x = min(2.0, w / 2.0)
+            painter.drawRoundedRect(QRectF(x, 0.0, w, float(height)), radius_x, 2.0)
+        painter.end()
+        self._strip.setPixmap(pixmap)
+
     def refresh_theme(self) -> None:
         colors = theme.COLORS
         for label in (self._subtitle, self._hint):
             label.setStyleSheet(f"color: {colors['text_secondary']};")
-        for segment, level in self._segments:
-            segment.setStyleSheet(f"background-color: {colors[_LEVEL_COLORS[level]]}; border-radius: 2px;")
+        self._render_strip()
         for problem, level in self._problems:
             color = colors[_LEVEL_COLORS[level]]
             problem.setStyleSheet(

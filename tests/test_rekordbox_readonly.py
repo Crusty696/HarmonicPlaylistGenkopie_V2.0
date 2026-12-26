@@ -218,7 +218,7 @@ def test_anlz_traversal_and_parser(adapter, database, monkeypatch):
     anlz.write_bytes(b"PMAI" + struct.pack(">II", 28, 28) + b"\0" * 16)
     reader = adapter.open_rekordbox_readonly(path, key=key, unlock=encrypted)
     row = SimpleNamespace(AnalysisDataPath="/nested/ANLZ0000.DAT")
-    monkeypatch.setattr(reader, "get_content", lambda **kwargs: row)
+    monkeypatch.setattr(reader, "_analysis_data_path", lambda content: row.AnalysisDataPath)
     parsed = reader.read_anlz_file("1", "DAT")
     assert parsed is not None and parsed.num_tags == 0
     for unsafe in ("../outside/ANLZ0000.DAT", "C:/outside/ANLZ0000.DAT",
@@ -271,7 +271,8 @@ def test_optional_missing_anlz_does_not_discard_other_track_metadata(adapter, da
     (directory / "ANLZ0000.DAT").write_bytes(b"PMAI" + struct.pack(">II", 28, 28) + b"\0" * 16)
     reader = adapter.open_rekordbox_readonly(path, key=key, unlock=encrypted)
     rows = [_content("1", "/missing/ANLZ0000.DAT"), _content("2", "/good/ANLZ0000.DAT")]
-    monkeypatch.setattr(reader, "get_content", lambda **kw: next(r for r in rows if r.ID == kw["ID"]))
+    monkeypatch.setattr(reader, "_analysis_data_path",
+                        lambda content: next(r for r in rows if r.ID == content).AnalysisDataPath)
     importer = _importer_using_reader(reader, rows, monkeypatch)
     assert importer.get_beatgrid(rows[0].FolderPath) == []
     assert importer.is_available()
@@ -290,7 +291,7 @@ def test_dat_only_read_and_importer_fallback_ignore_corrupt_ext(adapter, databas
     (directory / "ANLZ0000.EXT").write_bytes(b"CORRUPT EXT TEXT FIXTURE")
     reader = adapter.open_rekordbox_readonly(path, key=key, unlock=encrypted)
     row = _content("1", "/good/ANLZ0000.DAT")
-    monkeypatch.setattr(reader, "get_content", lambda **kw: row)
+    monkeypatch.setattr(reader, "_analysis_data_path", lambda content: row.AnalysisDataPath)
     assert reader.read_anlz_file("1", "DAT").num_tags == 0
     with pytest.raises(adapter.RekordboxAnlzReadError) as error:
         reader.read_anlz_files("1")
@@ -352,8 +353,7 @@ def test_anlz_junction_escape(adapter, database, monkeypatch, tmp_path):
     subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
                    check=True, capture_output=True)
     reader = adapter.open_rekordbox_readonly(path, key=key, unlock=encrypted)
-    monkeypatch.setattr(reader, "get_content", lambda **kwargs:
-                        SimpleNamespace(AnalysisDataPath="escape/ANLZ0000.DAT"))
+    monkeypatch.setattr(reader, "_analysis_data_path", lambda content: "escape/ANLZ0000.DAT")
     try:
         with pytest.raises(adapter.ReadOnlyRekordboxError):
             reader.read_anlz_files("1")

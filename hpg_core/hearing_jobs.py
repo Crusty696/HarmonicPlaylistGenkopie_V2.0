@@ -51,18 +51,32 @@ class HearingCohortWorker(QThread):
             if selected.shortfall or len(selected.paths) < 2:
                 raise ValueError("Zu wenige verfuegbare Tracks fuer die gewuenschte Kohorte")
             self.status_update.emit(
-                f"Kohorte: {len(selected.paths)} Tracks gewaehlt; frische Analyse ohne Track-Cache startet."
+                f"Kohorte: {len(selected.paths)} Tracks gewaehlt; vorhandene Analysen werden wiederverwendet."
             )
             analysis = analyze_cohort(
                 self.index, selected, context=context, cancel=self.cancel,
-                cache_policy="fresh",
+                cache_policy="reuse",
                 progress=lambda current, total, message: self.status_update.emit(
                     f"Kohorte: {current}/{total} – {message}"),
             )
             if self.cancel.is_set():
                 raise InterruptedError("Kohortenanalyse abgebrochen")
             if not analysis.complete or len(analysis.track_snapshots) != len(selected.paths):
-                raise ValueError(f"Kohortenanalyse unvollstaendig: {len(analysis.issues)} Probleme; kein Hoertest erstellt")
+                reasons = {
+                    "analysis_result_missing": "Analyseergebnis fehlt",
+                    "analysis_origin_not_fresh": "Analyseherkunft unzulässig",
+                    "invalid_analysis_mode": "Ungültiger Analysemodus",
+                    "resource_limit_excluded": "Ressourcenlimit überschritten",
+                    "snapshot_invalid": "Ungültige Analysedaten",
+                }
+                details = "\n".join(
+                    f"{issue.path} – {reasons.get(issue.code, issue.code)}"
+                    for issue in analysis.issues[:5]
+                )
+                raise ValueError(
+                    f"Kohortenanalyse unvollstaendig: {len(analysis.issues)} Probleme; "
+                    f"kein Hoertest erstellt.\n{details}"
+                )
             origin_counts = {name: sum(origin == name for _, origin in analysis.analysis_origins)
                              for name in ("fresh", "cache", "unknown")}
             self.status_update.emit(
@@ -176,7 +190,11 @@ class HearingLoadWorker(QThread):
             if self.isInterruptionRequested():
                 raise InterruptedError("Laden abgebrochen")
             self.status_update.emit("Prüfe Satz, Originalquellen und Bewertungen …")
-            session = load_session(self.folder)
+            from .hearing_sources import cancellable_hashes
+            with cancellable_hashes(self.isInterruptionRequested):
+                session = load_session(self.folder)
+            if self.isInterruptionRequested():
+                raise InterruptedError("Laden abgebrochen")
             from .hearing_managed import read_snapshot_origins, resolve_association
             cache = resolve_association(self.folder)
             origins = read_snapshot_origins(cache) if cache else ()
@@ -212,7 +230,9 @@ class HearingSourceCheckWorker(QThread):
             if self.isInterruptionRequested():
                 raise InterruptedError("Quellprüfung abgebrochen")
             from .hearing_playback import _check_sources
-            _check_sources(self.sources)
+            from .hearing_sources import cancellable_hashes
+            with cancellable_hashes(self.isInterruptionRequested):
+                _check_sources(self.sources)
             if self.isInterruptionRequested():
                 raise InterruptedError("Quellprüfung abgebrochen")
             result["ok"] = True
@@ -415,6 +435,12 @@ class HearingCalibrationWorker(QThread):
         root = receiver = sender = process = None
         operation_id = uuid.uuid4().hex
         started = False
+        cancelled_message = "Kalibrierung abgebrochen; keine produktive Uebernahme"
+
+        def check_cancelled():
+            if self._cancel.is_set():
+                raise InterruptedError(cancelled_message)
+
         try:
             if self._cancel.is_set():
                 raise InterruptedError("Kalibrierung abgebrochen")
@@ -430,10 +456,12 @@ class HearingCalibrationWorker(QThread):
             sender.close()
             deadline = time.monotonic() + self.timeout
             while True:
-                if self._cancel.is_set():
-                    raise InterruptedError("Kalibrierung abgebrochen; keine produktive Uebernahme")
-                if receiver.poll(0.1):
+                check_cancelled()
+                ready = receiver.poll(0.1)
+                check_cancelled()
+                if ready:
                     ok, payload = receiver.recv()
+                    check_cancelled()
                     if not ok:
                         raise RuntimeError(str(payload))
                     validate_proposal(payload, expected_operation_id=operation_id)
@@ -448,7 +476,12 @@ class HearingCalibrationWorker(QThread):
         finally:
             for pipe in (receiver, sender):
                 if pipe is not None:
-                    pipe.close()
+                    try:
+                        pipe.close()
+                    except OSError as exc:
+                        # Auch das andere Pipe-Ende und den Kindprozess bereinigen.
+                        result.update(ok=False, cancelled=False,
+                                      output=f"Kalibrierungs-Pipe nicht geschlossen: {exc}")
             may_cleanup = not started
             try:
                 if started:
@@ -464,7 +497,8 @@ class HearingCalibrationWorker(QThread):
                     process.close()
             except Exception as exc:
                 may_cleanup = False
-                result.update(ok=False, output=f"Eigenes Prozessende nicht nachgewiesen: {exc}")
+                result.update(ok=False, cancelled=False,
+                              output=f"Eigenes Prozessende nicht nachgewiesen: {exc}")
             # Erst nach dem nachgewiesenen Prozessende eigene Temp-Dateien entfernen.
             if root is not None:
                 try:
@@ -473,6 +507,12 @@ class HearingCalibrationWorker(QThread):
                     shutil.rmtree(root)
                 except OSError as exc:
                     result["cleanup_warning"] = f"Eigener Temp-Ordner blieb erhalten: {root}: {exc}"
+        # Auch während Validierung und Aufräumen kann der Nutzer abbrechen.
+        # Fehler beim Prozessende und Hinweise auf Restdateien bleiben erhalten.
+        if result["ok"] and self._cancel.is_set():
+            result.update(ok=False, cancelled=True, output=cancelled_message)
+        if not result["ok"]:
+            result.pop("proposal", None)
         self.completed.emit(result)
 
 
@@ -498,6 +538,8 @@ class HearingApplyWorker(QThread):
             self.status_update.emit("Prüfe bestätigten Vorschlag erneut; übernehme atomar …")
             state = apply_proposal(self.proposal, cancel=self.cancel)
             result.update(ok=True, apply_state=state)
+        except InterruptedError as exc:
+            result.update(cancelled=True, output=str(exc))
         except Exception as exc:
             result["output"] = str(exc)
         self.completed.emit(result)

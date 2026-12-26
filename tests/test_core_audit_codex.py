@@ -109,7 +109,7 @@ def test_playlist_sorting_cache_belongs_to_one_context(monkeypatch):
     assert len(calls) == 2
 
 
-def test_verified_set_rejects_a_candidate_with_a_source_decoder_error(monkeypatch, tmp_path):
+def test_verified_set_reports_source_decoder_error_separately(monkeypatch, tmp_path):
     from hpg_core import transition_renderer, verified_playlist
     from hpg_core.ai_models import native_audio_reader
 
@@ -123,8 +123,10 @@ def test_verified_set_rejects_a_candidate_with_a_source_decoder_error(monkeypatc
     def render(spec, destination):
         transition_renderer._load_segment("damaged.wav", 0.0, 1.0, 44100)
 
-    assert not verified_playlist._renders_audibly(render, tmp_path / "clip.wav",
-                                                   None, None, None)
+    # Die Suche muss eine defekte Datei von einem ungeeigneten Mixpunkt unterscheiden.
+    with pytest.raises(transition_renderer.TransitionSourceError, match=r"damaged\.wav.*source cannot be decoded") as error:
+        verified_playlist._renders_audibly(render, tmp_path / "clip.wav", None, None, None)
+    assert isinstance(error.value.__cause__, native_audio_reader.NativeContractError)
 
 
 def test_accelerated_incoming_audio_fills_the_requested_post_roll(monkeypatch):

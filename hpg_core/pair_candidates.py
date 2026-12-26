@@ -1700,50 +1700,31 @@ def rank_pair_candidates(track_a: Track, track_b: Track, *, bpm_tolerance: float
         else list(schema_rang)
     )
     w = wahl if wahl is not None else candidate_choices.hole(track_a.filePath, track_b.filePath)
+    wahl_ungueltig_grund = ""
+    # Eingebettete Set-Wahlen umgehen den Store. Nur die echte Altform
+    # ohne Version und Auditfelder darf ohne Audit bevorzugt werden.
+    if w and ("version" in w or any(feld in w for feld in candidate_choices._AUDITFELDER)):
+        if (w.get("version") != candidate_choices._AUDIT_VERSION
+                or not all(feld in w for feld in candidate_choices._AUDITFELDER)):
+            wahl_ungueltig_grund = "audit_snapshot_ungueltig"
+            w = {}
     gate_rejections = set()
     abgelehnt = []
-    paare = build_pair_candidates(
-        track_a, track_b, energy_direction=energy_direction, harmonic_strictness=harmonic_strictness,
+    build_options = dict(
+        energy_direction=energy_direction, harmonic_strictness=harmonic_strictness,
         allow_experimental=allow_experimental, tolerances=tolerances, bass_swap_geplant=True,
         schema_rang=effektiver_schema_rang, quality_rejections=abgelehnt,
         **({'gate_rejections': gate_rejections} if rejection_reasons is not None else {}),
-        **({'preserve_choice': w} if w else {}),
         **({'render_reserve': True} if render_reserve else {}),
         **({'exhaustive': True} if exhaustive else {}),
         **({'max_combinations': max_combinations} if max_combinations is not None else {}))
-    if not paare:
-        if rejection_reasons is not None:
-            rejection_reasons.extend(_rejection_description(track_a, track_b, abgelehnt))
-            missing_anchors = [
-                track.fileName or track.filePath
-                for side, track in (("a", track_a), ("b", track_b))
-                if f"phrase_anchor_{side}" in gate_rejections
-            ]
-            if missing_anchors:
-                rejection_reasons[:] = [
-                    "Taktanfang unsicher",
-                    "Kein verwendbarer Takt-/Phrasenanker: " + ", ".join(missing_anchors) + ".",
-                    "Lokale Groove- und Bassmesswerte allein geben kein Phrasenraster frei.",
-                ]
-            if "genre_world" in gate_rejections:
-                rejection_reasons[:] = [
-                    "Verschiedene Richtungen werden nicht gemischt",
-                    "; ".join(f"{track.fileName or track.filePath}: {genre_world(track)}"
-                              for track in (track_a, track_b)) + ".",
-                ]
-            if "native_beat_gap" in gate_rejections:
-                native_reason = "Native Beatfolge im Übergangsfenster unregelmäßig oder unvollständig."
-                if not abgelehnt:
-                    rejection_reasons[:] = ["Keine durchgehend belegte Beatfolge", native_reason]
-                else:
-                    rejection_reasons.append(native_reason)
-        return []
+    paare = build_pair_candidates(
+        track_a, track_b, **build_options, **({'preserve_choice': w} if w else {}))
     treffer = None
-    wahl_ungueltig_grund = ""
-    if w:
+    if w and paare:
         try:
             w_out, w_in, w_bars = float(w.get("t_out", -1)), float(w.get("t_in", -1)), int(w.get("blend_bars", -1))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             w_out, w_in, w_bars = -1.0, -1.0, -1
         for p in paare:
             if (abs(p.t_out - w_out) <= QUANTIZE_TOLERANCE_SEC and abs(p.t_in - w_in) <= QUANTIZE_TOLERANCE_SEC
@@ -1752,7 +1733,7 @@ def rank_pair_candidates(track_a: Track, track_b: Track, *, bpm_tolerance: float
                 break
         if treffer is None:
             wahl_ungueltig_grund = "kandidat_nicht_mehr_vorhanden"
-        elif w.get("version") == 2:
+        elif w.get("version") == candidate_choices._AUDIT_VERSION:
             try:
                 auditwerte = (
                     ("bpm_a", float(track_a.bpm), float(w["bpm_a"])),
@@ -1788,6 +1769,38 @@ def rank_pair_candidates(track_a: Track, track_b: Track, *, bpm_tolerance: float
                 track_b.filePath,
                 wahl_ungueltig_grund,
             )
+            # Die Wahl kann eine Kurzblende oder ein weiteres Zeitpaar
+            # freigeschaltet haben. Ohne diese Ausnahme neu auswaehlen.
+            gate_rejections.clear()
+            abgelehnt.clear()
+            paare = build_pair_candidates(track_a, track_b, **build_options)
+    if not paare:
+        if rejection_reasons is not None:
+            rejection_reasons.extend(_rejection_description(track_a, track_b, abgelehnt))
+            missing_anchors = [
+                track.fileName or track.filePath
+                for side, track in (("a", track_a), ("b", track_b))
+                if f"phrase_anchor_{side}" in gate_rejections
+            ]
+            if missing_anchors:
+                rejection_reasons[:] = [
+                    "Taktanfang unsicher",
+                    "Kein verwendbarer Takt-/Phrasenanker: " + ", ".join(missing_anchors) + ".",
+                    "Lokale Groove- und Bassmesswerte allein geben kein Phrasenraster frei.",
+                ]
+            if "genre_world" in gate_rejections:
+                rejection_reasons[:] = [
+                    "Verschiedene Richtungen werden nicht gemischt",
+                    "; ".join(f"{track.fileName or track.filePath}: {genre_world(track)}"
+                              for track in (track_a, track_b)) + ".",
+                ]
+            if "native_beat_gap" in gate_rejections:
+                native_reason = "Native Beatfolge im Übergangsfenster unregelmäßig oder unvollständig."
+                if not abgelehnt:
+                    rejection_reasons[:] = ["Keine durchgehend belegte Beatfolge", native_reason]
+                else:
+                    rejection_reasons.append(native_reason)
+        return []
     for p in paare:
         p.flags["gespeicherte_wahl"] = p is treffer
         p.flags["gespeicherte_wahl_ungueltig"] = bool(wahl_ungueltig_grund)

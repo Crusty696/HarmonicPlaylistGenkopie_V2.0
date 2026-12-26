@@ -1,7 +1,7 @@
 """Portable HPG playlist results, including the actual transition plans."""
 import json
 import os
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -29,6 +29,18 @@ def _decode_v1_track(row):
 def save_result(path, result):
     tracks = {track.track_id: i for i, track in enumerate(result.tracks)}
 
+    def internal_pair(key):
+        # Die Profilwahl enthält auch Paare anderer Sets. Nur beide Endpunkte
+        # vergleichen, damit interne Nichtnachbarn beim Umsortieren erhalten bleiben.
+        pair = key.split("||") if isinstance(key, str) else key
+        return (isinstance(pair, (tuple, list)) and len(pair) == 2
+                and all(isinstance(path, str) and path in tracks for path in pair))
+
+    result = replace(result, candidate_choice_snapshot=tuple(
+        entry for entry in result.candidate_choice_snapshot
+        if isinstance(entry, tuple) and len(entry) == 2 and internal_pair(entry[0])
+    ))
+
     def encode(value):
         name = type(value).__name__
         if isinstance(value, Track):
@@ -53,22 +65,58 @@ def save_result(path, result):
 def load_result(path):
     with open(path, encoding="utf8") as f:
         payload = json.load(f)
-    if payload["version"] != 1:
+    if not isinstance(payload, dict) or payload.get("version") != 1:
         raise ValueError("Unbekannte HPG-Setversion")
-    tracks = [_decode_v1_track(row) for row in payload["tracks"]]
+    raw_tracks = payload.get("tracks")
+    if not isinstance(raw_tracks, list) or "result" not in payload:
+        raise ValueError("Unvollständiges HPG-Set")
+    tracks = [_decode_v1_track(row) for row in raw_tracks]
 
     def decode(value):
         if not isinstance(value, dict):
             return value
         if "track" in value:
-            return tracks[value["track"]]
+            idx = value["track"]
+            if isinstance(idx, bool) or not isinstance(idx, int) or not (0 <= idx < len(tracks)):
+                raise ValueError("Ungültiger Track-Verweis im HPG-Set")
+            return tracks[idx]
         if "seq" in value:
-            return _SEQUENCES[value["seq"]](decode(x) for x in value["items"])
-        return _TYPES[value["type"]](**{k: decode(v) for k,v in value["fields"].items()})
+            seq_name = value["seq"]
+            items = value.get("items")
+            if not isinstance(seq_name, str) or seq_name not in _SEQUENCES or not isinstance(items, list):
+                raise ValueError("Beschädigte Sequenz im HPG-Set")
+            return _SEQUENCES[seq_name](decode(x) for x in items)
+        type_name = value.get("type")
+        type_fields = value.get("fields")
+        if not isinstance(type_name, str) or type_name not in _TYPES or not isinstance(type_fields, dict):
+            raise ValueError("Unbekannter oder beschädigter Objekttyp im HPG-Set")
+        try:
+            return _TYPES[type_name](**{k: decode(v) for k, v in type_fields.items()})
+        except TypeError as exc:
+            raise ValueError("Beschädigte Felder im HPG-Set") from exc
 
     result = decode(payload["result"])
-    if not isinstance(result, pr.PlaylistGenerationResult) or len(result.recommendations) != len(result.tracks)-1:
+    expected_recs = max(0, len(result.tracks) - 1) if isinstance(result, pr.PlaylistGenerationResult) else -1
+    if not isinstance(result, pr.PlaylistGenerationResult) or len(result.recommendations) != expected_recs:
         raise ValueError("Unvollständiges HPG-Set")
+    if (not isinstance(result.occurrences, tuple)
+            or len(result.occurrences) != len(result.tracks)
+            or any(not isinstance(item, pr.TrackOccurrence) or item.track is not track
+                   for item, track in zip(result.occurrences, result.tracks))):
+        raise ValueError("Widersprüchliche Track-Verweise im HPG-Set")
+    ids = [item.occurrence_id for item in result.occurrences]
+    if (len(set(ids)) != len(ids) or not isinstance(result.boundaries, tuple)
+            or len(result.boundaries) != expected_recs):
+        raise ValueError("Widersprüchliche Übergangsverweise im HPG-Set")
+    # Die Vorschau nutzt die Empfehlung, die gespeicherte Wahl den Paarverweis.
+    # Beide müssen zum selben benachbarten Titelpaar gehören.
+    for i, (rec, edge) in enumerate(zip(result.recommendations, result.boundaries)):
+        if (not isinstance(rec, pr.ImmutableRecommendationSnapshot)
+                or not isinstance(edge, pr.BoundaryResult)
+                or rec.index != i or edge.index != i
+                or rec.from_occurrence_id != ids[i] or edge.from_occurrence_id != ids[i]
+                or rec.to_occurrence_id != ids[i + 1] or edge.to_occurrence_id != ids[i + 1]):
+            raise ValueError("Widersprüchliche Übergangsverweise im HPG-Set")
     return result
 
 

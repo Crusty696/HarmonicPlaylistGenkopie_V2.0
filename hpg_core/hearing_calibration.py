@@ -468,7 +468,8 @@ def export_proposal(proposal, target):
                  candidate_choices._pfad().resolve()}
     if proposal["binding"]["cache_path"] is not None:
         protected.add(Path(proposal["binding"]["cache_path"]))
-    if any(str(target).startswith(str(path)) for path in protected):
+    target_key = os.path.normcase(target)
+    if any(target_key.startswith(os.path.normcase(path)) for path in protected):
         raise ValueError("Geschuetzte Praeferenz-/Cache-Datei ist kein Berichtsziel")
     fd, temporary = tempfile.mkstemp(prefix=".hpg-report-", suffix=".tmp", dir=target.parent)
     try:
@@ -508,7 +509,11 @@ def apply_proposal(proposal, cancel=None):
     persisted = False
     try:
         actual = strict_json_bytes(path.read_bytes())
-        persisted = all(all(actual.get(genre, {}).get(key) == value for key, value in block.items()) for genre, block in updates.items())
+        persisted = isinstance(actual, dict) and all(
+            isinstance(actual.get(genre), dict)
+            and all(actual[genre].get(key) == value for key, value in block.items())
+            for genre, block in updates.items()
+        )
     except (OSError, ValueError, TypeError):
         pass
     return {"persisted": persisted, "effective_reload": persisted and not error, "error": error, "path": str(path)}

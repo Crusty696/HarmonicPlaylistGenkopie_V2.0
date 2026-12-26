@@ -472,7 +472,9 @@ def test_gui26_schliessen_verwirft_aufgeschobenen_wechsel(qtbot, sequenz):
     _pruefung_beenden(qtbot, sequenz)
     assert sequenz.clip_index == 0
     assert len(RenderThread.instanzen) == 1
-    assert sequenz.gespeichert == []
+    assert sequenz.gespeichert == [
+        ("/transition-note", {"transition_id": "v1t1", "dimension": "gesamt_note", "note": 5})]
+    assert _gesamtnoten(sequenz) == ["5", "3"]
     assert sequenz.beendet == [(0, None, None)]
 
 

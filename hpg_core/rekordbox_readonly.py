@@ -21,6 +21,34 @@ class RekordboxAnlzReadError(RuntimeError):
 
 _ERROR = "Rekordbox read-only access unavailable"
 
+# Nur Taktraster und Phrasen werden gelesen. Die uebrigen Teile sind vor allem
+# Wellenformen; ihr Zerlegen kostete rund 0,1 s je Titel und Lauf.
+_USED_ANLZ_TAGS = frozenset((b"PQTZ", b"PQT2", b"PSSI"))
+
+
+def _used_anlz_part(raw):
+    """Dieselbe ANLZ-Datei ohne die ungenutzten Teile.
+
+    Bei jeder Unstimmigkeit im Aufbau bleiben die Originalbytes, dann urteilt
+    allein der Parser.
+    """
+    def number(offset):
+        return int.from_bytes(raw[offset:offset + 4], "big")
+
+    header, length = number(4), number(8)
+    if raw[:4] != b"PMAI" or not 12 <= header <= length <= len(raw):
+        return raw
+    parts, position = [], header
+    while position < length:
+        size = number(position + 8)
+        if size < 12 or position + size > length:
+            return raw
+        if raw[position:position + 4] in _USED_ANLZ_TAGS:
+            parts.append(raw[position:position + size])
+        position += size
+    body = b"".join(parts)
+    return raw[:8] + (header + len(body)).to_bytes(4, "big") + raw[12:header] + body
+
 
 def _fail():
     raise ReadOnlyRekordboxError(_ERROR) from None
@@ -178,6 +206,7 @@ class ReadOnlyRekordboxDatabase:
         self._unlock = unlock
         self._closed = False
         self._lock = threading.RLock()
+        self._analysis_paths = None  # (Dateistand, {ID: AnalysisDataPath})
 
     def _check(self):
         if self._closed:
@@ -187,6 +216,7 @@ class ReadOnlyRekordboxDatabase:
         with self._lock:
             self._closed = True
             self._key = None
+            self._analysis_paths = None
 
     def __enter__(self):
         self._check()
@@ -268,14 +298,36 @@ class ReadOnlyRekordboxDatabase:
             pass
         _fail()
 
+    def _analysis_data_path(self, content):
+        """Analysepfad eines Titels; je Dateistand der Datenbank nur eine Abfrage.
+
+        Jede Abfrage entschluesselt neu (rund 0,1 s). Sperren und Journalpruefung
+        gelten weiterhin bei jedem Aufruf.
+        """
+        def stamp():
+            stat = self._path.stat()
+            return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+        with _guard(self._path):
+            current = stamp()
+        if self._analysis_paths is None or self._analysis_paths[0] != current:
+            from pyrekordbox.db6.tables import DjmdContent
+            paths = self._run(lambda session: {
+                str(identifier): path for identifier, path in session.query(
+                    DjmdContent.ID, DjmdContent.AnalysisDataPath)})
+            if stamp() != current:
+                _fail()
+            self._analysis_paths = current, paths
+        return self._analysis_paths[1].get(str(content))
+
     def _anlz_paths(self, content):
         """Sichere Abwesenheit ist normal; Traversal und Links bleiben gesperrt."""
         from pyrekordbox.anlz import get_anlz_paths
 
-        row = self.get_content(ID=content)
-        if row is None or not row.AnalysisDataPath:
+        data_path = self._analysis_data_path(content)
+        if not data_path:
             return {}
-        relative = PureWindowsPath(row.AnalysisDataPath)
+        relative = PureWindowsPath(data_path)
         if relative.drive or ".." in relative.parts:
             _fail()
         relative = Path(str(relative).lstrip("\\/").replace("\\", "/"))
@@ -312,7 +364,7 @@ class ReadOnlyRekordboxDatabase:
         with _file_guard(path):
             raw = path.read_bytes()
             try:
-                parsed = AnlzFile.parse(raw)
+                parsed = AnlzFile.parse(_used_anlz_part(raw))
             except Exception:
                 failed = True
         # Ausserhalb des except-Blocks: keine vertraulichen Fehlerkontexte.

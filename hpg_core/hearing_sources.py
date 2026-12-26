@@ -7,6 +7,8 @@ import io
 import json
 import math
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
@@ -122,13 +124,29 @@ def normalize_source_roots(roots: tuple[Path, ...]) -> tuple[Path, ...]:
     return tuple(normalized)
 
 
+_cancelled: ContextVar[Callable[[], bool] | None] = ContextVar("hearing_cancelled", default=None)
+
+
+@contextmanager
+def cancellable_hashes(cancelled: Callable[[], bool]):
+    """Abbruch nur für die Quellenprüfung des aufrufenden Workers."""
+    token = _cancelled.set(cancelled)
+    try:
+        yield
+    finally:
+        _cancelled.reset(token)
+
+
 def _fingerprint(path: Path) -> dict:
+    cancelled = _cancelled.get()
     before = path.stat()
     if not path.is_file():
         raise SourceValidationError(f"Quelle ist keine Datei: {path}")
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            if cancelled is not None and cancelled():
+                raise InterruptedError("Quellenprüfung abgebrochen")
             digest.update(chunk)
     after = path.stat()
     signature = lambda s: (s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_ino, s.st_dev)
@@ -235,7 +253,7 @@ class SourceRenderSink:
     def sources(self) -> dict:
         return strict_json_bytes(json.dumps(self._sources, allow_nan=False).encode())
 
-    def emit(self, spec: TransitionClipSpec, target: Path) -> None:
+    def emit(self, spec: TransitionClipSpec, target: Path, *, before_commit=None) -> None:
         try:
             self.checkpoint()
             if self.failure is not None:
@@ -268,6 +286,9 @@ class SourceRenderSink:
                     raise SourceValidationError(f"Quelle seit erster Referenz veraendert: {path_text}")
                 additions[path_text] = entry
             self.checkpoint()
+            if before_commit is not None:
+                before_commit(spec, additions)
+                self.checkpoint()
             self._sources.update(additions)
             self._specs[logical] = payload
         except Exception as exc:
@@ -370,7 +391,7 @@ def _candidate_metadata(root, specs, rt):
     from tools.audit_candidate_set import _load_manifest
     producer = _json_file(root / rt.KANDIDATEN_MANIFEST_NAME)
     try:
-        producer = _load_manifest(root / rt.KANDIDATEN_MANIFEST_NAME)
+        producer = _load_manifest(root / rt.KANDIDATEN_MANIFEST_NAME, require_current_build=False)
     except ValueError as exc:
         raise SourceValidationError(str(exc)) from exc
     rows = _read_csv(root / "merkmale.csv", rt.MERKMALE_KANDIDATEN_SPALTEN,

@@ -168,10 +168,37 @@ def test_help_preserves_every_prototype_attribute():
             if tag == "i" and attributes.get("class") == "info":
                 entries.append(tuple(attributes[f"data-{field}"] for field in ("was", "wie", "wozu", "extra")))
 
+    # Nur „Wie“ weicht ab. Die Audioprüfung ist ab Start eingeschaltet.
+    # Vier Prozesse sind die Startgrenze, ab 20 Dateien sind bis zu zwölf möglich.
+    old_how = {
+        "verify_audio": "Ein für das endgültige Set. Der Lauf dauert dann deutlich länger.",
+        "analysis_workers": "Automatisch nimmt höchstens 4. Mehr ist schneller, braucht aber mehr Arbeitsspeicher.",
+    }
+    current = {
+        "verify_audio": (
+            "Jeder Übergang wird zur Probe gerendert; passt er nicht, wird eine Alternative gesucht.",
+            "Ab Start eingeschaltet. Ausgeschaltet geht es schneller, die Übergänge sind dann aber nur berechnet.",
+            "Damit nur Übergänge in der Playlist stehen, die auch als Audio funktionieren.",
+            "",
+        ),
+        "analysis_workers": (
+            "Wie viele Titel gleichzeitig analysiert werden.",
+            "Die Automatik startet mit bis zu 4 Prozessen. Sie kann die Zahl ab 20 Dateien "
+            "je nach CPU und freiem Arbeitsspeicher auf bis zu 12 erhöhen.",
+            "Hochstellen bei großen Sammlungen, wenn der PC sonst nichts zu tun hat.",
+            "",
+        ),
+    }
+    for key, expected in current.items():
+        assert HELP[key] == expected
+
     prototype = Path(__file__).resolve().parents[1] / ".team/gui-entwurf.html"
     if prototype.is_file():
         HelpParser().feed(prototype.read_text(encoding="utf-8"))
-        assert HELP == dict(zip(keys, entries, strict=True))
+        original = dict(zip(keys, entries, strict=True))
+        for key, (what, _, why, extra) in current.items():
+            assert original[key] == (what, old_how[key], why, extra)
+        assert HELP == original | current
     assert set(HELP) == set(keys)
     assert all(len(entry) == 4 and all(entry[:3]) for entry in HELP.values())
 

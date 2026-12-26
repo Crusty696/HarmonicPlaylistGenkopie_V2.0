@@ -49,6 +49,7 @@ import sys
 import tempfile
 import time
 import uuid
+from fractions import Fraction
 from pathlib import Path
 from urllib.parse import quote
 
@@ -301,6 +302,7 @@ def maximin_auswahl(
     anzahl: int,
     seed: int = STANDARD_SEED,
     start: int | None = None,
+    *, checkpoint: Callable[[], None] | None = None,
 ) -> list[int]:
     """Maximin-Auswahl (farthest-point sampling) im Merkmalsraum.
 
@@ -312,6 +314,8 @@ def maximin_auswahl(
 
     Gibt die Indizes der gewaehlten Kandidaten zurueck.
     """
+    if checkpoint is not None:
+        checkpoint()
     punkte = np.asarray(vektoren, dtype=float)
     if punkte.size == 0:
         return []
@@ -326,6 +330,8 @@ def maximin_auswahl(
     # Kleinster Abstand jedes Kandidaten zu der bereits gewaehlten Menge.
     min_abstand = np.linalg.norm(punkte - punkte[start], axis=1)
     min_abstand[start] = -1.0
+    if checkpoint is not None:
+        checkpoint()
 
     while len(gewaehlt) < anzahl:
         naechster = int(np.argmax(min_abstand))
@@ -336,6 +342,8 @@ def maximin_auswahl(
             min_abstand, np.linalg.norm(punkte - punkte[naechster], axis=1)
         )
         min_abstand[naechster] = -1.0
+        if checkpoint is not None:
+            checkpoint()
     return gewaehlt
 
 
@@ -1067,6 +1075,7 @@ def _gueltige_bpm(value) -> float | None:
 def sammle_kandidaten(
     tracks: list[Track], bpm_toleranz: float = STANDARD_BPM_TOLERANZ,
     energy_direction: str | None = None,
+    search_progress=None, checkpoint=None,
     *, scoring_snapshot: dict | None = None,
     a_indizes=None,
 ) -> list[dict]:
@@ -1092,7 +1101,9 @@ def sammle_kandidaten(
 
     if a_indizes is None:
         a_indizes = range(len(tracks))
-    for a_index in a_indizes:
+    for completed, a_index in enumerate(a_indizes):
+        if search_progress is not None:
+            search_progress(completed)
         a = tracks[a_index]
         a_bpm = normalisierte_bpm[a_index]
         if a_bpm is None:
@@ -1119,7 +1130,9 @@ def sammle_kandidaten(
             rechts = bisect_right(bpm_werte, obergrenze)
             b_indizes.update(index for _bpm, index in bpm_index[links:rechts])
 
-        for b_index in sorted(b_indizes):
+        for offset, b_index in enumerate(sorted(b_indizes)):
+            if checkpoint is not None and offset % 16 == 0:
+                checkpoint()
             b = tracks[b_index]
             if a.filePath == b.filePath:
                 continue
@@ -1162,23 +1175,37 @@ def sammle_kandidaten(
                     "zusatz": zusatz, "pair_candidates": pcs,
                 }
             )
+    if search_progress is not None:
+        search_progress(len(a_indizes))
     return kandidaten
 
 
 def _sammle_kandidaten_chunk(auftrag) -> list[dict]:
-    tracks, indizes, bpm_toleranz, energy_direction, scoring_snapshot = auftrag
+    tracks, indizes, bpm_toleranz, energy_direction, scoring_snapshot, control = auftrag
+
+    def checkpoint():
+        if control[0].is_set():
+            raise InterruptedError("Paarsuche abgebrochen")
+
+    def report(done):
+        checkpoint()
+        if done:
+            control[1].put(done)
+
     return sammle_kandidaten(
         tracks,
         bpm_toleranz,
         energy_direction,
         scoring_snapshot=scoring_snapshot,
         a_indizes=indizes,
+        checkpoint=checkpoint if control else None,
+        search_progress=report if control else None,
     )
 
 
 def sammle_kandidaten_parallel(
     tracks: list[Track], bpm_toleranz: float, energy_direction: str | None,
-    *, scoring_snapshot: dict, workers: int,
+    *, scoring_snapshot: dict, workers: int, search_args=None,
 ) -> list[dict]:
     """Teilt nur die unabhaengigen A-Tracks auf hoechstens vier Prozesse."""
     workers = max(1, min(4, int(workers), len(tracks)))
@@ -1186,14 +1213,47 @@ def sammle_kandidaten_parallel(
         return sammle_kandidaten(
             tracks, bpm_toleranz, energy_direction,
             scoring_snapshot=scoring_snapshot,
+            search_progress=(lambda n: _producer_progress(search_args, "Paarsuche", n, len(tracks)))
+            if search_args is not None else None,
+            checkpoint=(lambda: _producer_checkpoint(search_args)) if search_args is not None else None,
         )
-    chunks = [list(range(i, len(tracks), workers)) for i in range(workers)]
+    # Beide Pool-Pfade liefern in Auftragsreihenfolge. Zusammenhaengende
+    # A-Bereiche erhalten die seriellen Kandidatenindizes fuer Maximin.
+    chunks = [
+        list(range(i * len(tracks) // workers, (i + 1) * len(tracks) // workers))
+        for i in range(workers)
+    ]
     auftraege = [
         (tracks, chunk, bpm_toleranz, energy_direction, scoring_snapshot)
         for chunk in chunks if chunk
     ]
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        teile = list(pool.map(_sammle_kandidaten_chunk, auftraege))
+    if search_args is None:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            teile = list(pool.map(_sammle_kandidaten_chunk, [job + (None,) for job in auftraege]))
+    else:
+        import multiprocessing
+        from queue import Empty
+
+        _producer_progress(search_args, "Paarsuche", 0, len(tracks))
+        with multiprocessing.Manager() as manager, ProcessPoolExecutor(max_workers=workers) as pool:
+            stop, updates = manager.Event(), manager.Queue()
+            futures = [pool.submit(_sammle_kandidaten_chunk, job + ((stop, updates),)) for job in auftraege]
+            try:
+                completed = 0
+                while completed < len(tracks):
+                    _producer_checkpoint(search_args)
+                    try:
+                        updates.get(timeout=.1)
+                    except Empty:
+                        for future in futures:
+                            if future.done():
+                                future.result()
+                        continue
+                    completed += 1
+                    _producer_progress(search_args, "Paarsuche", completed, len(tracks))
+                teile = [future.result() for future in futures]
+            finally:
+                stop.set()
     return [kandidat for teil in teile for kandidat in teil]
 
 
@@ -1394,6 +1454,10 @@ def _validiere_transition_type(value: object) -> str:
     return value
 
 
+class _InsufficientCrossfadeReserve(ValueError):
+    """Der gewählte Übergang passt vor dem Rendern nicht in die Restlaufzeit."""
+
+
 def rendere_paar(
     kandidat: dict,
     pair_id: str,
@@ -1501,7 +1565,7 @@ def rendere_paar(
         plan_mix_in,
     )
     if min(rest_a, rest_b) < plan_overlap:
-        raise ValueError(
+        raise _InsufficientCrossfadeReserve(
             f"Crossfade von {plan_overlap:.0f} s passt nicht "
             f"(Rest A {rest_a:.1f} s, Rest B {rest_b:.1f} s)"
         )
@@ -1563,6 +1627,12 @@ def _publiziere_staging(staging: Path, ziel: Path) -> None:
                     f"publiziert werden: {ziel}"
                 ) from exc
             time.sleep(PUBLISH_PERMISSION_BACKOFF_SECONDS[versuch])
+
+
+def _prepare_failure(args, message: str) -> int:
+    args.hpg_error = message
+    print(message)
+    return 1
 
 
 def _producer_checkpoint(args: argparse.Namespace) -> None:
@@ -2121,8 +2191,12 @@ def _befehl_prepare_dramaturgie_intern(args: argparse.Namespace) -> int:
                 _producer_checkpoint(args)
             except InterruptedError:
                 raise
-            except TransitionRejectedError as exc:
+            except Exception as exc:
                 if render_sink is not None:
+                    skip = getattr(args, "hpg_skip_rejected", None)
+                    if skip is None or not skip(exc):
+                        raise
+                elif not isinstance(exc, TransitionRejectedError):
                     raise
                 logger.info(
                     "Uebergang %s fuer %s uebersprungen: %s",
@@ -2862,6 +2936,7 @@ def _befehl_prepare_kandidaten_intern(args: argparse.Namespace) -> int:
         energy_direction,
         scoring_snapshot=scoring_snapshot,
         workers=getattr(args, "workers", 1),
+        search_args=args if hasattr(args, "hpg_cancel") or hasattr(args, "hpg_progress") else None,
     )
     if getattr(args, "nur_genre", None):
         kandidaten = filtere_nach_genre(kandidaten, args.nur_genre)
@@ -2872,8 +2947,7 @@ def _befehl_prepare_kandidaten_intern(args: argparse.Namespace) -> int:
         )
     print(f"Paare nach Gates: {len(kandidaten)}")
     if not kandidaten:
-        print("Keine Paare — nichts zu rendern.")
-        return 1
+        return _prepare_failure(args, "Keine Paare — nichts zu rendern.")
     vektor_faktoren = (
         KANDIDATEN_TEILWERTE
         if all(all(n in k["merkmale"] for n in KANDIDATEN_TEILWERTE) for k in kandidaten)
@@ -2892,6 +2966,7 @@ def _befehl_prepare_kandidaten_intern(args: argparse.Namespace) -> int:
         ),
         seed=args.seed,
         start=profil_start,
+        checkpoint=getattr(getattr(args, "hpg_cancel", None), "checkpoint", None),
     )
     if getattr(args, "auswahlprofil", None):
         # Zuerst neue Tracks und die vom alten Hoertest besser prognostizierten
@@ -3083,13 +3158,13 @@ def _befehl_prepare_kandidaten_intern(args: argparse.Namespace) -> int:
         paare_fertig += 1
         _producer_progress(args, "kandidaten", paare_fertig, int(args.anzahl))
     if paare_fertig != args.anzahl:
-        print(
+        message = (
             f"Satz unvollstaendig: {paare_fertig} von {args.anzahl} Paaren "
             "konnten vollstaendig vorbereitet werden; nichts veroeffentlicht."
         )
         if getattr(args, "tracks_einmalig", False):
-            print("Track-Einmalregel blieb aktiv; kein Track wurde fuer ein Ersatzpaar doppelt benutzt.")
-        return 1
+            message += " Track-Einmalregel blieb aktiv; kein Track wurde fuer ein Ersatzpaar doppelt benutzt."
+        return _prepare_failure(args, message)
     bewertung_spalten = (
         BEWERTUNG_DREINOTEN_SPALTEN
         if bool(getattr(args, "dreinoten_pilot", False))
@@ -3179,14 +3254,17 @@ def _befehl_prepare_intern(args: argparse.Namespace) -> int:
         tracks = tracks_fuer_genre(tracks, args.nur_genre)
 
     energy_direction = getattr(args, "energy_direction", None)
-    kandidaten = sammle_kandidaten(tracks, args.bpm_toleranz, energy_direction)
+    callbacks = ()
+    if getattr(args, "hpg_cancel", None) is not None or getattr(args, "hpg_progress", None) is not None:
+        callbacks = (lambda n: _producer_progress(args, "Paarsuche", n, len(tracks)),
+                     lambda: _producer_checkpoint(args))
+    kandidaten = sammle_kandidaten(tracks, args.bpm_toleranz, energy_direction, *callbacks)
     print(f"Mixbare Kandidatenpaare mit vollstaendigen Faktoren: {len(kandidaten)}")
     if getattr(args, "nur_genre", None):
         kandidaten = filtere_nach_genre(kandidaten, args.nur_genre)
         print(f"davon reine {args.nur_genre}-Uebergaenge: {len(kandidaten)}")
     if not kandidaten:
-        print("Keine Kandidaten — nichts zu rendern.")
-        return 1
+        return _prepare_failure(args, "Keine Kandidaten — nichts zu rendern.")
 
     # Nur die vier NEUEN Faktoren spannen den Auswahlraum auf: fuer sie soll
     # der Hoertest Kontrast liefern.
@@ -3195,8 +3273,10 @@ def _befehl_prepare_intern(args: argparse.Namespace) -> int:
     # weitere Kandidat deckt die naechstgroesste Luecke. Ein Paar, dessen
     # Crossfade nicht passt oder dessen Render scheitert, wird so vom
     # naechstbesten ersetzt, statt den Satz zu verkleinern.
-    reserve = maximin_auswahl(vektoren, args.anzahl * RESERVE_FAKTOR,
-                              seed=args.seed)
+    reserve = maximin_auswahl(
+        vektoren, args.anzahl * RESERVE_FAKTOR, seed=args.seed,
+        checkpoint=getattr(getattr(args, "hpg_cancel", None), "checkpoint", None),
+    )
 
     bewertung_zeilen: list[dict] = []
     merkmal_zeilen: list[dict] = []
@@ -3229,8 +3309,10 @@ def _befehl_prepare_intern(args: argparse.Namespace) -> int:
         except InterruptedError:
             raise
         except Exception as exc:  # noqa: BLE001 — ein defekter Clip darf den Lauf nicht abbrechen
-            if render_sink is not None:
-                raise
+            if render_sink is not None and not isinstance(exc, _InsufficientCrossfadeReserve):
+                skip = getattr(args, "hpg_skip_rejected", None)
+                if skip is None or not skip(exc):
+                    raise
             fehlgeschlagen += 1
             logger.warning("Paar %s uebersprungen: %s", pair_id, exc)
             print(f"    uebersprungen: {exc}")
@@ -3268,11 +3350,11 @@ def _befehl_prepare_intern(args: argparse.Namespace) -> int:
         _producer_progress(args, "einzel", len(merkmal_zeilen), int(args.anzahl))
 
     if len(merkmal_zeilen) != args.anzahl:
-        print(
-            f"Satz unvollstaendig: {len(merkmal_zeilen)} von {args.anzahl} Clips "
+        return _prepare_failure(
+            args, f"Satz unvollstaendig: {len(merkmal_zeilen)} von {args.anzahl} Clips "
             "konnten gerendert werden; nichts veroeffentlicht."
+            + (f" {fehlgeschlagen} Hörproben nicht renderbar." if fehlgeschlagen else "")
         )
-        return 1
 
     schreibe_csv(out / "bewertung.csv", ("pair_id", "clip", "bewertung"),
                  bewertung_zeilen)
@@ -4298,13 +4380,14 @@ def bootstrap_paarvergleich(X_diff, gruppen, l2=L2_STAERKE, ziehungen=BOOTSTRAP_
 
 
 def trefferquote_paarvergleich(beta: np.ndarray, zeilen: list[dict], merkmale) -> tuple[float | None, float | None]:
-    """Anteil Paare, deren gewaehlter Clip den hoechsten Modell-Nutzen hat;
-    zweiter Wert = Zufallsbasis (Mittel von 1/Clips je Paar)."""
+    """Bei k Clips mit hoechstem Modell-Nutzen zaehlt die Wahl eines davon 1/k.
+    Zweiter Wert = Zufallsbasis (Mittel von 1/Clips je Paar)."""
     namen = list(merkmale)
     je_paar: dict[str, list[dict]] = {}
     for z in zeilen:
         je_paar.setdefault(z["pair_id"], []).append(z)
-    treffer, basis, n = 0, 0.0, 0
+    # Erst nach dem Mitteln runden, damit Gleichstand die strikte Freigabe sperrt.
+    treffer, basis, n = Fraction(), Fraction(), 0
     for clips in je_paar.values():
         sieger = [c for c in clips if c["gewaehlt"]]
         if (
@@ -4313,13 +4396,15 @@ def trefferquote_paarvergleich(beta: np.ndarray, zeilen: list[dict], merkmale) -
         ):
             continue
         nutzen = [float(np.array([c["merkmale"][m] for m in namen]) @ beta) for c in clips]
-        if clips[int(np.argmax(nutzen))] is sieger[0]:
-            treffer += 1
-        basis += 1.0 / len(clips)
+        maximum = max(nutzen)
+        spitze = [clip for clip, wert in zip(clips, nutzen) if wert == maximum]
+        if any(clip is sieger[0] for clip in spitze):
+            treffer += Fraction(1, len(spitze))
+        basis += Fraction(1, len(clips))
         n += 1
     if n == 0:
         return None, None
-    return treffer / n, basis / n
+    return float(treffer / n), float(basis / n)
 
 
 def gewichte_aus_paarvergleich(namen, intervalle, identifizierbar, toleranz_gewichte: dict) -> dict[str, float]:

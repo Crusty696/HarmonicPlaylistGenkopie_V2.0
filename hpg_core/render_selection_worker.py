@@ -9,7 +9,7 @@ from pathlib import Path
 from PyQt6.QtCore import QThread, pyqtSignal
 
 
-def _child(sender, result, index, timeout, weighted_preview=False):
+def _child(sender, result, index, timeout, weighted_preview=False, preserve_neighbors=False, rejections=None):
     try:
         from .render_selection import render_with_reserve
         from .hearing_sources import _fingerprint
@@ -23,7 +23,10 @@ def _child(sender, result, index, timeout, weighted_preview=False):
             fingerprint = _fingerprint(path)
             sources.append(dict(path=str(path), size_bytes=fingerprint['size'],
                                 sha256=fingerprint['sha256']))
-        selected = render_with_reserve(result, index, sources, checkpoint, weighted_preview=True) if weighted_preview else render_with_reserve(result, index, sources, checkpoint)
+        selected = render_with_reserve(
+            result, index, sources, checkpoint, weighted_preview=weighted_preview,
+            preserve_neighbors=preserve_neighbors, rejections=rejections,
+        )
         # Wellenformdaten im Kindprozess berechnen, niemals im GUI-Thread.
         import io
         import numpy as np
@@ -52,6 +55,12 @@ class RenderSelectionWorker(QThread):
         self.index = index
         self.timeout = timeout
         self.weighted_preview = weighted_preview
+        # Nur hier im GUI-Thread den Prüfvertrag des veröffentlichten Sets
+        # und die aktuelle Einstellung abfragen. Das Kind erhält nur den Wert.
+        window = parent.window() if parent is not None else None
+        requires_audio = getattr(window, "_requires_audio_verification", None)
+        self._preserve_neighbors = requires_audio() if requires_audio else True
+        self._rejections = dict(getattr(parent, "_rejected_candidate_sources", {}))
         self.selection = None
         self.peaks = None
         self.duration = None
@@ -75,7 +84,8 @@ class RenderSelectionWorker(QThread):
             ctx = multiprocessing.get_context('spawn')
             receiver, sender = ctx.Pipe(duplex=False)
             process = ctx.Process(target=_child,
-                args=(sender, self._snapshot, self.index, self.timeout, self.weighted_preview), daemon=True)
+                args=(sender, self._snapshot, self.index, self.timeout, self.weighted_preview,
+                      self._preserve_neighbors), kwargs={"rejections": self._rejections}, daemon=True)
             process.start()
             started = True
             sender.close()
@@ -93,7 +103,14 @@ class RenderSelectionWorker(QThread):
                         raise RuntimeError(payload)
                     # Empfang allein beweist keinen erfolgreichen Prozesslauf.
                     # Erst sauber beendete Ergebnisse fuer die GUI freigeben.
-                    process.join(timeout=min(2., max(0., deadline-time.monotonic())))
+                    # Allow slow library cleanup within the existing overall budget.
+                    for _ in range(math.ceil(self.timeout / .1)):
+                        if not process.is_alive() or self._cancel.is_set():
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        process.join(timeout=min(.1, remaining))
                     if self._cancel.is_set():
                         return
                     if time.monotonic() >= deadline:

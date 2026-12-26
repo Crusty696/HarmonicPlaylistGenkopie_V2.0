@@ -1049,8 +1049,8 @@ def test_library_prunes_external_junction_before_visiting(tmp_path, monkeypatch)
   realpath = os.path.realpath
   walk = os.walk
 
-  def observed_walk(path):
-    for entry in walk(path):
+  def observed_walk(path, **kwargs):
+    for entry in walk(path, **kwargs):
       visited.append(entry[0])
       yield entry
 
@@ -1445,8 +1445,9 @@ def _playlist_table_item_snapshot(table):
   )
 
 
-def test_mainwindow_terminal_state_and_empty_analysis(qtbot, monkeypatch):
+def test_mainwindow_terminal_state_and_empty_analysis(qtbot, monkeypatch, tmp_path):
   window = _window(qtbot, monkeypatch)
+  window.library_panel.current_folder = str(tmp_path)
   window._set_run_state(main.RunState.AUDIO)
   window._finish_run(main.RunState.ERROR, "failed")
   assert window.run_state == main.RunState.ERROR
@@ -1526,7 +1527,7 @@ def test_playlist_done_meldet_reinen_bpm_ausfall_konkret(qtbot, monkeypatch):
     "Harmonic Flow",
     2.0,
   )
-  worker = SimpleNamespace(finalize_run=True, ai_failure="")
+  worker = SimpleNamespace(finalize_run=True, isRunning=lambda: False, ai_failure="")
   window.playlist_worker = worker
   window._set_run_state(main.RunState.PLAYLIST)
   publish = Mock()
@@ -1553,7 +1554,7 @@ def test_playlist_done_meldet_bpm_decode_und_ki_als_partial(qtbot, monkeypatch):
     "Harmonic Flow",
     2.0,
   )
-  worker = SimpleNamespace(finalize_run=True, ai_failure="Provider nicht erreichbar")
+  worker = SimpleNamespace(finalize_run=True, isRunning=lambda: False, ai_failure="Provider nicht erreichbar")
   window.playlist_worker = worker
   window._analysis_issues = (
     main.AnalysisIssue("rekordbox_decode_degraded", "C:/decode.wav", "decode"),
@@ -1583,7 +1584,7 @@ def test_playlist_done_ohne_ausschluss_bleibt_success(qtbot, monkeypatch, tmp_pa
     "Harmonic Flow",
     2.0,
   )
-  worker = SimpleNamespace(finalize_run=True, ai_failure="")
+  worker = SimpleNamespace(finalize_run=True, isRunning=lambda: False, ai_failure="")
   window.playlist_worker = worker
   window._set_run_state(main.RunState.PLAYLIST)
   monkeypatch.setattr(
@@ -1598,7 +1599,7 @@ def test_playlist_done_ohne_ausschluss_bleibt_success(qtbot, monkeypatch, tmp_pa
 
 def test_playlist_done_legacy_empty_behaelt_generischen_fehler(qtbot, monkeypatch):
   window = _window(qtbot, monkeypatch)
-  worker = SimpleNamespace(finalize_run=True, ai_failure="")
+  worker = SimpleNamespace(finalize_run=True, isRunning=lambda: False, ai_failure="")
   window.playlist_worker = worker
   window._set_run_state(main.RunState.PLAYLIST)
   publish = Mock()
@@ -2237,7 +2238,7 @@ def test_ai_worker_verwendet_auch_leere_model_und_base_url_laufsnapshots(
   window.ai_worker.start.assert_called_once_with()
 
 
-def test_final_generation_rolls_back_when_generation_fails(qtbot, monkeypatch):
+def test_final_generation_rolls_back_when_generation_fails(qtbot, monkeypatch, tmp_path):
   reporter = Mock()
   monkeypatch.setattr(main, "get_error_reporter", lambda: reporter)
   window = _window(qtbot, monkeypatch)
@@ -2256,6 +2257,8 @@ def test_final_generation_rolls_back_when_generation_fails(qtbot, monkeypatch):
     Mock(side_effect=RuntimeError("generation kaputt")),
   )
 
+  window.library_panel.current_folder = str(tmp_path)
+  window._run_settings["folder"] = str(tmp_path)
   window.on_ai_worker_finished(ai_completed=False, finalize=True)
   _wait_playlist_worker(qtbot, window)
 

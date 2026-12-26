@@ -65,6 +65,23 @@ _CODES = {
     "rekordbox": "Rekordbox",
     "dsp": "Audio-DSP",
     "neural_audio": "Audio-Modell",
+    "model7": "Beat-Modell 7", "model8": "Beat-Modell 8",
+    "model_grid": "Modellraster",
+    "model_grid_adopted": "Modellraster übernommen",
+    "baseline": "Ausgangstempo beibehalten",
+    "accepted": "Modelltempo bestätigt",
+    "reference_error": "Fehler bei der Referenzprüfung",
+    "model_set_invalid": "Benötigte Beat-Modelle fehlen oder sind mehrfach vorhanden",
+    "model_bpm_invalid": "Ungültiges Modelltempo",
+    "model_disagreement": "Modelltempi weichen zu stark voneinander ab",
+    "candidate_matches_baseline": "Modelltempo entspricht dem Ausgangstempo",
+    "audio_refinement_rejected": "Audioverfeinerung verworfen",
+    "refined_tempo_invalid": "Verfeinertes Tempo ungültig oder außerhalb der Toleranz",
+    "audio_phase_unlocked": "Beatphase im Audio nicht bestätigt",
+    "final_grid_decode_error": "Audiofenster für das Gesamtgrid nicht dekodiert",
+    "final_grid_unverified": "Gesamtgrid nicht bestätigt",
+    "resolver_error": "Fehler bei der Tempoprüfung",
+    "audio_estimate": "Aus Audio geschätzt", "blocked": "Gesperrt",
     "model_audio_rotation": "Modell-/Audio-Taktkorrektur",
     "model_audio_phase_offset": "Modell-/Audio-Phasenkorrektur",
     "window_unavailable": "Zeitfenster nicht verfügbar",
@@ -99,9 +116,9 @@ _HEADERS = (
 )
 
 
-def _number(value):
-    # Null ist eine Messung; None und der -1-Sentinel sind keine Messung.
-    return "Nicht gemessen" if value is None or value == -1 else f"{value:.3f}"
+def _number(value, *, signed=False):
+    # Bei vorzeichenbehafteten Differenzen ist auch -1 ein Messwert.
+    return "Nicht gemessen" if value is None or (not signed and value == -1) else f"{value:.3f}"
 
 
 def _code(value):
@@ -249,11 +266,11 @@ def _reference_grid_summary(diagnostic):
             )
             return (
                 f"Rekordbox-Referenzgrid wegen konstantem Beatphasenversatz verworfen "
-                f"(Audio minus Grid {_number(center_ms)} ms). {correction}"
+                f"(Audio minus Grid {_number(center_ms, signed=True)} ms). {correction}"
             )
         return (
             f"Rekordbox-Referenzgrid als Anker verworfen: konsistenter zeitlicher Beatphasenversatz, "
-            f"Audio minus Grid {_number(center_ms)} ms; Status {_code(status)} "
+            f"Audio minus Grid {_number(center_ms, signed=True)} ms; Status {_code(status)} "
             f"({_code(reason)}). Deshalb wurde der Audioanker gewählt; "
             "der Rekordbox-Rohanker bleibt Diagnose."
         )
@@ -279,9 +296,7 @@ def _neural_windows_summary(diagnostic):
     summaries = []
     for window in windows:
         model_id = window["model_id"]
-        model = {"model7": "Beat-Modell 7", "model8": "Beat-Modell 8"}.get(
-            model_id, "Modell nicht bekannt"
-        )
+        model = _CODES[model_id] if model_id in ("model7", "model8") else "Modell nicht bekannt"
         audio_reason = window["downbeat"].get("reason")
         audio_text = (f"Audio: {_code(audio_reason)}; " if audio_reason else "")
         summaries.append(
@@ -408,7 +423,7 @@ def _analysis_summary(track):
     mode_text = mode_labels.get(mode, "Analysepfad unbekannt")
     coverage = getattr(track, "analysis_coverage", None)
     if (type(duration) not in (int, float) or not math.isfinite(duration)
-            or duration <= 0 or type(coverage) is not list):
+            or duration <= 0 or type(coverage) is not list or not coverage):
         return f"{mode_text}; Audioabdeckung unbekannt."
     intervals = []
     previous_end = 0.0
@@ -426,12 +441,20 @@ def _analysis_summary(track):
     except (TypeError, ValueError, OverflowError):
         return f"{mode_text}; Audioabdeckung ungültig gespeichert."
     seconds = sum(end - start for start, end in intervals)
-    percent = min(100.0, seconds * 100.0 / duration)
+    percent = round(seconds / duration * 100)
+    percentage = f"{percent}%"
+    if percent == 0:
+        percentage = "<1%"
+    elif percent == 100 and (
+        intervals[0][0] > 0 or previous_end < duration
+        or any(first[1] < second[0] for first, second in zip(intervals, intervals[1:]))
+    ):
+        percentage = "<100%"
     outro = getattr(track, "outro_covered", None)
     outro_text = "Trackende abgedeckt" if outro is True else (
         "Trackende nicht abgedeckt" if outro is False else "Trackende unbekannt"
     )
-    return f"{mode_text}; {seconds:.1f}/{duration:.1f} s ({percent:.0f}%); {outro_text}."
+    return f"{mode_text}; {seconds:.1f}/{duration:.1f} s ({percentage}); {outro_text}."
 
 
 def _source_summary(track, diagnostic):
@@ -474,7 +497,7 @@ def _status_summary(track, diagnostic):
 
 def _deep_summary(track):
     """Nur gespeicherte Verträge lesen; keine Modelle oder Audiodateien laden."""
-    from .ai_models.deep_features import validate as validate_feature
+    from .ai_models.deep_features import source_duration_tolerance, validate as validate_feature
     from .ai_models.native_track_beats import validate_snapshot as validate_beats
     from .ai_models.native_phrase_adapter import validate_snapshot as validate_phrases
 
@@ -498,10 +521,13 @@ def _deep_summary(track):
                 validate_beats(value, duration=duration)
             elif kind == "phrases":
                 validate_phrases(value, duration=duration,
-                    grid_verified=getattr(track, "beatgrid_status", None) == "verified",
+                    grid_verified=(getattr(track, "beatgrid_status", None) == "verified"
+                                   and (getattr(track, "downbeat_confidence", 0.) >= DOWNBEAT_RELIABLE_MIN
+                                        or getattr(track, "bar_position_status", None) == "native_candidate")),
                     usage_blocked=bar_position_usage_blocked(getattr(track, "measurement_diagnostics", {})))
             else:
-                validate_feature(value, kind=kind, duration=duration)
+                validate_feature(value, kind=kind, duration=duration,
+                                 duration_tolerance=source_duration_tolerance(getattr(track, "filePath", "")))
             if value["status"] != "ok":
                 text = statuses[value["status"]]
             elif kind == "beats":
@@ -633,7 +659,7 @@ def _phrase_unit_summary(snapshot):
     source = labels.get(snapshot.phrase_unit_source, "Herkunft unbekannt")
     evidence = ""
     if snapshot.phrase_unit_candidate is not None:
-        score = _number(snapshot.phrase_unit_score)
+        score = _number(snapshot.phrase_unit_score, signed=True)
         margin = _number(snapshot.phrase_unit_margin)
         evidence = (
             f" Bester Novelty-Kandidat: {snapshot.phrase_unit_candidate} Takte; "
@@ -657,7 +683,7 @@ def _tempo_summary(snapshot):
         delta_text = ""
         median_value = diagnostic.get("model_bpm")
         if type(median_value) in (int, float) and math.isfinite(median_value):
-            delta_text = f" (Delta zum Median: {_number(bpm_value - median_value)} BPM)"
+            delta_text = f" (Delta zum Median: {_number(bpm_value - median_value, signed=True)} BPM)"
         return (
             f"{_code(sample['model_id'])}@{_number(sample['start_s'])} s="
             f"{_number(bpm_value)} BPM{delta_text}"
@@ -799,7 +825,7 @@ class MeasurementDialog(QDialog):
             f"Grid: {_code(grid['status'])}; {_code(grid['reason'])}; "
             f"maximaler Phasenfehler: {_number(grid['max_phase_error_ms'])} ms; "
             f"Phasenmuster: {_code(grid.get('phase_pattern', 'unknown'))}; "
-            f"Zentrum Audio minus Grid: {_number(grid.get('phase_center_ms'))} ms. "
+            f"Zentrum Audio minus Grid: {_number(grid.get('phase_center_ms'), signed=True)} ms. "
             "Die Audio-Beatphase ist keine unabhängige musikalische Takt-1-Referenz. "
             f"{_anchor_summary(diag, snapshot.bar_position_status)} {_reference_grid_summary(diag)} "
             f"{_native_grid_summary(diag)} {_bar_position_summary(diag)} "
@@ -814,7 +840,7 @@ class MeasurementDialog(QDialog):
         for row, window in enumerate(windows):
             values = [_number(window[key]) for key in (
                 "offset_seconds", "duration_seconds", "phase_seconds", "fold_lock", "phase_error_ms")]
-            values.append(_number(window.get("signed_phase_error_ms")))
+            values.append(_number(window.get("signed_phase_error_ms"), signed=True))
             values.append(_code(window["reason"]))
             for column, text in enumerate(values):
                 item = QTableWidgetItem(text)

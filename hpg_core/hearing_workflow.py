@@ -102,6 +102,8 @@ class CancellationToken:
 
     def request_cancel(self) -> bool:
         with self._lock:
+            if self._state == self.CANCELLED:
+                return True  # Der Abbruch wurde bereits angenommen.
             if self._state != self.RUNNING:
                 return False
             self._state = self.CANCELLED
@@ -213,23 +215,26 @@ def _producer_namespace(config, staging, target, sink, token, progress, prefligh
         namespace.hpg_preflight = preflight
         namespace.hpg_source_snapshot = lambda: sink.sources
     elif preflight is not None:
-        def checked_emit(spec, destination):
-            sink.emit(spec, destination)
-            try:
-                token.checkpoint()
-                sources = sink.sources
-                bound = [
-                    dict(sources[path], size_bytes=sources[path]["size"])
-                    for path in dict.fromkeys((spec.track_a_path, spec.track_b_path))
-                ]
-                if preflight(spec, bound) is not True:
-                    raise HearingOperationError("Hörprobe nicht renderbar; Satz wird nicht veröffentlicht")
-                token.checkpoint()
-            except Exception as exc:
-                # Auch ein vom Produzenten abgefangener Fehler sperrt den Satz.
-                sink.failure = exc
-                raise
-        namespace.hpg_render_sink = checked_emit
+        class ClipRejected(HearingOperationError):
+            """Audioablehnung vor Übernahme der Quellen."""
+
+        def check(spec, additions):
+            bound = [dict(entry, size_bytes=entry["size"]) for entry in additions.values()]
+            verdict = preflight(spec, bound)
+            token.checkpoint()
+            if type(verdict) is not bool:
+                raise HearingOperationError("Ungültiges Preflight-Ergebnis")
+            if not verdict:
+                raise ClipRejected("Hörprobe nicht renderbar")
+
+        def skip_rejected(exc):
+            if not isinstance(exc, ClipRejected) or sink.failure is not exc:
+                return False
+            sink.failure = None
+            return True
+
+        namespace.hpg_render_sink = lambda spec, path: sink.emit(spec, path, before_commit=check)
+        namespace.hpg_skip_rejected = skip_rejected
     return namespace
 
 
@@ -261,7 +266,8 @@ def create_set(
         args = _producer_namespace(config, staging, target, sink, token, progress, preflight)
         status = getattr(rate, _PRODUCERS[config.mode])(args)
         if type(status) is not int or status != 0:
-            raise HearingOperationError(f"Produzent meldete Status {status!r}; nichts publiziert")
+            reason = getattr(args, "hpg_error", None)
+            raise HearingOperationError(reason or f"Produzent meldete Status {status!r}; nichts publiziert")
         token.checkpoint()
         manifest_path = write_source_manifest(staging, config.mode, sink)
         session = load_source_session(staging, verify_source_contents=False)

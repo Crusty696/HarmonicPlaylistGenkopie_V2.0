@@ -431,7 +431,8 @@ class TestRekordboxExport:
     playlist = [make_track(title="Weg", filePath="/test/fehlt.mp3", bpm=128.0),
                 make_track(title="Da", filePath="/test/da.mp3", bpm=128.0)][:1 + present]
     out = tmp_path / "quelle.xml"
-    out.write_text("bisher", encoding="utf-8")
+    if status is None:
+      out.write_text("bisher", encoding="utf-8")
     with patch("hpg_core.exporters.rekordbox_xml_exporter.PYREKORDBOX_AVAILABLE", True), patch(
         "hpg_core.exporters.rekordbox_xml_exporter.RekordboxXml", FakeRekordboxXml, create=True):
       if status is None:

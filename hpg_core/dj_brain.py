@@ -1443,6 +1443,27 @@ def _get_cross_genre_eq(genre_a: str, genre_b: str) -> str:
   return "Standard bass swap at phrase boundary"
 
 
+def _energy_risk(energy_a: float, energy_b: float) -> str:
+  energy_diff = abs(energy_a - energy_b)
+  if energy_diff > 30:
+    return f"Grosser Energie-Sprung ({energy_diff}) -- EQ-Uebergang nutzen"
+  if energy_diff > 15:
+    return f"Deutlicher Energie-Shift ({energy_diff}) -- Transition aufbauen"
+  return ""
+
+
+def _gain_risk(lufs_a: float, lufs_b: float) -> str:
+  if lufs_a < 0.0 and lufs_b < 0.0 and abs(lufs_a - lufs_b) >= GAIN_DIFF_WARN_DB:
+    return (
+      f"Lautheits-Sprung {abs(lufs_a - lufs_b):.1f} dB "
+      f"({lufs_a:.1f} vs {lufs_b:.1f} LUFS) -- Gain vor dem Mix angleichen"
+    )
+  return ""
+
+
+DOMINANT_BASS_WARNING = "Incoming Track hat sehr dominanten Bass -- Bass-Swap am Phrasen-Ende empfohlen"
+
+
 def _assess_transition_risks(
   track_a: Track,
   track_b: Track,
@@ -1486,11 +1507,8 @@ def _assess_transition_risks(
       risks.append(f"BPM-Differenz {bpm_diff:.1f} -- langsam angleichen")
 
   # Energie-Check
-  energy_diff = abs(track_a.energy - track_b.energy)
-  if energy_diff > 30:
-    risks.append(f"Grosser Energie-Sprung ({energy_diff}) -- EQ-Uebergang nutzen")
-  elif energy_diff > 15:
-    risks.append(f"Deutlicher Energie-Shift ({energy_diff}) -- Transition aufbauen")
+  if energy_risk := _energy_risk(track_a.energy, track_b.energy):
+    risks.append(energy_risk)
 
   # Genre-Kompatibilitaet
   if genre_compat < 0.4:
@@ -1512,17 +1530,23 @@ def _assess_transition_risks(
   # Bass-Kollisions-Check (Phase 3)
   # Wir schauen uns die Bass-Energie der beteiligten Sektionen an
   # Section-Dicts koennen unvollstaendig sein -- fehlende Zeiten nie vergleichen
-  def _section_covers(s: dict, t: float) -> bool:
-    start, end = s.get('start_time'), s.get('end_time')
-    return start is not None and end is not None and start <= t <= end
+  def _risk_section(sections, point: float) -> dict:
+    for index, section in enumerate(sections):
+      start, end = section.get('start_time'), section.get('end_time')
+      if start is None or end is None:
+        continue
+      # Wie section_dict_at_time: Nur das letzte Ende ist eingeschlossen.
+      if start <= point < end or (index == len(sections) - 1 and point == end):
+        return section
+    return {}
 
   # Sentinel-Regel (config.MIX_POINT_UNSET = -1.0): 0.0 ist ein gueltiger
   # Mix-Punkt, deshalb >= 0.0 und nicht > 0 pruefen.
   point_a = mix_out_a if mix_out_a is not None and mix_out_a >= 0.0 else track_a.mix_out_point
   point_b = mix_in_b if mix_in_b is not None and mix_in_b >= 0.0 else track_b.mix_in_point
 
-  out_sec_data = next((s for s in track_a.sections if _section_covers(s, point_a)), {})
-  in_sec_data = next((s for s in track_b.sections if _section_covers(s, point_b)), {})
+  out_sec_data = _risk_section(track_a.sections, point_a)
+  in_sec_data = _risk_section(track_b.sections, point_b)
 
   bass_a = out_sec_data.get('avg_bass', track_a.avg_bass)
   bass_b = in_sec_data.get('avg_bass', track_b.avg_bass)
@@ -1532,7 +1556,7 @@ def _assess_transition_risks(
   if bass_a > 60 and bass_b > 60:
       risks.append(f"Bass-Kollision droht! (A:{bass_a:.0f}%, B:{bass_b:.0f}%) -- Bass von Track A hart cutten")
   if bass_b > 80:
-      risks.append("Incoming Track hat sehr dominanten Bass -- Bass-Swap am Phrasen-Ende empfohlen")
+      risks.append(DOMINANT_BASS_WARNING)
 
   # Key-Confidence (2026-07-17): unsichere Tonart = Harmonik-Empfehlung
   # mit Vorsicht geniessen (0.0 = unbekannt/Alt-Cache -> keine Warnung)
@@ -1548,11 +1572,8 @@ def _assess_transition_risks(
   # zerstoert den Uebergang hoerbar
   lufs_a = getattr(track_a, "lufs", 0.0)
   lufs_b = getattr(track_b, "lufs", 0.0)
-  if lufs_a < 0.0 and lufs_b < 0.0 and abs(lufs_a - lufs_b) >= GAIN_DIFF_WARN_DB:
-      risks.append(
-          f"Lautheits-Sprung {abs(lufs_a - lufs_b):.1f} dB "
-          f"({lufs_a:.1f} vs {lufs_b:.1f} LUFS) -- Gain vor dem Mix angleichen"
-      )
+  if gain_risk := _gain_risk(lufs_a, lufs_b):
+    risks.append(gain_risk)
 
   # AUDIT-FIX D2-light (2026-07-26): Vocal-Clash — zwei Lead-Vocals
   # uebereinander sind einer der haeufigsten Mixfehler

@@ -64,15 +64,21 @@ def model_config():
                 prefer_directml=True)
 
 
+@lru_cache(maxsize=None)
+def _installed_version(name, lookup):
+    """Geladene Pakete wechseln im laufenden Prozess nicht; einmal nachsehen genuegt."""
+    try:
+        return lookup(name)
+    except metadata.PackageNotFoundError:
+        return None
+
+
 def _runtime_versions():
     versions = {}
     for name in ('numpy', 'librosa', 'soxr', 'soundfile', 'audioread',
                  'imageio-ffmpeg', 'onnxruntime-directml',
                  'tensorflow-cpu', 'tensorflow-intel'):
-        try:
-            versions[name] = metadata.version(name)
-        except metadata.PackageNotFoundError:
-            versions[name] = None
+        versions[name] = _installed_version(name, metadata.version)
     return versions
 
 

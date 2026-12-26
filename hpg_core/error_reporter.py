@@ -45,6 +45,8 @@ class ErrorReporter:
 
         with self._lock:
             errors = self._read_errors()
+            if errors is None:
+                return
             errors.append(error_entry)
             errors = errors[-MAX_ENTRIES:]
             temp_path = None
@@ -75,14 +77,17 @@ class ErrorReporter:
         if count <= 0:
             return []
         with self._lock:
-            return self._read_errors()[-count:]
+            return (self._read_errors() or [])[-count:]
 
     def _read_errors(self):
-        """Liest bestehende Eintraege; korrupte/fehlende Datei ergibt leere Liste."""
+        """Bei unlesbarem UTF-8 verhindert None das Ersetzen des Originals."""
         try:
             with open(self.error_log_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             return data if isinstance(data, list) else []
+        except UnicodeDecodeError as exc:
+            logger.error("Fehlerprotokoll enthält ungültiges UTF-8 und bleibt unverändert: %s", exc)
+            return None
         except (OSError, json.JSONDecodeError):
             return []
 

@@ -116,20 +116,21 @@ def prepare(
   key_rows = []
 
   try:
-    for index, ((pair_id, sources, _hashes), place_hpg_on_a) in enumerate(
+    for index, ((pair_id, sources, hashes), place_hpg_on_a) in enumerate(
       zip(validated, hpg_on_a), 1
     ):
       checkpoint()
       if progress is not None:
         progress(index - 1, len(validated), f"Kopiere A/B-Paar {index}/{len(validated)}")
-      hpg, baseline = sources
-      systems = [("HPG", hpg), ("baseline", baseline)]
+      systems = list(zip(("HPG", "baseline"), sources, hashes))
       if not place_hpg_on_a:
         systems.reverse()
       blinded = []
-      for side, (system, source) in zip(("A", "B"), systems):
+      for side, (system, source, expected_hash) in zip(("A", "B"), systems):
         candidate_id = f"pair_{index:03d}_{side}"
         target = clips_dir / f"{candidate_id}.wav"
+        if _sha256(source, checkpoint) != expected_hash:
+          raise ValueError(f"Quellclip vor Konvertierung verändert: {pair_id}")
         with sf.SoundFile(source, mode="r") as source_audio:
           with sf.SoundFile(
             target,
@@ -145,13 +146,15 @@ def prepare(
               if len(audio) == 0:
                 break
               target_audio.write(audio)
+        if _sha256(source, checkpoint) != expected_hash:
+          raise ValueError(f"Quellclip während Konvertierung verändert: {pair_id}")
         blinded.append((candidate_id, target.relative_to(staging).as_posix()))
         key_rows.append({
           "session_id": session_id,
           "pair_id": pair_id,
           "candidate": side,
           "system": system,
-          "source_sha256": _sha256(source, checkpoint),
+          "source_sha256": expected_hash,
           "blinded_sha256": _sha256(target, checkpoint),
         })
       public_rows.append({

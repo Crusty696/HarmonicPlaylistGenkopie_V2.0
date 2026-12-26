@@ -150,14 +150,12 @@ def _compute_novelty_curve(
 
   # Compute self-similarity using recurrence matrix
   # This creates a matrix where similar frames have high values
-  # Width must be strictly less than (num_frames - 1) // 2 (safety margin for edge cases)
-  max_width = max(4, (num_frames - 1) // 2 - 1)  # Strict limit with safety margin
-  width = min(int(sr / effective_hop * 4), max_width)  # ~4 second context window, but capped
-  width = max(1, width)
+  # Nur die Diagonale ausschließen. Eine Sperrbreite ab kernel_size
+  # entfernt sämtliche lokalen Vergleiche in beiden Selbstblöcken.
   try:
     rec = librosa.segment.recurrence_matrix(
       mfcc,
-      width=width,
+      width=1,
       mode='affinity',
       sym=True,
     )

@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from contextlib import contextmanager
 from contextvars import ContextVar
 import threading
+from time import monotonic
 from .models import CAMELOT_MAP
 from .rekordbox_readonly import ReadOnlyRekordboxError
 
@@ -136,6 +137,11 @@ except ImportError:
     logger.info("Installation: pip install pyrekordbox")
 
 
+# Diese Werte fliessen nicht in die Messung ein. Titel und Interpret werden
+# bei einer belegten Uebernahme vor der Rueckgabe aktualisiert.
+RB_DISPLAY_FIELDS = ("artist", "title", "album", "rating", "color")
+
+
 @dataclass
 class RekordboxTrackData:
     """Container for Rekordbox analyzed track data"""
@@ -215,6 +221,8 @@ class RekordboxImporter:
     def __init__(self):
         """Initialize Rekordbox Importer"""
         self.db = None
+        self._retry_at = 0.0
+        self._retry_delay = 0.0
         self.track_cache: Dict[str, RekordboxTrackData] = {}
         # Mehrere master.db-Records koennen auf dieselbe Datei zeigen. Bei
         # widerspruechlichen Analysewerten ist auch der exakte Pfad unsicher.
@@ -521,17 +529,46 @@ class RekordboxImporter:
         return identity if identity and all(identity.values()) else None
 
     @staticmethod
-    def _names_agree(left, right):
-        """Schreibweise und Zusaetze (feat., Mix, Key/BPM) sind kein Widerspruch."""
-        words = []
-        for text in (left, right):
+    def _names_agree(left, right, *, artist=None):
+        """Vollstaendige Namen vergleichen, nur erkennbare Tag-Zusaetze ausnehmen."""
+        def normalized(text):
             plain = "".join(char for char in unicodedata.normalize("NFKD", text)
                             if not unicodedata.combining(char))
-            words.append(re.findall(r"[^\W_]+", plain.casefold()))
-        a, b = words
-        joined_a, joined_b = "".join(a), "".join(b)
-        return (set(a) <= set(b) or set(b) <= set(a)
-                or joined_a in joined_b or joined_b in joined_a)
+            return "".join(re.findall(r"[^\W_]+", plain.casefold()))
+
+        def matches_with_extras(text, expected):
+            # Titel-Tags koennen das Dateischema "Cm - 136.00 - Artist - Titel" tragen.
+            if artist:
+                text = re.sub(r"^\s*(?:[A-G][#b]?m?|(?:1[0-2]|[1-9])[AB])\s+-\s+"
+                              r"\d{2,3}(?:[.,]\d+)?\s+-\s+", "", text, flags=re.I)
+                artist_key = normalized(artist)
+                for separator in re.finditer(r"\s+-\s+", text):
+                    if artist_key and normalized(text[:separator.start()]) == artist_key:
+                        text = text[separator.end():]
+                        break
+            if normalized(text) == expected:
+                return True
+            # Ein Bindestrich im Gastnamen ist erlaubt, ein Versionszusatz nicht.
+            credit = re.search(r"\s+[\[(]?(?:feat|ft|featuring)\.?\s+([^\[\]()]+)[\])]?\s*$",
+                               text, flags=re.I)
+            if not credit or re.search(r"\s+[-–—]\s+|(?:^|[\W_])(?:remix|edit)\s*$",
+                                       credit.group(1), flags=re.I):
+                return False
+            return normalized(text[:credit.start()]) == expected
+
+        a, b = normalized(left), normalized(right)
+        if not a or not b:
+            return False
+        if a == b or matches_with_extras(right, a) or matches_with_extras(left, b):
+            return True
+        # Den neutralen Mixzusatz beidseitig, den Gast nur einseitig entfernen.
+        original_mix = r"\s*[\[(]original[ _]+mix[\])]\s*$"
+        if not re.search(original_mix, left, re.I) and not re.search(original_mix, right, re.I):
+            return False
+        left = re.sub(original_mix, "", left, flags=re.I)
+        right = re.sub(original_mix, "", right, flags=re.I)
+        a, b = normalized(left), normalized(right)
+        return bool(a and b) and (a == b or matches_with_extras(right, a) or matches_with_extras(left, b))
 
     @classmethod
     def _identity_verdict(cls, data, source) -> Optional[bool]:
@@ -542,7 +579,8 @@ class RekordboxImporter:
         if all(isrc):
             left, right = (re.sub(r"\W", "", value).casefold() for value in isrc)
             return left == right
-        names = [cls._names_agree(*pair) for pair in pairs.values() if all(pair)]
+        names = [cls._names_agree(*pair, artist=pairs["artist"][0] if field == "title" else None)
+                 for field, pair in pairs.items() if all(pair)]
         if not all(names):
             return False
         return True if len(names) == 2 else None
@@ -1103,7 +1141,8 @@ class RekordboxImporter:
             return None
         candidates = [
             data for path, data in self.track_cache.items()
-            if path not in self._ambiguous_paths
+            if path.endswith(source_suffix)  # Schluessel sind bereits normalisiert
+            and path not in self._ambiguous_paths
             and self._path_without_drive(path) == source_suffix
         ]
         if len(candidates) != 1:
@@ -1142,12 +1181,26 @@ class RekordboxImporter:
                     (data.content_id, context, name, value), "unverified")
                 for name, value in (("beatgrid", None), ("phrases", duration))}
 
+    @staticmethod
+    def _named_cues(cues) -> Optional[list]:
+        """Zeit und Name der von Hand benannten Cues, unabhaengig von der Reihenfolge."""
+        named = sorted(
+            (cue["position"], name) for cue in cues or []
+            if (name := (cue.get("name") or "").strip())
+            and not name.upper().startswith("CUE(AUTO)")
+        )
+        return named or None
+
     def get_track_signature(self, file_path: str) -> str:
         """Liefert eine stabile Signatur der importierten RB-Metadaten.
 
         Die Audio-Datei kann unveraendert bleiben, waehrend BPM, Key oder Cues
         in Rekordbox geaendert werden. Diese Signatur bindet solche Aenderungen
         an den HPG-Cache-Key.
+
+        Von den Cues zaehlen nur die benannten. Automatische und unbenannte
+        schreibt Rekordbox selbst um; das darf keine Neuanalyse der ganzen
+        Bibliothek ausloesen (21.12.2026: 2662 von 2706 Titeln).
         """
         data = self.get_track_data(file_path)
         if data is None:
@@ -1157,14 +1210,45 @@ class RekordboxImporter:
             for status_key in tuple(getattr(self, "_read_status_cache", {})):
                 if status_key[0] == data.content_id:
                     self._read_status_cache.pop(status_key, None)
-        payload_data = dict(data.__dict__)
-        payload_data["beatgrid"] = self.get_beatgrid(file_path)
-        # get_beatgrid fuellt _anlz_cache; get_phrases liest dadurch exakt
-        # denselben ANLZ-Snapshot statt die zwischenzeitlich veraenderbaren
-        # DAT/EXT-Dateien ein zweites Mal zu oeffnen.
-        payload_data["phrases"] = self.get_phrases(file_path)
+        return self._payload_signature(self._signature_payload(file_path, data))
+
+    def _signature_payload(self, file_path, data):
+        # Beide Detailwerte stammen aus demselben ANLZ-Snapshot. Ein Vergleich
+        # mit einem alten Schluessel darf diesen Snapshot nicht zuruecksetzen.
+        return {**vars(data), "cue_points": self._named_cues(data.cue_points),
+                "beatgrid": self.get_beatgrid(file_path), "phrases": self.get_phrases(file_path)}
+
+    @staticmethod
+    def _payload_signature(payload_data):
         payload = json.dumps(payload_data, sort_keys=True, default=str)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def compatible_signatures(self, file_path, data, current, *, allow_rating, previous=()):
+        """Belegt alte v184-Schluessel durch vollstaendigen Vergleich, nie durch BPM-Naehe."""
+        payload = self._signature_payload(file_path, data)
+        if self._payload_signature(payload) != current:
+            return
+        if data.content_id and any(status not in ("ok", "missing")
+                                   for status in self.get_track_read_status(file_path).values()):
+            return
+        # Vor der Umstellung auf benannte Cues enthielt der Hash die Rohdaten.
+        # Nur ein exakter Treffer ist ein Beleg. Auch bei Sternen bleiben alle
+        # Ticks, Phrasen, der Importkontext und alle anderen Felder gebunden.
+        raw = {**payload, "cue_points": data.cue_points}
+        yield self._payload_signature(raw)
+        if allow_rating:
+            # Ausschliesslich bekannte Anzeigeattribute ersetzen, niemals
+            # beliebige Felder aus der Datenbank in den Vergleich aufnehmen.
+            for display in previous:
+                if isinstance(display, dict) and set(display) == set(RB_DISPLAY_FIELDS):
+                    yield self._payload_signature({**payload, **display})
+            # Auch eine nachtraeglich gesetzte Trackfarbe kann einen vormals
+            # farblosen Datensatz betreffen. Nur die volle Uebereinstimmung gilt.
+            for color in dict.fromkeys((data.color, None)):
+                for rating in (None, 1, 2, 3, 4, 5):
+                    if (rating, color) != (data.rating, data.color):
+                        for variant in (payload, raw):
+                            yield self._payload_signature({**variant, "rating": rating, "color": color})
 
     def summarize_coverage(self, file_paths) -> "RekordboxCoverage":
         """Zaehlt aus, wie viele der Dateien Rekordbox-Daten liefern konnten.
@@ -1244,14 +1328,30 @@ class RekordboxImporter:
 
 # Global singleton instance
 _rekordbox_importer: Optional[RekordboxImporter] = None
+_importer_lock = threading.Lock()
 
 
 def get_rekordbox_importer() -> RekordboxImporter:
-    """Get or create global RekordboxImporter singleton"""
+    """Geschlossene Reader kontrolliert ersetzen, auch in langlebigen Workern."""
     global _rekordbox_importer
-    if _rekordbox_importer is None:
-        _rekordbox_importer = RekordboxImporter()
-    return _rekordbox_importer
+    with _importer_lock:
+        previous = _rekordbox_importer
+        if previous is not None:
+            # Eine geöffnete, leere Sammlung ist kein Lesefehler.
+            if (previous.db is not None or not REKORDBOX_AVAILABLE
+                    or os.environ.get("HPG_DISABLE_REKORDBOX")
+                    or monotonic() < previous._retry_at):
+                return previous
+
+        reader = RekordboxImporter()
+        # Nach dem ersten Laufzeitfehler sofort neu öffnen. Auch ein erfolgreicher
+        # Vollscan kann beim nächsten ANLZ-Zugriff wieder an der Sperre scheitern.
+        if reader is not None and (previous is not None or reader.db is None):
+            delay = previous._retry_delay if previous is not None else 0.0
+            reader._retry_delay = min(60.0, max(5.0, delay * 2))
+            reader._retry_at = monotonic() + reader._retry_delay
+        _rekordbox_importer = reader
+        return reader
 
 
 def is_rekordbox_running() -> bool:

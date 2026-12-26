@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import librosa
 from .config import GENRE_CONFIDENCE_THRESHOLD, DNB_MINIMUM_BPM, DNB_LOW_BPM_PENALTY
-from .genres import GENRE_PROFILES, ID3_GENRE_MAP, GenreProfile
+from .genres import GENRE_PROFILES, ID3_GENRE_MAP, PROGRESSIVE_PSY_TAGS, GenreProfile
 
 logger = logging.getLogger(__name__)
 
@@ -178,7 +178,7 @@ def match_id3_genre(id3_genre: str) -> str | None:
     # ("house", "tech") greedy an das erste spezifische Genre. Laengste Tags
     # zuerst, damit "tech house" vor "house" gewinnt.
     for tag in sorted(ID3_GENRE_MAP, key=len, reverse=True):
-        if tag in genre_lower:
+        if tag not in PROGRESSIVE_PSY_TAGS and tag in genre_lower:
             return ID3_GENRE_MAP[tag]
 
     return None

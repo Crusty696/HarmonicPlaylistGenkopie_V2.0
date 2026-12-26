@@ -22,8 +22,11 @@ def builtin_tolerances(monkeypatch):
     )
 
 
-def test_resort_loaded_playlist_after_completed_cancellation(qtbot, monkeypatch):
+@pytest.mark.parametrize("has_folder", [True, False])
+def test_resort_loaded_playlist_after_completed_cancellation(qtbot, monkeypatch, tmp_path, has_folder):
     window = _window(qtbot, monkeypatch)
+    if has_folder:
+        window.library_panel.current_folder = str(tmp_path)
     track = Track(filePath="synthetic.wav", fileName="Original", bpm=120)
     window.analyzed_raw_tracks = [track]
     window.playlist = [track]
@@ -44,7 +47,7 @@ def test_resort_loaded_playlist_after_completed_cancellation(qtbot, monkeypatch)
     assert not window.toolbar.generate_btn.isEnabled()
 
     window._finish_run(main.RunState.SUCCESS, "Fertig")
-    assert window.library_panel.start_button.isEnabled()
+    assert window.library_panel.start_button.isEnabled() == has_folder
     assert window.library_panel.start_button.text() == "Playlist generieren"
     assert window.toolbar.generate_btn.isEnabled()
 

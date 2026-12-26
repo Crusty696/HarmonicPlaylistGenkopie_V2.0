@@ -6,6 +6,7 @@ Scoring noch Paar-Gates und schreibt Exporthistorie erst nach Erfolg.
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import json
 import os
@@ -15,6 +16,7 @@ import random
 import re
 import tempfile
 import time
+from unicodedata import normalize
 
 from .caching import file_lock
 from .genres import resolve_track_genre
@@ -58,9 +60,14 @@ def song_key(track: object) -> str:
     Gemessen an 2524 Titeln: 99 Songs liegen mehrfach vor, meist als MP3 und
     AIFF. Interpret und Titel erkennen sie alle, eine Dateiprüfsumme nur 6.
     """
-    names = [" ".join(re.findall(r"\w+", str(getattr(track, name, "") or "").casefold()))
-             for name in ("artist", "title")]
-    if not all(names) or any(name.startswith("unknown") for name in names):
+    # Vor der Wortzerlegung normalisieren, sonst trennt z. B. ein
+    # kombinierendes Trema den Namen Björk in „bjo rk“.
+    names = []
+    for name in ("artist", "title"):
+        text = normalize("NFC", str(getattr(track, name, "") or ""))
+        names.append(" ".join(re.findall(r"\w+", text.casefold())))
+    if (not all(names) or names[0] in {"unknown", "unknown artist"}
+            or names[1] in {"unknown", "unknown title", "unknown track"}):
         return _track_id(track)
     return " - ".join(names)
 
@@ -229,20 +236,58 @@ def record_successful_export(
 
 def load_last_songs(path: str | os.PathLike[str], *, before: bool = False) -> tuple[str, ...]:
     """Songs der zuletzt erzeugten Liste mit fester Länge, mit ``before`` der Liste davor."""
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Doppelte Felder")
+        return fields
+
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        songs = data.get("before", []) if before else data["songs"]
+        data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
     except FileNotFoundError:
         return ()
-    except (UnicodeError, json.JSONDecodeError, KeyError, TypeError, AttributeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError("Letzte Titelliste ist nicht lesbar") from exc
-    if not isinstance(songs, list) or not all(isinstance(song, str) and song for song in songs):
+    # Nur eine fehlende Datei bedeutet Erststart. V1 kannte anfangs kein before.
+    if (not isinstance(data, dict) or type(data.get("version")) is not int
+            or data["version"] != 1 or not data.get("songs")):
         raise ValueError("Letzte Titelliste ist nicht lesbar")
-    return tuple(songs)
+    for group in (data["songs"], data.get("before", [])):
+        if not isinstance(group, list) or not all(isinstance(s, str) and s.strip() for s in group):
+            raise ValueError("Letzte Titelliste ist nicht lesbar")
+    songs = data.get("before", []) if before else data["songs"]
+    # Nur erhaltene Zeichen alter Interpret-Titel-Schlüssel zusammenführen.
+    # Pfadidentitäten bleiben unverändert, verlorene Akzente sind mehrdeutig.
+    return tuple(normalize("NFC", song) if re.fullmatch(r"[\w ]+ - [\w ]+", song) else song
+                 for song in songs)
+
+
+class SongHistoryError(ValueError):
+    """Der aktuelle Vorgänger fehlt oder die Auswahl verletzt seine Quote."""
+
+
+@contextmanager
+def checked_song_history(path, tracks, expected):
+    """Die zuletzt gültige Liste bis zur Veröffentlichung gegen andere HPG-Schreiber sichern."""
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(file_lock(f"{path}.lock", timeout=_LOCK_TIMEOUT))
+            current = load_last_songs(path)
+        except (OSError, ValueError) as exc:
+            raise SongHistoryError(f"Quote neuer Titel nicht prüfbar. Titelliste {path}: {exc}") from exc
+        if expected and not current:
+            raise SongHistoryError(f"Quote neuer Titel nicht prüfbar. Titelliste fehlt: {path}")
+        if frozenset(current) != expected:
+            try:
+                check_song_list(tracks, len(tracks), frozenset(current))
+            except ValueError as exc:
+                raise SongHistoryError(f"Titelliste geändert. Quote neuer Titel nicht erfüllt. {exc}") from exc
+        yield current
 
 
 def record_last_songs(path: str | os.PathLike[str], tracks: Sequence[object], *,
-                      keep: Collection[str] = (), before: Collection[str] = ()) -> None:
+                      keep: Collection[str] = (), before: Collection[str] = (),
+                      _lock_held: bool = False) -> None:
     """Merkt die Songs der aktuellen Liste; ``keep`` zählt weiter als bekannt.
 
     ``before`` sind die Songs der Liste davor. Der Austausch einzelner Titel
@@ -250,7 +295,9 @@ def record_last_songs(path: str | os.PathLike[str], tracks: Sequence[object], *,
     """
     target = Path(path)
     songs = dict.fromkeys((*(song_key(track) for track in tracks), *keep))
-    with file_lock(f"{target}.lock", timeout=_LOCK_TIMEOUT):
+    with nullcontext() if _lock_held else file_lock(f"{target}.lock", timeout=_LOCK_TIMEOUT):
+        # Auch ein Austausch darf eine inzwischen beschädigte Datei nie ersetzen.
+        load_last_songs(target)
         _atomic_write(target, {"version": 1, "songs": list(songs), "before": list(before)})
 
 

@@ -89,7 +89,11 @@ def format_dj_notes(recommendation) -> list[str]:
 
 def bind_candidate_recommendation(recommendation, current, upcoming, candidate, transition_type):
     """Bindet erläuternde Metadaten an den Plan, ohne die Mixwahl zu verändern."""
-    from .dj_brain import _build_structure_note, section_dict_at_time
+    from .dj_brain import (
+        _build_structure_note, _energy_advice, _energy_risk, _gain_advice,
+        _gain_risk, section_dict_at_time,
+    )
+    from .pair_candidates import _beide
 
     recommendation.adjusted_mix_out_a = float(candidate.t_out)
     recommendation.adjusted_mix_in_b = float(candidate.t_in)
@@ -98,12 +102,26 @@ def bind_candidate_recommendation(recommendation, current, upcoming, candidate, 
     recommendation.transition_type = transition_type
     recommendation.mix_technique = TRANSITION_TYPE_LABELS.get(transition_type, transition_type)
     recommendation.key_advice = local_key_note(current, upcoming, candidate)
-    # Diese Warnung stammt ausdrücklich aus dem globalen Camelot-Vergleich.
-    # Alle übrigen Risiken bleiben erhalten; die lokale Bewertung steht oben.
+    # Die ursprünglichen Hinweise gelten für ganze Tracks. Am gewählten
+    # Übergang dürfen nur Messungen aus beiden beteiligten Fenstern wirken.
+    track_warnings = ("Tonart-Clash (Camelot-Distanz:", "Grosser Energie-Sprung",
+                      "Deutlicher Energie-Shift", "Lautheits-Sprung")
     recommendation.risk_notes = [
         risk for risk in (getattr(recommendation, "risk_notes", ()) or ())
-        if not str(risk).startswith("Tonart-Clash (Camelot-Distanz:")
+        if not str(risk).startswith(track_warnings)
     ]
+    for field, destination, advise, warn in (
+        ("energy_lokal", "energy_advice", _energy_advice, _energy_risk),
+        ("lufs_lokal", "gain_advice", _gain_advice, _gain_risk),
+    ):
+        a = getattr(getattr(candidate, "out_a", None), field, None)
+        b = getattr(getattr(candidate, "in_b", None), field, None)
+        if not _beide(a, b):
+            setattr(recommendation, destination, "")
+            continue
+        setattr(recommendation, destination, advise(a, b))
+        if warning := warn(a, b):
+            recommendation.risk_notes.append(warning)
     # Die generische EQ-Anweisung wurde für eine andere Technik erzeugt.
     # Konkrete Ausführung bleibt im aktiven Plan und dessen Renderer verankert.
     recommendation.eq_advice = ""

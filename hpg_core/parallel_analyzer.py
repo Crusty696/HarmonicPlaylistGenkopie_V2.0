@@ -15,6 +15,7 @@ import uuid
 from collections import deque
 from pathlib import Path
 from .ai_models import cue_service
+from contextlib import ExitStack
 from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
 from typing import List, Callable, Optional
 from .models import Track
@@ -353,7 +354,17 @@ class ParallelAnalyzer:
 
         from concurrent.futures.process import BrokenProcessPool
 
-        with cue_service.CueServiceOwner(max_workers=min(worker_count, 2)) as cue_owner:
+        # Ein Pool bleibt ueber Batches bestehen, bis er BATCH_SIZE Titel wirklich
+        # neu gerechnet hat. Geladene Analysen wachsen im Speicher nicht an; ihr
+        # Pool-Neustart alle 200 Titel kostete nur Zeit.
+        executor = None
+        fresh_in_pool = 0
+
+        with (cue_service.CueServiceOwner(max_workers=min(worker_count, 2)) as cue_owner,
+              ExitStack() as pool_guard):
+            # Auch ein Abbruch zwischen zwei Batches beendet den laufenden Pool.
+            pool_guard.callback(
+                lambda: executor is not None and _terminate_executor_processes(executor))
             # Process in batches
             batches = deque(
                 list(range(start, min(start + BATCH_SIZE, total_files)))
@@ -376,14 +387,15 @@ class ParallelAnalyzer:
                     # Use ProcessPoolExecutor for true parallel processing (bypasses GIL)
                     # AUDIT-FIX P-01: initializer waermt die Rekordbox-Singleton
                     # einmal pro Worker-Prozess statt bei jedem ersten Task.
-                    executor = _create_executor(worker_count, cue_owner)
-                    executor_stopped = False
+                    if executor is None:
+                        executor = _create_executor(worker_count, cue_owner)
+                        fresh_in_pool = 0
 
                     def terminate_executor() -> None:
-                        nonlocal executor_stopped
-                        if not executor_stopped:
-                            _terminate_executor_processes(executor)
-                            executor_stopped = True
+                        nonlocal executor
+                        if executor is not None:
+                            stopping, executor = executor, None
+                            _terminate_executor_processes(stopping)
 
                     try:
                         # M10-Fix + AUDIT-FIX N-04 (2026-07-26): Haenger-Deadline
@@ -568,12 +580,17 @@ class ParallelAnalyzer:
                         terminate_executor()
                         raise
                     else:
-                        if not executor_stopped:
+                        fresh_in_pool += sum(
+                            getattr(track, "analysis_origin", None) != "cache"
+                            for track in batch_results.values()
+                        )
+                        if executor is not None and (not batches or fresh_in_pool >= BATCH_SIZE):
                             try:
                                 _shutdown_executor(executor)
                             except BaseException:
                                 terminate_executor()
                                 raise
+                            executor = None
 
                 except InterruptedError:
                     # H7-Fix: sauberer User-Abbruch — nach oben durchreichen,

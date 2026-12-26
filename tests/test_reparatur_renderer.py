@@ -44,6 +44,17 @@ def test_key_conflict_rejects_a_blend_but_not_a_hard_cut(spec, monkeypatch, tmp_
     renderer.render_transition_clip(replace(spec, transition_type="pro_eq_swap"), out)
 
 
+@pytest.mark.parametrize("kind", ["cold_cut", "halftime_switch", "pro_eq_swap"])
+def test_a_hard_cut_gets_a_complete_proof_without_harmony(spec, monkeypatch, tmp_path, kind):
+    # Sonst liess sich in Sets mit hartem Schnitt kein Titel mehr austauschen.
+    _keys(monkeypatch, "1A", "1A")
+    diagnostics = {}
+    renderer.render_transition_clip(
+        replace(spec, transition_type=kind), str(tmp_path / "clip.wav"), diagnostics=diagnostics)
+    assert diagnostics["local_proof"]["technical_audio_gate_passed"] is True
+    assert bool(diagnostics.get("local_blend_harmony")) is (kind == "pro_eq_swap")
+
+
 def test_unmeasurable_harmony_rejects_a_blend(spec, monkeypatch, tmp_path):
     _keys(monkeypatch, None, status="unmeasurable")
     with pytest.raises(renderer.TransitionHarmonyError, match="nicht messbar"):

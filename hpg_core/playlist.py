@@ -86,18 +86,20 @@ from .transition_features import (
 _CANONICAL_CASEFOLD = frozenset(genre.casefold() for genre in CANONICAL_GENRES)
 import logging
 import math
+import threading
 import uuid
 import weakref
 from numbers import Real
 from itertools import permutations
 from copy import deepcopy
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextvars import ContextVar
 from typing import List, Dict, Optional
 from dataclasses import dataclass
 from enum import Enum
 
-from .playlist_strategies import PlaylistStrategies, StrategyServices
+from .playlist_strategies import PlaylistStrategies, StrategyServices, _effective_energy_context
 
 logger = logging.getLogger(__name__)
 
@@ -226,8 +228,10 @@ class StrategyConfig:
         return {key: value for key, value in values.items() if key in supported}
 
 
-def _normalize_energy_direction(value) -> Optional[EnergyDirection]:
+def _normalize_energy_direction(value, *, target_energy=None) -> Optional[EnergyDirection]:
     """Normalisiert GUI-Presets und API-Werte auf den einen Scoring-Vertrag."""
+    if target_energy is not None:
+        return None
     if isinstance(value, EnergyDirection):
         return value
     if not isinstance(value, str):
@@ -254,11 +258,38 @@ def _track_cache_key(track: Track) -> int:
 
 def _measurement_revision(track: Track) -> bytes:
     """Content binding for the persistent pair cache, even for in-place repairs."""
+    run_cache = _RUN_MEASUREMENT_REVISIONS.get()
+    if run_cache is not None:
+        track_key = id(track)
+        cached = run_cache.get(track_key)
+        if cached is not None:
+            return cached
     from hashlib import sha256
     # Track's serialized analysis is composed of plain scalars, dicts and
     # lists. repr avoids numpy truth-value comparisons and preserves numeric
     # distinctions; SHA-256 keeps the bounded cache keys compact.
-    return sha256(repr(vars(track)).encode("utf-8", errors="backslashreplace")).digest()
+    digest = sha256(repr(vars(track)).encode("utf-8", errors="backslashreplace")).digest()
+    if run_cache is not None:
+        run_cache[id(track)] = digest
+    return digest
+
+
+def _cached_fingerprint(value):
+    """Fingerprint fuer unveraenderliche Lauf-Profile, pro Lauf zwischengespeichert."""
+    if value is None:
+        return None
+    if not value:
+        return ()
+    fp_cache = _RUN_FINGERPRINT_CACHE.get()
+    if fp_cache is not None:
+        obj_id = id(value)
+        cached = fp_cache.get(obj_id)
+        if cached is not None:
+            return cached
+        fp = _stable_fingerprint(value)
+        fp_cache[obj_id] = fp
+        return fp
+    return _stable_fingerprint(value)
 
 
 def _remove_track(items: list[Track], target: Track) -> None:
@@ -280,10 +311,22 @@ def _enhanced_cache_key(
     from .pair_candidates import audio_validation_deferred
     normalized_direction = _normalize_energy_direction(energy_direction)
     direction = normalized_direction.value if normalized_direction is not None else None
-    options = _stable_fingerprint({
-        key: value for key, value in kwargs.items()
-        if key not in {"cancel_check", "order_progress"}
-    })
+    run_ctx = _RUN_CONTEXT_KEY.get()
+    if (
+        run_ctx is not None
+        and kwargs.get("candidate_tolerances_by_genre") is run_ctx[0]
+        and kwargs.get("candidate_schema_ranks_by_genre") is run_ctx[1]
+        and kwargs.get("candidate_choice_snapshot") is run_ctx[2]
+    ):
+        options = (
+            kwargs.get("harmonic_strictness", 7),
+            kwargs.get("allow_experimental", True),
+        )
+    else:
+        options = _stable_fingerprint({
+            key: value for key, value in kwargs.items()
+            if key not in {"cancel_check", "order_progress"}
+        })
     return (
         _track_cache_key(track1),
         _track_cache_key(track2),
@@ -383,6 +426,65 @@ def _genre_profile(profiles, genre: str, default):
     return profiles.get(genre, profiles.get("Unknown", default))
 
 
+def _deep_feature_key(track):
+    """Provenienzwechsel muessen bereits gecachte Paar-Scores erneuern."""
+    snapshot = getattr(track, "embedding_analysis", None)
+    if type(snapshot) is not dict:
+        return None
+    return (snapshot.get("version"), snapshot.get("status"),
+            snapshot.get("fingerprint"), snapshot.get("reason"))
+
+
+def _pair_candidate_cache_key(
+    track1: Track,
+    track2: Track,
+    tolerance: float,
+    direction: Optional[EnergyDirection],
+    harmonic_strictness,
+    allow_experimental,
+    tolerances,
+    schema_rang,
+    wahl,
+) -> tuple:
+    from .pair_candidates import _embedding_ablation_weight, audio_validation_deferred
+
+    return (
+        id(track1), id(track2), _measurement_revision(track1), _measurement_revision(track2),
+        audio_validation_deferred(),
+        tolerance, direction.value if direction is not None else None,
+        _embedding_ablation_weight(),
+        _deep_feature_key(track1), _deep_feature_key(track2),
+        harmonic_strictness,
+        allow_experimental,
+        _cached_fingerprint(tolerances),
+        _cached_fingerprint(schema_rang),
+        _cached_fingerprint(wahl),
+    )
+
+
+def _pair_cache_get(key: tuple, track1: Track, track2: Track):
+    with _PAIR_CANDIDATE_CACHE_LOCK:
+        cached = _PAIR_CANDIDATE_CACHE.get(key)
+        if cached is not None:
+            cached_track1, cached_track2, paare = cached
+            if cached_track1() is track1 and cached_track2() is track2:
+                _PAIR_CANDIDATE_CACHE.move_to_end(key)
+                return paare
+    return None
+
+
+def _pair_cache_put(key: tuple, track1: Track, track2: Track, paare: list) -> None:
+    # Weakrefs pruefen bei einer spaeteren id()-Wiederverwendung die Identitaet,
+    # ohne alte Analyse-Trackobjekte dauerhaft im Speicher zu halten.
+    with _PAIR_CANDIDATE_CACHE_LOCK:
+        _PAIR_CANDIDATE_CACHE[key] = (weakref.ref(track1), weakref.ref(track2), paare)
+        _PAIR_CANDIDATE_CACHE.move_to_end(key)
+        # In place verdraengen (LRU), damit reset_pair_candidate_cache die einzige
+        # Stelle bleibt, die den Cache als Ganzes leert.
+        while len(_PAIR_CANDIDATE_CACHE) > _PAIR_CANDIDATE_CACHE_MAX:
+            _PAIR_CANDIDATE_CACHE.popitem(last=False)
+
+
 def _kandidaten_fuer_paar(
     track1: Track,
     track2: Track,
@@ -391,12 +493,9 @@ def _kandidaten_fuer_paar(
     kwargs: dict,
 ) -> list:
     """PairCandidates des Paars in App-Reihenfolge (pair_candidates.rank_pair_candidates),
-    gecacht in _PAIR_CANDIDATE_CACHE (Schluessel: Track-Identitaet,
-    energy_direction, kwargs), gedeckelt auf _PAIR_CANDIDATE_CACHE_MAX -- der
-    aelteste Eintrag faellt heraus. Vollstaendig geleert nur von
-    reset_pair_candidate_cache, das Wahl, Praeferenz und Toleranzen lazy
-    aufrufen. Leer, wenn eine Seite keine
-    Kandidaten traegt."""
+    gecacht in _PAIR_CANDIDATE_CACHE (LRU, gedeckelt auf _PAIR_CANDIDATE_CACHE_MAX).
+    Vollstaendig geleert nur von reset_pair_candidate_cache, das Wahl, Praeferenz
+    und Toleranzen lazy aufrufen. Leer, wenn eine Seite keine Kandidaten traegt."""
     cancel_check = kwargs.get("cancel_check")
     _check_cancel(cancel_check)
     if not (getattr(track1, "mix_out_candidates", None) and getattr(track2, "mix_in_candidates", None)):
@@ -408,7 +507,7 @@ def _kandidaten_fuer_paar(
     bpm_diff, _ = effective_bpm_diff(track1.bpm, track2.bpm)
     if not math.isfinite(tolerance) or tolerance < 0.0 or bpm_diff > tolerance:
         return []
-    direction = _normalize_energy_direction(energy_direction)
+    direction = _normalize_energy_direction(energy_direction, target_energy=kwargs.get("target_energy"))
     genre = _resolve_track_genre(track1)
     tolerances = _genre_profile(kwargs.get("candidate_tolerances_by_genre"), genre, {})
     schema_rang = _genre_profile(kwargs.get("candidate_schema_ranks_by_genre"), genre, [])
@@ -422,62 +521,28 @@ def _kandidaten_fuer_paar(
     else:
         wahl = None
     # Lazy: pair_candidates importiert playlist-Teile lazy — kein Zyklus auf Modulebene.
-    from .pair_candidates import (
-        _embedding_ablation_weight,
-        audio_validation_deferred,
-        rank_pair_candidates,
-    )
+    from .pair_candidates import rank_pair_candidates
 
-    def _deep_feature_key(track):
-        """Provenienzwechsel muessen bereits gecachte Paar-Scores erneuern."""
-        snapshot = getattr(track, "embedding_analysis", None)
-        if type(snapshot) is not dict:
-            return None
-        return (snapshot.get("version"), snapshot.get("status"),
-                snapshot.get("fingerprint"), snapshot.get("reason"))
-
-    key = (
-        id(track1), id(track2), _measurement_revision(track1), _measurement_revision(track2),
-        audio_validation_deferred(),
-        tolerance, direction.value if direction is not None else None,
-        _embedding_ablation_weight(),
-        _deep_feature_key(track1), _deep_feature_key(track2),
-        _stable_fingerprint({
-            k: v for k, v in kwargs.items()
-            if k not in {
-                "energy_direction",
-                "candidate_tolerances_by_genre",
-                "candidate_schema_ranks_by_genre",
-                "candidate_choice_snapshot",
-                "cancel_check",
-                "order_progress",
-            }
-        }),
-        _stable_fingerprint(tolerances),
-        _stable_fingerprint(schema_rang),
-        _stable_fingerprint(wahl),
+    harmonic_strictness = kwargs.get("harmonic_strictness", 7)
+    allow_experimental = kwargs.get("allow_experimental", True)
+    key = _pair_candidate_cache_key(
+        track1, track2, tolerance, direction,
+        harmonic_strictness, allow_experimental,
+        tolerances, schema_rang, wahl,
     )
-    cached = _PAIR_CANDIDATE_CACHE.get(key)
-    if cached is not None:
-        cached_track1, cached_track2, paare = cached
-        if cached_track1() is track1 and cached_track2() is track2:
-            return paare
+    hit = _pair_cache_get(key, track1, track2)
+    if hit is not None:
+        return hit
     paare = rank_pair_candidates(
         track1, track2, bpm_tolerance=tolerance, energy_direction=direction,
-        harmonic_strictness=kwargs.get("harmonic_strictness", 7),
-        allow_experimental=kwargs.get("allow_experimental", True),
+        harmonic_strictness=harmonic_strictness,
+        allow_experimental=allow_experimental,
         tolerances=tolerances,
         wahl=wahl,
         schema_rang=schema_rang,
     )
     _check_cancel(cancel_check)
-    # Weakrefs pruefen bei einer spaeteren id()-Wiederverwendung die Identitaet,
-    # ohne alte Analyse-Trackobjekte dauerhaft im Speicher zu halten.
-    _PAIR_CANDIDATE_CACHE[key] = (weakref.ref(track1), weakref.ref(track2), paare)
-    # In place verdraengen, damit reset_pair_candidate_cache die einzige
-    # Stelle bleibt, die den Cache als Ganzes leert.
-    while len(_PAIR_CANDIDATE_CACHE) > _PAIR_CANDIDATE_CACHE_MAX:
-        _PAIR_CANDIDATE_CACHE.pop(next(iter(_PAIR_CANDIDATE_CACHE)), None)
+    _pair_cache_put(key, track1, track2, paare)
     return paare
 
 
@@ -489,8 +554,12 @@ def calculate_enhanced_compatibility(
     **kwargs,
 ) -> TransitionMetrics:
     """Bewertet nur individuelle lokale Mixfenster beider Tracks."""
+    bpm_diff, _ = effective_bpm_diff(track1.bpm, track2.bpm)
+    if not (bpm_diff <= bpm_tolerance):
+        _check_cancel(kwargs.get("cancel_check"))
+        return TransitionMetrics(0, 0.0, 0.0, 0.0, 0.0)
 
-    energy_direction = _normalize_energy_direction(energy_direction)
+    energy_direction = _normalize_energy_direction(energy_direction, target_energy=kwargs.get("target_energy"))
     cache_key = _enhanced_cache_key(
         track1, track2, bpm_tolerance, energy_direction, kwargs
     )
@@ -500,14 +569,12 @@ def calculate_enhanced_compatibility(
         if cached is not None:
             return cached
 
-    bpm_diff, _ = effective_bpm_diff(track1.bpm, track2.bpm)
     kandidat = None
-    if bpm_diff <= bpm_tolerance:
-        paare = _kandidaten_fuer_paar(
-            track1, track2, bpm_tolerance, energy_direction, kwargs
-        )
-        if paare:
-            kandidat = paare[0]
+    paare = _kandidaten_fuer_paar(
+        track1, track2, bpm_tolerance, energy_direction, kwargs
+    )
+    if paare:
+        kandidat = paare[0]
     metrics = transition_metrics_from_candidate(kandidat)
     if cache is not None:
         cache[cache_key] = metrics
@@ -776,28 +843,32 @@ def _calculate_compatibility_inner(
 # erweiterte Zielfunktion und _ENHANCED_COMPAT_CACHE.
 _ENHANCED_COMPAT_CACHE = ContextVar("enhanced_compat_cache", default=None)
 _COMPAT_CACHE = ContextVar("compat_cache", default=None)
+_RUN_MEASUREMENT_REVISIONS: ContextVar[Optional[dict[int, bytes]]] = ContextVar(
+    "run_measurement_revisions", default=None
+)
+_RUN_FINGERPRINT_CACHE: ContextVar[Optional[dict[int, tuple]]] = ContextVar(
+    "run_fingerprint_cache", default=None
+)
+_RUN_CONTEXT_KEY: ContextVar[Optional[tuple]] = ContextVar(
+    "run_context_key", default=None
+)
 # Kandidatenlisten je Paar. Anders als die beiden Caches oben DAUERHAFT aktiv:
 # rank_pair_candidates kostet ~9 ms je Paar (gemessen 2026-08-22, 231 Tracks),
 # und Sortierung, Metriken, Empfehlungen, Tabelle und Preview brauchen dieselbe
 # Liste. Geleert ueber reset_pair_candidate_cache() — aufgerufen, wenn sich
 # Wahl (candidate_choices), Praeferenzen (candidate_preferences) oder Gewichte
 # (tolerances) aendern.
-_PAIR_CANDIDATE_CACHE: dict = {}
-# Gemessen 2026-09-03 (synthetische Tracks, Harmonic Flow, Toleranz 2.0):
-# 60 Tracks -> 2122 Eintraege, ~16,8 KiB je Eintrag. Ohne Grenze waeren es
-# hochgerechnet ~32000 Eintraege (~520 MiB) bei 231 Tracks und ~150000
-# (~2,4 GiB) bei 500. 4096 deckt bei dieser Toleranz einen Lauf bis rund 80
-# Tracks ohne Verdraengung ab und deckelt den Rest auf ~69 MiB. Bei weiter
-# Toleranz reisst kaum ein Paar das BPM-Gate, dann gilt n*(n-1) und der Deckel
-# greift schon ab rund 65 Tracks. Verdraengt wird der
-# aelteste Eintrag; ein Treffer weniger kostet eine Neuberechnung, kein
-# anderes Ergebnis.
-_PAIR_CANDIDATE_CACHE_MAX = 4096
+_PAIR_CANDIDATE_CACHE: OrderedDict = OrderedDict()
+_PAIR_CANDIDATE_CACHE_LOCK = threading.Lock()
+# LRU-Deckel fuer grosse Sammlungen (1060 Techno / 1464 Psytrance): verhindert
+# sofortiges Thrashing ab ~65 Titeln bei begrenztem Speicherverbrauch.
+_PAIR_CANDIDATE_CACHE_MAX = 16384
 
 
 def reset_pair_candidate_cache() -> None:
     """Leert den Kandidaten-Cache (Wahl/Praeferenz/Gewichte geaendert)."""
-    _PAIR_CANDIDATE_CACHE.clear()
+    with _PAIR_CANDIDATE_CACHE_LOCK:
+        _PAIR_CANDIDATE_CACHE.clear()
 
 
 def calculate_compatibility(
@@ -1274,21 +1345,15 @@ def _handoff_pair_point_risks(
     next_mix_in: float,
     notes_parts: list[str],
 ) -> list[str]:
-    """Bewertet Bass-Risiken an den paarspezifischen statt Track-Default-Punkten.
+    """Aktualisiert beide Basswarnungen für die endgültig gewählten Mixpunkte."""
+    from .dj_brain import DOMINANT_BASS_WARNING
 
-    NICHT ENTFERNEN, auch wenn es nach Dopplung aussieht. Seit dj_brain die
-    Risiken selbst an den Paar-Punkten bewertet (Audit 2026-08-14, N2), sind die
-    erzeugten `risk_notes` tatsaechlich identisch — gemessen 0 Abweichungen ueber
-    51 reale Uebergaenge. Diese Funktion ist aber die EINZIGE Stelle, die die
-    Kollisionswarnung zusaetzlich in den nutzersichtbaren Notiztext (`notes_parts`,
-    mit "! "-Praefix) hebt. Ohne sie fehlt die Warnung in der Anzeige — gemessen
-    bei 43 von 51 Uebergaengen.
-    """
     if dj_rec is None:
         return notes_parts
 
     def _section_value(track: Track, point: float, field: str) -> float:
-        for section in getattr(track, "sections", None) or []:
+        sections = getattr(track, "sections", None) or []
+        for index, section in enumerate(sections):
             if isinstance(section, dict):
                 start = section.get("start_time")
                 end = section.get("end_time")
@@ -1297,32 +1362,32 @@ def _handoff_pair_point_risks(
                 start = getattr(section, "start_time", None)
                 end = getattr(section, "end_time", None)
                 value = getattr(section, field, None)
-            if start is not None and end is not None and start <= point <= end:
-                if value is not None:
-                    return float(value)
+            if start is None or end is None or value is None:
+                continue
+            # Wie section_dict_at_time: Nur das letzte Ende ist eingeschlossen.
+            if start <= point < end or (index == len(sections) - 1 and point == end):
+                return float(value)
         return float(getattr(track, field, 0.0))
 
     bass_a = _section_value(current, current_mix_out, "avg_bass")
     bass_b = _section_value(upcoming, next_mix_in, "avg_bass")
-    risk_notes = list(getattr(dj_rec, "risk_notes", None) or [])
-    risk_notes = [
-        note for note in risk_notes if not note.startswith("Bass-Kollision droht!")
-    ]
+    bass_notes = []
     if bass_a > 60 and bass_b > 60:
-        risk_notes.append(
+        bass_notes.append(
             f"Bass-Kollision droht! (A:{bass_a:.0f}%, B:{bass_b:.0f}%) -- Bass von Track A hart cutten"
         )
-    dj_rec.risk_notes = risk_notes
+    if bass_b > 80:
+        bass_notes.append(DOMINANT_BASS_WARNING)
 
+    dj_rec.risk_notes = [
+        note for note in (getattr(dj_rec, "risk_notes", None) or [])
+        if not note.startswith("Bass-Kollision droht!") and note != DOMINANT_BASS_WARNING
+    ] + bass_notes
     notes_parts = [
-        note for note in notes_parts if "Bass-Kollision droht!" not in note
+        note for note in notes_parts
+        if "Bass-Kollision droht!" not in note and DOMINANT_BASS_WARNING not in note
     ]
-    collision = next(
-        (note for note in risk_notes if note.startswith("Bass-Kollision droht!")),
-        None,
-    )
-    if collision:
-        notes_parts.append(f"! {collision}")
+    notes_parts.extend(f"! {note}" for note in bass_notes)
     return notes_parts
 
 
@@ -2174,7 +2239,7 @@ def resolve_run_scoring_context(
     context["track_tolerances_by_genre"] = track_toleranzprofile
     context["candidate_tolerances_by_genre"] = toleranzprofile
     context["candidate_schema_ranks_by_genre"] = schema_profile
-    return context
+    return _effective_energy_context(context)
 
 
 def _has_complete_run_profile_snapshot(scoring_context: Mapping) -> bool:
@@ -2227,6 +2292,8 @@ def _complete_run_scoring_context(
         context[schema_key] = {genre: [] for genre in allowed_genres}
     else:
         context = resolve_run_scoring_context(mode, advanced_params)
+        # Partielle Eingaben koennen das feste Ziel wieder aufheben.
+        context.update(resolve_scoring_context(mode, advanced_params))
     allowed_keys = SCORING_PARAMETERS | {
         "target_energy", tolerance_key, track_tolerance_key, schema_key,
     }
@@ -2460,6 +2527,7 @@ def _rank_fixed_boundaries(
     from . import candidate_choices
     from .pair_candidates import CandidateSnapshot, rank_pair_candidates
 
+    context = _effective_energy_context(context)
     all_snapshots: list[tuple[CandidateSnapshot, ...]] = []
     mutable_maps: list[dict[tuple, object]] = []
     saved_present = 0
@@ -2508,7 +2576,11 @@ def _rank_fixed_boundaries(
                     track_a, track_b, **ranking_options, exhaustive=True, render_reserve=True)
                 retained = next((item for item in extended if _candidate_timing(item) == timing), None)
                 if retained is not None:
-                    mutable = [*mutable[:11], retained]
+                    from dataclasses import replace
+
+                    # Der Rang der Reserve gilt nur in der erweiterten Liste.
+                    mutable = mutable[:11]
+                    mutable.append(replace(retained, rang=len(mutable) + 1))
         _check_cancel(cancel_check)
         snapshots = tuple(
             CandidateSnapshot.from_pair_candidate(candidate, original_ordinal=ordinal)
@@ -2817,8 +2889,10 @@ def _build_generation_result(
     include_dj_notes=True,
     fixed_candidate=None,
     preferred=None,
+    rejected_timings=None,
 ) -> PlaylistGenerationResult:
     _check_cancel(cancel_check)
+    context = _effective_energy_context(context)
     snapshots_by_boundary, mutable_maps, saved_present = (
         ranked_boundaries if ranked_boundaries is not None else _rank_fixed_boundaries(
             occurrences, bpm_tolerance, context, choice_snapshot, cancel_check,
@@ -2846,6 +2920,13 @@ def _build_generation_result(
             and _candidate_timing(candidate) == _candidate_timing(requested)
         )
         path_options = tuple(path_options)
+    if rejected_timings:
+        # Nur die Pfadsuche einschränken. Kandidatenschlüssel und Ränge bleiben stabil.
+        path_options = tuple(
+            tuple(c for c in options if _candidate_timing(c) not in rejected_timings[i])
+            if i in rejected_timings else options
+            for i, options in enumerate(path_options)
+        )
     selected, consistencies, link_checks, passed_links, states_retained = (
         _select_snapshot_path(path_options, occurrences, cancel_check)
     )
@@ -3026,8 +3107,8 @@ def generate_playlist_result(
     choice_snapshot = _thaw_choice_snapshot(frozen_choice_snapshot)
     run_id = str(uuid.uuid4())
     input_tracks = len(tracks)
-    run_context = _complete_run_scoring_context(
-        mode, advanced_snapshot, scoring_context
+    run_context = _effective_energy_context(
+        _complete_run_scoring_context(mode, advanced_snapshot, scoring_context)
     )
 
     # Ensure all tracks have a camelot code before sorting
@@ -3077,6 +3158,13 @@ def generate_playlist_result(
     # Get the sorting function from the strategy map
     sorter = STRATEGIES[mode]
 
+    rev_token = _RUN_MEASUREMENT_REVISIONS.set({})
+    fp_token = _RUN_FINGERPRINT_CACHE.set({})
+    ctx_token = _RUN_CONTEXT_KEY.set((
+        run_context.get("candidate_tolerances_by_genre"),
+        run_context.get("candidate_schema_ranks_by_genre"),
+        choice_snapshot,
+    ))
     cache_token = _COMPAT_CACHE.set({})
     enhanced_cache_token = _ENHANCED_COMPAT_CACHE.set({})
 
@@ -3097,6 +3185,9 @@ def generate_playlist_result(
     finally:
         _ENHANCED_COMPAT_CACHE.reset(enhanced_cache_token)
         _COMPAT_CACHE.reset(cache_token)
+        _RUN_CONTEXT_KEY.reset(ctx_token)
+        _RUN_FINGERPRINT_CACHE.reset(fp_token)
+        _RUN_MEASUREMENT_REVISIONS.reset(rev_token)
 
     pools: dict[int, list[int]] = {}
     for ordinal, track in zip(valid_ordinals, valid_tracks):
@@ -3193,6 +3284,7 @@ def rebuild_result_for_order(
     *,
     fixed_candidate=None,
     reserve_index=None,
+    rejected_timings=None,
 ) -> PlaylistGenerationResult:
     """Baut nur Kanten neu; Trackstrategie und Occurrence-IDs bleiben unangetastet."""
     requested = tuple(tuple(item) for item in ordered_occurrence_ids)
@@ -3225,10 +3317,25 @@ def rebuild_result_for_order(
             raise ValueError("Renderreserve benötigt dieselbe Reihenfolge und eine gültige Kante")
         preferred = {edge.index: edge.selected for edge in previous_result.boundaries
                      if edge.index != reserve_index and edge.selected is not None}
+    occurrences = tuple(by_id[item] for item in requested)
+    blocked = {}
+    ranked = None
+    if rejected_timings:
+        blocked = {i: rejected_timings[pair] for i, pair in enumerate(zip(requested, requested[1:]))
+                   if pair in rejected_timings}
+        if blocked and reserve_index is None:
+            # Bisherige Kurzreserven auch jenseits der Kurzliste anbieten, ohne
+            # sie bei veränderten Nachbarn als einzige Lösung festzuschreiben.
+            previous = {(e.from_occurrence_id, e.to_occurrence_id): e.selected
+                        for e in previous_result.boundaries}
+            retained = {i: previous[requested[i:i+2]] for i in blocked}
+            ranked = _rank_fixed_boundaries(
+                occurrences, previous_result.bpm_tolerance, previous_result.scoring_context_dict(),
+                selected_choices, cancel_check, preferred=retained)
     return _build_generation_result(
         run_id=previous_result.run_id,
         mode=previous_result.mode,
-        occurrences=tuple(by_id[item] for item in requested),
+        occurrences=occurrences,
         input_tracks=previous_result.graph_stats.input_tracks,
         invalid_bpm_excluded=previous_result.graph_stats.invalid_bpm_excluded,
         bpm_tolerance=previous_result.bpm_tolerance,
@@ -3237,6 +3344,8 @@ def rebuild_result_for_order(
         cancel_check=cancel_check,
         fixed_candidate=fixed_candidate,
         preferred=preferred,
+        ranked_boundaries=ranked,
+        rejected_timings=blocked,
     )
 
 

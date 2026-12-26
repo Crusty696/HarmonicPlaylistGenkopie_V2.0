@@ -38,6 +38,7 @@ class TransitionRepairWorker(QThread):
                 return
             self.proposal = propose_transition_repair(
                 *self.arguments, self.isInterruptionRequested, verify_audio=self.verify_audio,
+                audio_diagnostics=self.proofs,
                 excluded=self.excluded, previous=self.previous, transition_history=self.transition_history)
             if action == "replace":
                 self.removed = {song_key(t) for t in base.tracks} - {song_key(t) for t in self.proposal.tracks}
@@ -82,6 +83,13 @@ class TransitionRepairDialog(QDialog):
             self.message.setText("Suche wird abgebrochen …")
             return
         super().reject()
+
+    def closeEvent(self, event):
+        if self.worker.isRunning():
+            self.reject()
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def _search_finished(self):
         if not self.discard_button.isEnabled():

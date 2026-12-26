@@ -170,7 +170,7 @@ class HearingPrepareDialog(QDialog):
         form.addRow(self.advanced_button)
         form.addRow(advanced)
         tips = (
-            "Gewünschte Anzahl gültiger Übergangspaare; nicht Anzahl Tracks.",
+            "Der Satz wird nur veröffentlicht, wenn die gewählte Zahl gültiger Übergangspaare vollständig erreicht wird.",
             "Maximal erlaubter Tempoabstand für die Paar-Auswahl.",
             "Gewünschter Energieverlauf; auto verwendet die Producer-Vorgabe.",
             "Strenge der harmonischen Auswahl für Kandidaten (1 bis 10).",
@@ -197,7 +197,13 @@ class HearingPrepareDialog(QDialog):
         )):
             widget.setToolTip(tips[index])
             advanced_form.addRow(label, widget)
-        self.mode_box.setToolTip("Einzel: eine Note; Kandidaten: Variantenvergleich; Dreinoten: drei Dimensionen; Dramaturgie: Sequenzbewertung.")
+        self.mode_box.setToolTip(
+            "Einzel: eine Note, keine Gewichtsübernahme.\n"
+            "Kandidaten: Variantenvergleich.\n"
+            "Dreinoten: drei Dimensionen. Die Auswertung braucht mindestens 30 unabhängige "
+            "Trackpaare und fünf Prüfgruppen.\n"
+            "Dramaturgie: Sequenzbewertung der größten Musikrichtung, keine Gewichtsübernahme."
+        )
         form_widget = QWidget()
         form_widget.setLayout(form)
         scroll = QScrollArea()
@@ -296,9 +302,11 @@ class HearingRatingDialog(QDialog):
         self._pending_source_action = None
         self._sequence_advance_pending = False
         self._render_generation = 0
+        self._audio_generation = None
         self._audio_buffer = None
         self._pending_render = False
         self._closing_result = None
+        self.closing_rating_error = ""
         self._current_render_ready = False
         self._rendered_clips = set()
         self._failed_file_clips = set()
@@ -565,15 +573,20 @@ class HearingRatingDialog(QDialog):
         worker = HearingSourceCheckWorker(tuple(sources.values()), parent=self)
         self._source_check_worker = worker
         self._pending_source_action = (self._clip_key(), action)
-        worker.completed.connect(
-            lambda result, source=worker: self._source_check_done(source, result)
-        )
-        worker.finished.connect(
-            lambda source=worker: self._source_check_finished(source)
-        )
-        self.status_label.setText("Prüfe Originaldateien im Hintergrund vor dem Speichern …")
-        self._refresh_ratings()
-        worker.start()
+        try:
+            worker.completed.connect(
+                lambda result, source=worker: self._source_check_done(source, result)
+            )
+            worker.finished.connect(
+                lambda source=worker: self._source_check_finished(source)
+            )
+            self.status_label.setText("Prüfe Originaldateien im Hintergrund vor dem Speichern …")
+            self._refresh_ratings()
+            worker.start()
+        except Exception as exc:
+            self._pending_source_action = None
+            self._source_check_finished(worker)
+            self.status_label.setText(f"Quellenprüfung konnte nicht starten: {exc}")
         return False
 
     def _source_check_done(self, worker, result):
@@ -584,14 +597,17 @@ class HearingRatingDialog(QDialog):
             for index in range(len(self._group()["clips"])):
                 self._rendered_clips.discard((self.pair_index, index))
             self._current_render_ready = False
-            # Ein Weiterspielen wuerde die Schutzmeldung ueberschreiben.
-            self._sequence_advance_pending = False
-            self._sequence_playing = False
+            # Auch beim erneuten Abspielen muss die Quelle neu geprüft werden.
+            self._pending_render = False
+            self._player_duration = 0
+            self._stop_player()
             self._refresh_ratings()
             self.status_label.setText(
                 f"Originalquelle seit dem Rendern geändert; Bewertung verworfen: "
                 f"{result.get('output', 'Prüfung fehlgeschlagen')}"
             )
+            if self._closing_result is not None and pending is not None:
+                self.closing_rating_error = self.status_label.text()
             return
         if pending is None:
             return
@@ -629,6 +645,7 @@ class HearingRatingDialog(QDialog):
         self._release_audio_buffer()
         if self._audio_worker is not None:
             self._audio_worker.request_cancel()
+            self.status_label.clear()
         self._pending_render = False
         self._ensure_cards()
         path = self._clip().get("path")
@@ -704,6 +721,8 @@ class HearingRatingDialog(QDialog):
             self.save(route, payload)
         except (OSError, ValueError, RuntimeError, csv.Error) as exc:
             self.status_label.setText(f"Nicht gespeichert: {exc}")
+            if self._closing_result is not None:
+                self.closing_rating_error = self.status_label.text()
             self._discard_sequence_advance()
             self._refresh_ratings()
             return False
@@ -841,7 +860,8 @@ class HearingRatingDialog(QDialog):
         if self._closing_result is not None:
             return
         if self._audio_worker is not None:
-            self._audio_worker.request_cancel()
+            if self._audio_generation == self._render_generation:
+                return
             self._pending_render = True
             return
         from hpg_core.hearing_playback import HearingAudioWorker
@@ -854,11 +874,17 @@ class HearingRatingDialog(QDialog):
         self._audio_worker = source
         self._render_generation += 1
         token = self._render_generation
+        self._audio_generation = token
         self.status_label.setText("Übergang wird bei Bedarf im Speicher gerendert …")
-        source.audio_ready.connect(lambda data, worker=source, key=token: self._render_ready(data, worker, key))
-        source.audio_error.connect(lambda error, worker=source, key=token: self._render_error(error, worker, key))
-        source.finished.connect(lambda worker=source: self._render_finished(worker))
-        source.start()
+        try:
+            source.audio_ready.connect(lambda data, worker=source, key=token: self._render_ready(data, worker, key))
+            source.audio_error.connect(lambda error, worker=source, key=token: self._render_error(error, worker, key))
+            source.finished.connect(lambda worker=source: self._render_finished(worker))
+            source.start()
+        except Exception as exc:
+            self._sequence_playing = False
+            self._render_error(f"Start fehlgeschlagen: {exc}", source, token)
+            self._render_finished(source)
 
     def _install_audio_buffer(self, data):
         """Uebernimmt fertiges Audio ohne temporaere Datei oder erneutes Rendern."""
@@ -914,13 +940,13 @@ class HearingRatingDialog(QDialog):
             super().done(result)
             return
         self._closing_result = result
-        self._pending_source_action = None
         self._pending_render = False
         self._stop_player()
         if self._audio_worker is not None:
             self._audio_worker.request_cancel()
             self.status_label.setText("Beende eigenen Renderprozess …")
-        if self._source_check_worker is not None:
+        # Eine bereits abgegebene Bewertung braucht noch das Prüfergebnis.
+        if self._source_check_worker is not None and self._pending_source_action is None:
             self._source_check_worker.requestInterruption()
             self.status_label.setText("Beende Quellenprüfung …")
 
@@ -949,7 +975,7 @@ class HearingSetBrowserDialog(QDialog):
         self.setWindowTitle("Hörtest-Sätze – Fortschritt / Fortsetzen")
         self.resize(950, 480)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Nur gewählter Ordner und direkte Unterordner. Kein Quellen- oder Auditnachweis.\nÖffnen prüft den gewählten Satz vollständig im Hintergrund."))
+        layout.addWidget(QLabel("Gewählter Ordner, direkte Unterordner und verwaltete Sätze. Kein Quellen- oder Auditnachweis.\nÖffnen prüft den gewählten Satz vollständig im Hintergrund."))
         self.search_edit = QLineEdit(self)
         self.search_edit.setPlaceholderText("Sätze nach Ordner, Typ, Fortschritt, Status oder Fehler suchen")
         self.search_edit.setClearButtonEnabled(True)

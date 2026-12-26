@@ -70,6 +70,8 @@ class M3U8Exporter(BaseExporter):
 
         errors: List[str] = []
         tracks_written = 0
+        written_tracks: List[Track] = []
+        skipped_names: List[str] = []
 
         try:
             # HIGH-Fix: atomar schreiben — erst in eine Temp-Datei im Zielordner,
@@ -94,6 +96,13 @@ class M3U8Exporter(BaseExporter):
                         # Ohne Dateipfad ist der Eintrag fuer jeden Player wertlos —
                         # ueberspringen und im Report melden (status="partial").
                         if not source_is_available(track.filePath):
+                            label = (
+                                track.fileName
+                                or track.title
+                                or (os.path.basename(track.filePath) if track.filePath else "")
+                                or "?"
+                            )
+                            skipped_names.append(label)
                             errors.append(
                                 "Track uebersprungen (Quelldatei fehlt, ist unlesbar oder Pfad ungueltig): "
                                 + (track.title or track.fileName or "?")
@@ -134,10 +143,25 @@ class M3U8Exporter(BaseExporter):
                             normalized_path = "./" + normalized_path
                         f.write(f"{normalized_path}\n\n")
                         tracks_written += 1
+                        written_tracks.append(track)
                 if tracks_written == 0:
                     raise IOError(
                         f"Kein Track exportierbar (0/{len(playlist)}): "
                         + "; ".join(errors[:3])
+                    )
+                if errors and os.path.exists(output_path):
+                    names = ", ".join(skipped_names[:3])
+                    if len(skipped_names) > 3:
+                        names += f" und {len(skipped_names) - 3} weitere"
+                    raise IOError(
+                        f"Unvollstaendiger M3U8-Export ueberschreibt keine vorhandene Datei "
+                        f"(fehlende/uebersprungene Titel: {names or 'unbekannt'}). "
+                        "Bisherige Datei bleibt erhalten; fuer den Teilexport einen anderen Dateinamen waehlen."
+                    )
+                if any(not source_is_available(t.filePath) for t in written_tracks):
+                    raise IOError(
+                        "Quelldatei waehrend M3U8-Export nicht mehr verfuegbar; "
+                        "bisherige Datei bleibt erhalten"
                     )
                 os.replace(tmp_path, output_path)
             except BaseException:

@@ -168,10 +168,14 @@ class WaveformWidget(QWidget):
             if _gen != self._peak_generation:
                 return
             try:
-                self._peaks = peaks
                 if peaks and total > 0:
+                    self._peaks = peaks
                     self._cf_start = min(1.0, _pre / total)
                     self._cf_end = min(1.0, (_pre + _cf) / total)
+                else:
+                    self._peaks = None
+                    self._cf_start = self._cf_end = None
+                    self._placeholder = "Wellenform konnte nicht geladen werden."
                 self.update()
             except RuntimeError:
                 pass  # Widget wurde inzwischen von Qt zerstoert
@@ -294,7 +298,11 @@ class TransitionPreviewWidget(QWidget):
         if mix_out >= 0 and mix_in >= 0:
             pre = min(mix_out, TransitionClipSpec.pre_roll_sec)
             mix_end = pre + crossfade
-            widths = int(pre * 10), int(crossfade * 10), int(TransitionClipSpec.post_roll_sec * 10)
+            widths = (
+                max(1, int(pre * 10)),
+                max(1, int(crossfade * 10)),
+                max(1, int(TransitionClipSpec.post_roll_sec * 10)),
+            )
             mix_text = f"⇄ MIX ({crossfade:.1f}s)\n{t_label}"
             tooltip_a = f"Spielt bis Sekunde {mix_end:.1f} der Vorschau.\nÜbergang startet bei Sekunde {mix_out:.1f} des Originaltitels A."
             tooltip_mix = f"Mischbereich (Crossfade) für {crossfade:.1f} Sekunden.\nSpielt von {pre:.1f}s bis {mix_end:.1f}s in dieser Vorschau."
@@ -305,6 +313,7 @@ class TransitionPreviewWidget(QWidget):
             )
         else:
             # Ohne beide Mixpunkte gibt es keine belastbare Vorschauzeitachse.
+            pre = TransitionClipSpec.pre_roll_sec
             widths = 1, 1, 1
             mix_text = f"⇄ MIX\n{t_label}"
             tooltip_a = f"Ausgang: {out_text}"
@@ -361,6 +370,7 @@ class TransitionPreviewWidget(QWidget):
 
         # Deck-Wellenform des gerenderten Clips (Crossfade gold hervorgehoben)
         self._crossfade_sec = crossfade
+        self._preroll_sec = float(pre)
         self._waveform = WaveformWidget()
         layout.addWidget(self._waveform)
 
@@ -454,7 +464,11 @@ class TransitionPreviewWidget(QWidget):
         self._slider.setEnabled(True)
         self._time_label.setText("0:00 / –:––")
         # Deck-Wellenform aus dem gerenderten Clip laden
-        self._waveform.load(path, getattr(self, "_crossfade_sec", 0.0))
+        self._waveform.load(
+            path,
+            getattr(self, "_crossfade_sec", 0.0),
+            getattr(self, "_preroll_sec", TransitionClipSpec.pre_roll_sec),
+        )
 
     def set_wav_bytes(self, audio, peaks, duration, spec):
         """RAM-Quelle und bereits im Renderprozess berechnete Wellenform."""
@@ -568,9 +582,18 @@ class TransitionPreviewWidget(QWidget):
             self._slider.blockSignals(False)
 
     def _on_error(self, error, error_string: str):
+        detail = (error_string or "").strip() or str(error)
+        logging.getLogger(__name__).warning(
+            "Vorschau-Wiedergabefehler bei Uebergang %d: %s",
+            self._index + 1, detail,
+        )
         self._stop_btn.setEnabled(False)
         self._play_btn.setEnabled(False)
+        self._slider.setEnabled(False)
+        self._rate_button.setEnabled(False)
         self._time_label.setText("Fehler")
+        self._time_label.setToolTip(detail)
+        self._waveform.set_placeholder(f"Wiedergabefehler: {detail}")
 
     def _seek_from_slider(self, value: int):
         dur_ms = self._player.duration()
@@ -599,4 +622,15 @@ class TransitionPreviewWidget(QWidget):
             buffer.close()
             buffer.deleteLater()
             self._audio_buffer = None
+        self._wav_path = None
+        self._source_signature = None
         self._play_btn.setText("▶")
+        self._play_btn.setEnabled(False)
+        self._stop_btn.setEnabled(False)
+        self._slider.setEnabled(False)
+        with QSignalBlocker(self._slider):
+            self._slider.setValue(0)
+        self._rate_button.setEnabled(False)
+        self._time_label.setText("—")
+        self._time_label.setToolTip("")
+        self._waveform.set_placeholder("Vorschau nicht geladen")

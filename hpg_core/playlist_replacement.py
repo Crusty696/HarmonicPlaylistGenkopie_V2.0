@@ -2,6 +2,7 @@
 from collections import deque
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import logging
 import time
 
 from . import verified_playlist as verified
@@ -12,7 +13,7 @@ from .playlist import (
 )
 from .playlist_results import TrackOccurrence
 from .playlist_selection import (
-    direction_fits, required_new, song_key, song_pool, transition_history_key,
+    check_new_songs, direction_fits, required_new, song_key, song_pool, transition_history_key,
 )
 from .theme import MIN_PASSEND_PERCENT
 
@@ -30,6 +31,9 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
         raise ValueError("Markiere einen Teil der Playlist und behalte mindestens einen Titel.")
     if not verified.transitions_fit(base):
         raise ValueError("Das bisherige Set hat keine vollständige Übergangskette.")
+    if library is None:
+        from .replacement_library import load_replacement_library
+        library = load_replacement_library(base, cancel_check)
     deadline = time.monotonic() + verified.search_time_limit(n)
 
     def stop():
@@ -39,9 +43,6 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
             raise ValueError("Zeitlimit beim Austausch erreicht. Das bisherige Set bleibt erhalten.")
         return False
 
-    if library is None:
-        from .replacement_library import load_replacement_library
-        library = load_replacement_library(base, stop)
     old = tuple(song_key(t) for t in base.tracks)
     # Bisherige und schon einmal ausgetauschte Songs kommen nicht zurück.
     forbidden = set(old).union(excluded)
@@ -52,8 +53,9 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
                   [t for t in library if Path(t.filePath).is_file()], anchored=True))
               if song_key(t) not in forbidden and genre_world(t) in worlds]
     known = {item.ordinal for item in extras if song_key(item.track) in previous}
-    max_known = max(0, n - required_new(n) - sum(
-        song in previous for i, song in enumerate(old) if i not in slots))
+    retained_known = sum(song in previous for i, song in enumerate(old) if i not in slots)
+    check_new_songs(n, n - retained_known)
+    max_known = n - required_new(n) - retained_known
     usable = len(extras) - len(known) + min(len(known), max_known)
     if usable < len(slots):
         raise ValueError(f"Nur {usable} weitere Titel mit Taktanker für {len(slots)} Plätze. "
@@ -63,6 +65,7 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
     context = base.scoring_context_dict()
     choices = base.candidate_choice_snapshot_dict()
     ranks, checked = {}, {}
+    unavailable = set()
     path, selected, maps, evidence = [], [], [], []
     states = 0
 
@@ -90,6 +93,7 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
         left = path[-1].track if path else None
         right = base.tracks[pos+1] if pos+1 < n and pos+1 not in slots else None
         def priority(item):
+            _check_cancel(stop)
             scores = [calculate_compatibility(a,b,base.bpm_tolerance,**context)
                       for a,b in ((left,item.track),(item.track,right)) if a and b]
             uses = sum(history.get(transition_history_key(a, b), 0)
@@ -97,27 +101,20 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
             return (uses, item.ordinal in known, -min(scores, default=0), -sum(scores), item.ordinal)
         return sorted(extras, key=priority)
 
-    def search():
+    def branches():
         nonlocal states
         _check_cancel(stop)
         pos = len(path)
-        if pos == n:
-            result = build(path, selected, maps, True)
-            if not verified.transitions_fit(result):
-                return None
-            if any(rec.plan != evidence[i][0] for i,rec in enumerate(result.recommendations)):
-                return None
-            return result
         queue = deque((item, None) for item in options(pos))
         while queue:
             item, remaining = queue.popleft()
             _check_cancel(stop)
             track = item.track
-            if any(other.ordinal == item.ordinal for other in path):
+            if item.ordinal in unavailable or any(other.ordinal == item.ordinal for other in path):
                 continue
             if item.ordinal in known and sum(other.ordinal in known for other in path) >= max_known:
                 continue
-            if pos and not direction_fits(path[-1].track, track, base.mode):
+            if pos-1 in changed and not direction_fits(path[-1].track, track, base.mode):
                 continue
             if pos+1 < n and pos+1 not in slots and pos in slots:
                 right = base.occurrences[pos+1]
@@ -153,9 +150,7 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
                     continue
             if not pos:
                 path.append(item)
-                result = search()
-                if result is not None:
-                    return result
+                yield
                 path.pop()
                 continue
             left = path[-1]
@@ -163,6 +158,8 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
             covered = []
             for index, candidate in enumerate(candidates):
                 _check_cancel(stop)
+                if item.ordinal in unavailable:
+                    break
                 end = _incoming_end(candidate, track, left.track.bpm)
                 if any(entry <= candidate.t_in and exit_min <= end for entry, exit_min in covered):
                     continue
@@ -177,8 +174,20 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
                         checked[edge_key] = None
                         continue
                     if pos-1 not in changed and rec.plan != base.recommendations[pos-1].plan:
-                        continue
-                    passed, proof = verified._render_with_evidence(render, clip, rec.plan, left.track, track)
+                        raise ValueError(f"Der bisherige Plan {pos} → {pos+1} ist nicht mehr reproduzierbar.")
+                    try:
+                        passed, proof = verified._render_with_evidence(render, clip, rec.plan, left.track, track)
+                    except verified.TransitionSourceError as error:
+                        side = verified._source_index(error, left.track, track)
+                        detail = verified._source_message(error, left.track, track)
+                        if pos-1 not in changed or (side is not None and pos-1+side not in slots):
+                            raise verified.TransitionSourceError(detail) from error
+                        logging.getLogger(__name__).warning("Austausch überspringt Audioquelle: %s", detail)
+                        if side is not None:
+                            unavailable.add((left, item)[side].ordinal)
+                        if side == 0:
+                            return
+                        break
                     checked[edge_key] = ((rec.plan, proof) if passed and
                                          proof.get("source_proof_status") == "source_and_pcm_bound" else None)
                 if not checked[edge_key]:
@@ -194,14 +203,30 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
                 selected.append(candidate)
                 maps.append(lookup[0])
                 evidence.append(checked[edge_key])
-                result = search()
-                if result is not None:
-                    return result
+                yield
                 covered.append((candidate.t_in, end))
                 evidence.pop()
                 maps.pop()
                 selected.pop()
                 path.pop()
+
+    def search():
+        # Each suspended generator owns one position and unwinds it on resume.
+        stack = [branches()]
+        while stack:
+            _check_cancel(stop)
+            try:
+                next(stack[-1])
+            except StopIteration:
+                stack.pop()
+                continue
+            if len(path) < n:
+                stack.append(branches())
+                continue
+            result = build(path, selected, maps, True)
+            if verified.transitions_fit(result) and all(
+                    rec.plan == evidence[i][0] for i, rec in enumerate(result.recommendations)):
+                return result
         return None
 
     with TemporaryDirectory(prefix="hpg-replace-") as folder, verified._render_session(True, stop) as renderer:
@@ -212,5 +237,6 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
         raise ValueError("Kein passender Austausch mit sicheren Anschlüssen gefunden. Das bisherige Set bleibt erhalten.")
     proofs = [entry[1] for entry in evidence]
     verified._assert_current_observations(result, proofs)
-    shown = [rank(a, b)[0][0] for a, b in zip(result.occurrences, result.occurrences[1:])]
+    shown = [[c for c in rank(a, b)[0][0] if checked.get((a.ordinal, b.ordinal, c.key), True)]
+             for a, b in zip(result.occurrences, result.occurrences[1:])]
     return verified.offer_candidates(result, shown), proofs, {old[i] for i in slots}

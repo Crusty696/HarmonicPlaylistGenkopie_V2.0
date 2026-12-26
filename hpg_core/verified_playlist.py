@@ -41,8 +41,16 @@ MAX_IMPROVE_SECONDS = 30.
 MAX_AUDIO_REJECTIONS_BEFORE_ROTATION = 2
 
 
-class _MissingAudioSource(Exception):
+class _MissingAudioSource(TransitionSourceError):
     """Eine analysierte Quelldatei ist inzwischen nicht mehr verfügbar."""
+
+
+class RejectedSelection(ValueError):
+    """Die ausdrücklich gewählte Variante wurde bei unveränderten Quellen abgelehnt."""
+
+    def __init__(self, message, sources):
+        super().__init__(message)
+        self.sources = sources
 
 
 @contextmanager
@@ -53,7 +61,7 @@ def _render_session(enabled, cancel_check):
     def render(spec, destination):
         for path in (spec.track_a_path, spec.track_b_path):
             if not Path(path).is_file():
-                raise _MissingAudioSource(path)
+                raise _MissingAudioSource(f"Audioquelle fehlt: {path}")
         future = executor.submit(_render_clip_subprocess_wrapper, (spec, destination, True))
         expires = time.monotonic() + 60.
         while not wait((future,), timeout=.1).done:
@@ -180,7 +188,7 @@ def _renders_audibly(render_clip, clip, plan, first, second):
     try:
         render_clip(TransitionClipSpec.from_plan(plan, first, second), str(clip))
         audio, _ = sf.read(clip, dtype="float32", always_2d=True)
-    except (TransitionRejectedError, TransitionSourceError, _MissingAudioSource):
+    except TransitionRejectedError:
         return False
     return bool(audio.size and np.isfinite(audio).all() and .01 < np.max(np.abs(audio)) <= 1.0001)
 
@@ -264,6 +272,23 @@ def _local_origin_status(track, cue, nominal_end, source_bound):
             "phrase_origin_confirmed": bool(phrase_origin)}
 
 
+def _source_index(error, first, second):
+    """Only attribute a failure when the renderer identifies one source."""
+    message = str(error)
+    if "A-Messung" in message:
+        return 0
+    matches = [i for i, track in enumerate((first, second))
+               if repr(str(track.filePath)) in message or message == str(track.filePath)
+               or message.endswith(": " + str(track.filePath))]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _source_message(error, first, second):
+    index = _source_index(error, first, second)
+    tracks = (first, second) if index is None else ((first, second)[index],)
+    return " und ".join(str(t.filePath) for t in tracks) + f" — {error}"
+
+
 def _source_evidence_current(first, second, evidence):
     """Reuse only a bound source snapshot; a proven change aborts stale analysis."""
     from .transition_renderer import _source_state
@@ -273,10 +298,10 @@ def _source_evidence_current(first, second, evidence):
             and isinstance(after, (tuple, list)) and len(after) == 2):
         return False
     current = (_source_state(first.filePath), _source_state(second.filePath))
-    for old, measured, now in zip(before, after, current):
+    for track, old, measured, now in zip((first, second), before, after, current):
         if ((old is not None and old != measured)
                 or (measured is not None and measured != now)):
-            raise TransitionSourceError("Audioquelle seit Uebergangsmessung geaendert")
+            raise TransitionSourceError(f"Audioquelle seit Uebergangsmessung geaendert: {track.filePath}")
     return all(old is not None and old == measured == now
                for old, measured, now in zip(before, after, current))
 
@@ -302,7 +327,12 @@ def _chainable(ranked, tracks):
 def offer_candidates(result, ranked):
     """Zeigt neben dem geprüften Plan auch die übrigen wählbaren Kandidaten."""
     boundaries = []
-    for boundary, candidates in zip(result.boundaries, _chainable(ranked, result.tracks)):
+    eligible = [
+        [c for c in edge if round(c.score * 100) >= MIN_PASSEND_PERCENT
+         and _source_end_b(SimpleNamespace(mix_out_a=c.t_out, mix_in_b=c.t_in,
+                                          overlap=c.overlap_sec), first, second) is not None]
+        for edge, first, second in zip(ranked, result.tracks, result.tracks[1:])]
+    for boundary, candidates in zip(result.boundaries, _chainable(eligible, result.tracks)):
         chosen, shown = boundary.selected, []
         for c in candidates:
             if c is chosen or c.key == chosen.key:
@@ -311,9 +341,19 @@ def offer_candidates(result, ranked):
                 shown.append(c)
         if chosen not in shown:
             shown.append(chosen)
+        # Die aktive Reserve kann aus einer anderen Rangliste stammen.
+        # Nur bei Kollision ihren Angebotsrang nutzen, sonst Luecken belassen.
+        occupied = {c.rang for c in shown if c is not chosen}
+        if chosen.rang in occupied:
+            rank = next((c.rang for c in candidates
+                         if c.rang not in occupied and _candidate_timing(c) == _candidate_timing(chosen)),
+                        max(occupied) + 1)
+            position = shown.index(chosen)
+            chosen = replace(chosen, rang=rank)
+            shown[position] = chosen
         shown = tuple(shown)
         boundaries.append(replace(
-            boundary, snapshots=shown,
+            boundary, snapshots=shown, selected=chosen,
             recommendation=replace(boundary.recommendation, candidates=shown)))
     return replace(
         result, boundaries=tuple(boundaries),
@@ -322,7 +362,15 @@ def offer_candidates(result, ranked):
                             candidate_snapshots=sum(len(b.snapshots) for b in boundaries)))
 
 
+def _assert_observation_count(result, observations):
+    expected = max(0, len(result.tracks) - 1)
+    if (len(observations) != expected or len(result.recommendations) != expected
+            or (hasattr(result, "boundaries") and len(result.boundaries) != expected)):
+        raise ValueError("Anzahl der Audionachweise und Übergänge passt nicht zur Titelliste.")
+
+
 def _assert_current_observations(result, observations):
+    _assert_observation_count(result, observations)
     # Earlier edges may have waited while later edges were being measured.
     # Unknown snapshots remain explicitly unconfirmed, never cached as bound.
     for first, second, evidence in zip(result.tracks, result.tracks[1:], observations):
@@ -339,10 +387,26 @@ def _render_with_evidence(render_clip, clip, plan, first, second):
                 "phrase_reference_b": bool(getattr(second, "verified_pssi_phrase_grid", False))}
     def observe(spec, destination):
         before = (_source_state(spec.track_a_path), _source_state(spec.track_b_path))
-        response = render_clip(spec, destination)
-        after = (_source_state(spec.track_a_path), _source_state(spec.track_b_path))
-        if any(a is not None and a != b for a,b in zip(before, after)):
-            raise TransitionSourceError("Audioquelle waehrend Uebergangsmessung geaendert")
+        def measured_sources():
+            paths = spec.track_a_path, spec.track_b_path
+            after = tuple(_source_state(path) for path in paths)
+            for path, old, new in zip(paths, before, after):
+                if old is not None and old != new:
+                    raise TransitionSourceError(f"Audioquelle waehrend Uebergangsmessung geaendert: {path}")
+            return after
+
+        try:
+            response = render_clip(spec, destination)
+        except TransitionSourceError:
+            measured_sources()  # Der Kindprozess kennt nicht immer die betroffene Seite.
+            raise
+        except TransitionRejectedError as error:
+            after = measured_sources()
+            if None not in before and before == after:
+                evidence["rejected_sources"] = before
+            evidence["rejection"] = str(error)
+            raise
+        after = measured_sources()
         source_bound = all(a is not None and a==b for a,b in zip(before, after))
         if isinstance(response, dict) and isinstance(response.get("diagnostics"), dict):
             evidence.update(response["diagnostics"])
@@ -425,7 +489,7 @@ def audio_evidence_summary(records, expected):
                                  and not unconfirmed_source_proof and not incomplete_candidate_scope))
 
 
-def change_verified_order(base, ordered_ids, choices, cancel_check=None, selection=None):
+def change_verified_order(base, ordered_ids, choices, cancel_check=None, selection=None, *, rejected_timings=None):
     """Baut die gewünschte Reihenfolge und ändert nur, was sich ändern muss.
 
     Weiter benachbarte Titel behalten ihren Plan. Neue Nachbarn bekommen den
@@ -466,9 +530,15 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
                         and _candidate_timing(c) == _candidate_timing(selection[1])][:1]
 
     def candidates(i):
+        # Nur aus der Suche ausschließen. Das Angebot behält seine Ränge.
+        options = lists[i]
+        if rejected_timings:
+            excluded = rejected_timings.get(ordered_ids[i:i+2])
+            if excluded:
+                options = [c for c in options if _candidate_timing(c) not in excluded]
         if i in keep:
-            return tuple(c for c in lists[i] if _candidate_timing(c) == _candidate_timing(keep[i]))[:1]
-        return tuple(c for c in lists[i]
+            return tuple(c for c in options if _candidate_timing(c) == _candidate_timing(keep[i]))[:1]
+        return tuple(c for c in options
                      if (i-1 not in keep or _candidate_link_consistent(
                          keep[i-1], c, tracks[i], tracks[i-1].bpm))
                      and (i+1 not in keep or _candidate_link_consistent(
@@ -486,22 +556,29 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
         return (rec.plan is None or rec.compatibility_score < MIN_PASSEND_PERCENT
                 or _source_end_b(rec.plan, tracks[rec.index], tracks[rec.index+1]) is None)
 
+    rejected = {}
+
+    def failure(i, reason):
+        names = " und ".join(f"„{t.title or t.fileName}“" for t in tracks[i:i+2])
+        return ValueError(f"Übergang {i+1}→{i+2} zwischen {names} {reason}")
+
     def discard(i, chosen, reason):
+        rejected[i] = reason
         keep.pop(i, None)
         if i != fixed:
             lists[i] = [c for c in lists[i] if _candidate_timing(c) != _candidate_timing(chosen)]
         if i == fixed or not lists[i]:
-            raise ValueError(f"Übergang {i+1}→{i+2} {reason}")
+            raise failure(i, reason)
 
     proofs = {}
-    rejected = False
     with TemporaryDirectory(prefix="hpg-verified-edit-") as directory, _render_session(True, stop) as renderer:
         render_clip = _skip_dead_deck_a_windows(renderer)
         clip = Path(directory) / "transition.wav"
         while True:
             _check_cancel(stop)
             options = tuple(map(candidates, range(len(lists))))
-            proposed = build(options, False)
+            linked = _chainable(options, tracks)
+            proposed = build(tuple(map(tuple, linked)) if all(linked) else options, False)
             blocked = [rec for rec in proposed.recommendations if unfit(rec)]
             if blocked:
                 rec = blocked[0]
@@ -513,20 +590,26 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
                         keep.pop(j, None)
                     continue
                 if rec.plan is None:
-                    raise ValueError(f"Übergang {rec.index+1}→{rec.index+2} " + (
-                        "hat keinen weiteren Plan, der die Audioprüfung besteht." if rejected
-                        else "passt nicht in die Übergangskette."))
-                discard(rec.index, proposed.boundaries[rec.index].selected, "hat keinen passenden Plan.")
+                    raise failure(rec.index, rejected.get(rec.index, "passt nicht in die Übergangskette."))
+                reason = (f"liegt mit {rec.compatibility_score} % unter {MIN_PASSEND_PERCENT} %."
+                          if rec.compatibility_score < MIN_PASSEND_PERCENT else "überschreitet das Quellfenster.")
+                discard(rec.index, proposed.boundaries[rec.index].selected, reason)
                 continue
             for rec, edge in zip(proposed.recommendations, proposed.boundaries):
                 if proofs.get(rec.index, (None,))[0] == rec.plan:
                     continue
                 _check_cancel(stop)
-                passed, evidence = _render_with_evidence(
-                    render_clip, clip, rec.plan, tracks[rec.index], tracks[rec.index+1])
+                first, second = tracks[rec.index:rec.index+2]
+                try:
+                    passed, evidence = _render_with_evidence(render_clip, clip, rec.plan, first, second)
+                except TransitionSourceError as error:
+                    raise TransitionSourceError(_source_message(error, first, second)) from error
                 if not passed:
-                    rejected = True
-                    discard(rec.index, edge.selected, "hat die Audioprüfung nicht bestanden.")
+                    detail = evidence.get("rejection", "kein gültiges hörbares Audio")
+                    reason = f"hat die Audioprüfung nicht bestanden ({detail})."
+                    if rec.index == fixed and evidence.get("rejected_sources"):
+                        raise RejectedSelection(str(failure(rec.index, reason)), evidence["rejected_sources"])
+                    discard(rec.index, edge.selected, reason)
                     break
                 proofs[rec.index] = rec.plan, evidence
             else:
@@ -536,21 +619,28 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
         raise RuntimeError("Geprüfte Übergangskette konnte nicht publiziert werden.")
     observations = [proofs[i][1] for i in range(len(lists))]
     _assert_current_observations(result, observations)
-    return offer_candidates(result, ranked), observations
+    if fixed is not None:
+        lists[fixed] = ranked[fixed]
+    return offer_candidates(result, lists), observations
 
 
 def propose_transition_repair(base, index, action, library, cancel_check=None, *, verify_audio=False,
-                              excluded=(), previous=(), transition_history=None):
+                              excluded=(), previous=(), transition_history=None, audio_diagnostics=None):
     """Return a proposal using the current set's analyses, choices and tolerances.
 
     ``excluded`` sind schon ausgetauschte Songs, ``previous`` die der Liste davor.
     Paarungen aus ``transition_history`` kommen erst nach unbenutzten.
+    ``audio_diagnostics`` erhält bei geprüften Vorschlägen je Übergang den
+    Nachweis oder ein leeres Dict für unverändert übernommene Übergänge.
     """
     if not 0 <= index < len(base.tracks) - 1:
         raise ValueError("Der Übergang ist in der aktuellen Playlist nicht vorhanden.")
     if action not in {"insert", "reorder", "replace"}:
         raise ValueError("Unbekannte Reparaturaktion.")
     _check_cancel(cancel_check)
+    if library is None and action != "reorder":
+        from .replacement_library import load_replacement_library
+        library = load_replacement_library(base, cancel_check)
     if action == "insert":
         deadline = time.monotonic() + MAX_TOTAL_SEARCH_SECONDS
     context = base.scoring_context_dict()
@@ -560,8 +650,11 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
     songs = [song_key(track) for track in base.tracks]
     blocked = {*songs, *excluded}
     after = len(songs) + 1
-    if action == "replace" or sum(song in previous for song in songs) + 1 > after - required_new(after):
-        blocked.update(previous)  # Die Hälfte neuer Titel bleibt so auch nach der Änderung.
+    if action == "insert" and previous:
+        new_with_bridge = after - sum(song in previous for song in songs)
+        check_new_songs(after, new_with_bridge)
+        if new_with_bridge == required_new(after):
+            blocked.update(previous)
     worlds = {genre_world(track) for track in base.tracks}
     extras = [] if action == "reorder" else [
         track for track in song_pool(library, anchored=verify_audio)
@@ -580,6 +673,29 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
                 exhaustive=exhaustive, **({"render_reserve": True} if exhaustive or verify_audio else {}),
             )
         return ranked[key]
+
+    offers = {i: edge.snapshots for i, edge in enumerate(base.boundaries[:index])}
+    measured = {}
+
+    def finish(proposal):
+        from .track_filter import mixed_message, mixed_worlds
+
+        # Ein ungeplanter Abschnitt eines Altsets kann vor der Reparatur
+        # liegen und wird dann von der lokalen Paarprüfung nicht erfasst.
+        if mixed := mixed_worlds(proposal.tracks):
+            raise ValueError(mixed_message(mixed))
+        if verify_audio:
+            observations = [{} for _ in proposal.boundaries]
+            end = index + 2 if action == "insert" else len(observations)
+            for i in range(index, end):
+                plan, evidence = measured[i]
+                if plan != proposal.recommendations[i].plan:
+                    raise ValueError("Der vorgeschlagene Plan weicht von der Audioprüfung ab.")
+                observations[i] = evidence
+            _assert_current_observations(proposal, observations)
+            if audio_diagnostics is not None:
+                audio_diagnostics.extend(observations)
+        return proposal
 
     def build(sequence, pinned, required, audible=None):
         snapshots, maps = [], []
@@ -612,12 +728,14 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
             maps.append(pair_maps[0])
             saved += pair_saved
         while True:
+            linked = _chainable(snapshots, [item.track for item in sequence])
+            options = tuple(map(tuple, linked)) if all(linked) else tuple(snapshots)
             proposed = _build_generation_result(
                 run_id=base.run_id, mode=base.mode, occurrences=sequence,
                 input_tracks=max(base.graph_stats.input_tracks, len(sequence)),
                 invalid_bpm_excluded=base.graph_stats.invalid_bpm_excluded,
                 bpm_tolerance=base.bpm_tolerance, context=context, choice_snapshot=choices,
-                cancel_check=cancel_check, ranked_boundaries=(tuple(snapshots), tuple(maps), saved),
+                cancel_check=cancel_check, ranked_boundaries=(options, tuple(maps), saved),
             )
             _check_cancel(cancel_check)
             if any(proposed.recommendations[i].plan is None
@@ -631,7 +749,7 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
                 plan = proposed.recommendations[i].plan
                 first, second = sequence[i].track, sequence[i + 1].track
                 if _source_end_b(plan, first, second) is None or (
-                    audible is not None and not audible(plan, first, second)
+                    audible is not None and not audible(i, plan, first, second)
                 ):
                     failed = i
                     break
@@ -640,7 +758,7 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
                 if any(boundary.selected is None for boundary in proposed.boundaries):
                     return proposed
                 return offer_candidates(proposed, [
-                    rank(left, right)[0][0] for left, right in zip(sequence, sequence[1:])])
+                    offers.get(i, edge) for i, edge in enumerate(snapshots)])
             # Den nächsten Kandidaten desselben Paars versuchen.
             selected = proposed.boundaries[failed].selected
             remaining = tuple(c for c in snapshots[failed] if c.key != selected.key)
@@ -654,6 +772,7 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
             raise ValueError("Die maximale Playlist-Länge ist bereits erreicht.")
         pinned.update({i + 1: boundary.selected
                        for i, boundary in enumerate(base.boundaries) if i > index})
+        offers.update({i + 1: edge.snapshots for i, edge in enumerate(base.boundaries) if i > index})
         anchor, following = prefix[-1].track, suffix[0].track
         external_cancel = cancel_check
         checked = 0
@@ -674,31 +793,56 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
                        for a, b in ((anchor, item), (item, following)))
             return uses, -score, item.track_id
 
-        bridges = sorted(extras, key=bridge_priority)
+        bridges = sorted((track for track in extras if direction_fits(anchor, track, base.mode)
+                          and direction_fits(track, following, base.mode)), key=bridge_priority)
         _check_cancel(cancel_check)
         with TemporaryDirectory(prefix="hpg-repair-") as directory, _render_session(verify_audio, cancel_check) as render_clip:
             clip = Path(directory) / "transition.wav"
 
-            def audible(plan, first, second):
-                return _renders_audibly(render_clip, clip, plan, first, second)
+            class SkipBridge(Exception):
+                pass
+
+            def audible(i, plan, first, second):
+                try:
+                    passed, evidence = _render_with_evidence(render_clip, clip, plan, first, second)
+                    if passed:
+                        measured[i] = plan, evidence
+                    return passed
+                except TransitionSourceError as error:
+                    side = _source_index(error, first, second)
+                    if side is not None and (first, second)[side] is not track:
+                        raise TransitionSourceError(_source_message(error, first, second)) from error
+                    raise SkipBridge(_source_message(error, first, second)) from error
 
             for checked, track in enumerate(bridges):
                 _check_cancel(cancel_check)
-                proposed = build((*prefix, added[track.track_id], *suffix), pinned, {index, index + 1},
-                                 audible if verify_audio else None)
+                try:
+                    proposed = build((*prefix, added[track.track_id], *suffix), pinned, {index, index + 1},
+                                     audible if verify_audio else None)
+                except SkipBridge as error:
+                    logging.getLogger(__name__).warning("Brücke %s übersprungen: %s", track.filePath, error)
+                    continue
                 if proposed is not None:
-                    return proposed
+                    return finish(proposed)
         raise ValueError("Keinen passenden zusätzlichen Track für beide Übergänge gefunden.")
 
     preferred = tuple(item.track for item in (*prefix[-1:], *suffix))
     incoming = base.boundaries[index - 1].selected if index else None
+    diagnostics = []
     revised = generate_verified_set(
         (*preferred, *extras), len(preferred), base.bpm_tolerance, context, choices, cancel_check,
         mode=base.mode, render_audio=verify_audio, preferred=preferred,
         start_track=prefix[-1].track, incoming_candidate=incoming, transition_history=transition_history,
+        previous_songs=previous if previous and action == "replace" else None,
+        prefix_songs=songs[:index], keep_all=action == "reorder",
         incoming_bpm=prefix[-2].track.bpm if incoming is not None else None,
+        audio_diagnostics=diagnostics,
     )
+    if verify_audio:
+        for i, (rec, evidence) in enumerate(zip(revised.recommendations, diagnostics, strict=True), index):
+            measured[i] = rec.plan, evidence
     pinned.update({index + i: boundary.selected for i, boundary in enumerate(revised.boundaries)})
+    offers.update({index + i: edge.snapshots for i, edge in enumerate(revised.boundaries)})
     available = {}
     for item in (*suffix, *added.values()):
         available.setdefault(id(item.track), deque()).append(item)
@@ -706,7 +850,9 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
     proposed = build((*prefix, *revised_suffix), pinned, range(index, len(base.tracks) - 1))
     if proposed is None:
         raise ValueError("Keine passende Fortsetzung mit dem bisherigen Einstieg gefunden.")
-    return proposed
+    if previous and action == "replace":
+        check_new_songs(len(songs), sum(song_key(t) not in previous for t in proposed.tracks))
+    return finish(proposed)
 
 
 def _is_saved_choice(candidate):
@@ -722,12 +868,13 @@ def _entry_window(candidate):
 def generate_verified_set(tracks, length, tolerance, context, choices, cancel_check, history=None, progress=None,
                           *, mode="Harmonic Flow", render_audio=True, preferred=(),
                           start_track=None, incoming_candidate=None, transition_history=None,
-                          last_order=(), incoming_bpm=None, previous_songs=None, audio_diagnostics=None):
+                          last_order=(), incoming_bpm=None, previous_songs=None, audio_diagnostics=None,
+                          prefix_songs=(), keep_all=False):
     """Sucht eine vollständig geprüfte Kette.
 
     ``previous_songs`` (song_key der letzten Liste, auch leer) kennzeichnet eine
-    neue Liste: jeder Song nur einmal, mindestens die Hälfte neu, Warm-Up und
-    Cool-Down nur in ihrer Tempo-Richtung.
+    neue Liste: jeder Song nur einmal, mindestens die Hälfte neu. Bei Reparaturen
+    zählt der feste Anfang mit. Warm-Up und Cool-Down halten immer die Richtung.
     """
     _check_cancel(cancel_check)
     if start_track is not None:
@@ -740,15 +887,17 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
     if len(pool) < length:
         raise ValueError(f"{len(pool)} analysierte Titel für {length} Plätze verfügbar.")
     known = [bool(previous_songs) and song_key(track) in previous_songs for track in pool]
-    if any(known):
-        check_new_songs(length, known.count(False))
-    max_known = length - required_new(length) if any(known) else length
+    max_known = length
+    if previous_songs:
+        total = length + len(prefix_songs)
+        retained = sum(song in previous_songs for song in prefix_songs)
+        max_known = total - required_new(total) - retained
+        check_new_songs(total, len(prefix_songs) - retained + min(length, known.count(False)))
     run_id = uuid4().hex
     items = [TrackOccurrence(run_id=run_id, ordinal=i, track=t) for i, t in enumerate(pool)]
     ranked = {}
     verified = {}
     proofs = {}
-    neighbours = {}
     latest_exit = {}
     rejected_dead_ends = 0
     rotation = (history or {}).get("last_exported", {})
@@ -826,6 +975,26 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
     deferred = object()
     audio_rejected = object()
 
+    excluded_sources = set()
+    excluded_pairs = set()
+    shrink_all = previous_songs is None and start_track is None and length == len(pool) and not keep_all
+
+    class RetrySearch(Exception):
+        """Restart the path search with the remaining sources and existing proofs."""
+
+    def source_failure(a, b, error):
+        side = _source_index(error, pool[a], pool[b])
+        detail = _source_message(error, pool[a], pool[b])
+        bad = (a, b)[side] if side is not None else None
+        if keep_all or (bad is not None and pool[bad] is start_track):
+            raise TransitionSourceError(detail) from error
+        logging.getLogger(__name__).warning("Audioquelle übersprungen: %s", detail)
+        if bad is None:
+            excluded_pairs.add((a, b))
+        else:
+            excluded_sources.update(i for i, t in enumerate(pool) if t.track_id == pool[bad].track_id)
+        raise RetrySearch from error
+
     def check(a, b, c):
         """Prüft einen Übergang einmal: True, False oder audio_rejected."""
         key = a,b,c.key
@@ -836,7 +1005,12 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             if ok and isinstance(plan, TransitionPlan):
                 ok = _source_end_b(plan, pool[a], pool[b]) is not None
             if ok and render_audio:
-                audible, evidence = _render_with_evidence(render_once, clip, plan, pool[a], pool[b])
+                try:
+                    audible, evidence = _render_with_evidence(render_once, clip, plan, pool[a], pool[b])
+                except TransitionSourceError as error:
+                    if phase == "verbessern":
+                        raise TransitionSourceError(_source_message(error, pool[a], pool[b])) from error
+                    source_failure(a, b, error)
                 if audible:
                     proofs[key] = plan, evidence
                 verified[key] = True if audible else audio_rejected
@@ -858,14 +1032,20 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
         if render_audio:
             for a, b, edge, rec in zip(path, path[1:], edges, final.recommendations):
                 plan, evidence = proofs.get((a, b, edge.key), (None, None))
-                if plan == rec.plan:
-                    _source_evidence_current(pool[a], pool[b], evidence)
-                else:
-                    audible, evidence = _render_with_evidence(render_once, clip, rec.plan, pool[a], pool[b])
-                    if not audible:
-                        return None
+                try:
+                    if plan == rec.plan:
+                        _source_evidence_current(pool[a], pool[b], evidence)
+                    else:
+                        audible, evidence = _render_with_evidence(render_once, clip, rec.plan, pool[a], pool[b])
+                        if not audible:
+                            verified[a, b, edge.key] = audio_rejected
+                            return None
+                except TransitionSourceError as error:
+                    source_failure(a, b, error)
                 observations.append(evidence)
-        return offer_candidates(final, [ranked[pair][0][0] for pair in zip(path, path[1:])]), observations
+        offered = [[c for c in ranked[a, b][0][0] if verified.get((a, b, c.key), True) is True]
+                   for a, b in zip(path, path[1:])]
+        return offer_candidates(final, offered), observations
 
     def best_edges(path, found, by_quality, allowed):
         """Beste durchgehende Kette aus erlaubten Übergängen für eine feste Reihenfolge.
@@ -938,6 +1118,9 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                             break
         except InterruptedError:
             raise
+        except TransitionSourceError as error:
+            logging.getLogger(__name__).warning("Geprüfte Kette beibehalten: %s", error)
+            return edges
         except Exception as error:
             # Auch ein abgestürzter Renderer darf die fertige Kette nicht kosten.
             logging.getLogger(__name__).warning(
@@ -956,10 +1139,15 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             phase = "suchen"
             return None
         final, observations = confirmed
-        if previous_songs is not None:
+        if previous_songs is not None and not prefix_songs:
             check_song_list(final.tracks, length, previous_songs)
         if render_audio:
-            _assert_current_observations(final, observations)
+            _assert_observation_count(final, observations)
+            for a, b, evidence in zip(path[:-1], path[1:], observations, strict=True):
+                try:
+                    _source_evidence_current(pool[a], pool[b], evidence)
+                except TransitionSourceError as error:
+                    source_failure(a, b, error)
         if audio_diagnostics is not None:
             audio_diagnostics.extend(observations)
         logging.getLogger(__name__).info(
@@ -968,6 +1156,31 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             length, rejected_dead_ends, len(ranked), rotations)
         return final
 
+    # Vom möglichen Ende her zählen. Bei fast identischen BPM kann eine
+    # Folge kleiner, zulässiger Schritte die Rundungstoleranz überbrücken.
+    tempo_order = []
+    tempo_group = {}
+    # Bei „Alle“ kann ein Renderfehler die erforderliche Länge noch reduzieren.
+    if mode in ("Warm-Up", "Cool-Down") and not (shrink_all and render_audio):
+        tempo_order = sorted(range(len(pool)), key=lambda i: pool[i].bpm,
+                             reverse=mode == "Warm-Up")
+        group = 0
+        for pos, i in enumerate(tempo_order):
+            if pos and not direction_fits(pool[tempo_order[pos - 1]], pool[i], mode):
+                group += 1
+            tempo_group[i] = group
+
+    def earliest_viable_group(visited, remaining):
+        """Ein früherer Block enthält zu wenige Titel für alle Restplätze."""
+        if not tempo_order or remaining <= 1:
+            return 0
+        for i in tempo_order:
+            if i not in visited and i not in excluded_sources:
+                remaining -= 1
+                if not remaining:
+                    return tempo_group[i]
+        return len(pool)
+
     def options(a, previous, visited, cost, previous_repeat, matches_last, source_bpm):
         nonlocal rejected_dead_ends
         slice_start = time.monotonic()
@@ -975,15 +1188,29 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             now = time.monotonic()
             # Bei ausbleibendem Fortschritt auch Geschwisterpfade untersuchen.
             return now > deadline - MAX_SEARCH_SECONDS / 2 and now - slice_start >= 3.
-        if a not in neighbours:
-            neighbours[a] = sorted((i for i in range(len(pool)) if i != a),
-                key=lambda i: (use_count(a, i), preference(i), known[i],
-                               rotation.get(pool[i].track_id,0),
-                               -calculate_compatibility(pool[a],pool[i],tolerance,**context),pool[i].track_id))
         known_full = sum(known[i] for i in visited) >= max_known
-        untried = ((b, None) for b in neighbours[a]
-                   if b not in visited and not (known_full and known[b])
-                   and (previous_songs is None or direction_fits(pool[a], pool[b], mode)))
+
+        def priority(i):
+            _check_cancel(cancel_check)
+            return use_count(a, i), preference(i), known[i], rotation.get(pool[i].track_id, 0)
+
+        def ordered():
+            from itertools import groupby
+            cutoff = earliest_viable_group(visited, length - len(visited))
+            eligible = (i for i in range(len(pool)) if i not in visited and not (known_full and known[i])
+                        and tempo_group.get(i, 0) >= cutoff
+                        and i not in excluded_sources and (a, i) not in excluded_pairs
+                        and direction_fits(pool[a], pool[i], mode))
+            for _, group in groupby(sorted(eligible, key=priority), key=priority):
+                tied = list(group)
+                if len(tied) > 1:
+                    def score(i):
+                        _check_cancel(cancel_check)
+                        return -calculate_compatibility(pool[a], pool[i], tolerance, **context), pool[i].track_id
+                    tied.sort(key=score)
+                yield from tied
+
+        untried = ((b, None) for b in ordered())
         retries = deque()
         while True:
             _check_cancel(cancel_check)
@@ -1051,13 +1278,11 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     # Während der Prüfung des Kindpfads ruhte dieser Iterator.
                     slice_start = time.monotonic()
 
-    _check_cancel(cancel_check)
-    with TemporaryDirectory(prefix="hpg-verified-") as directory, _render_session(render_audio, cancel_check) as render_clip:
-        render_once = _skip_dead_deck_a_windows(render_clip)
-        clip = Path(directory)/"transition.wav"
-        from .playlist_results import OrderProgress
-        display = OrderProgress(progress, cancel_check) if progress else None
-        seeds = sorted(range(len(pool)), key=lambda i: (
+    def search():
+        nonlocal best, best_complete, identical_complete, deadline, states_entered, rotations
+        cutoff = earliest_viable_group(frozenset(), length)
+        seeds = sorted((i for i in range(len(pool)) if i not in excluded_sources
+                        and tempo_group.get(i, 0) >= cutoff), key=lambda i: (
             preference(i), rotation.get(pool[i].track_id, 0), abs(pool[i].bpm-126)))
         if start_track is not None:
             seeds = [i for i in seeds if pool[i] is start_track][:1]
@@ -1069,6 +1294,8 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             candidates = options(seed, incoming_candidate, visited, initial_cost, False, matches_last, incoming_bpm)
             return (seed,), (), visited, initial_cost, matches_last, candidates
 
+        if max_known == 0:
+            seeds = [i for i in seeds if not known[i]]
         rotations = 0
         remaining_seeds = iter(seeds)
         try:
@@ -1141,4 +1368,31 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 display.update(selected.tracks)
             _check_cancel(cancel_check)
             return selected
-    raise ValueError(f"Keine vollständig geprüfte Kette mit {length} Titeln gefunden. Längste Kette: {best}.")
+        raise ValueError(f"Keine vollständig geprüfte Kette mit {length} Titeln gefunden. Längste Kette: {best}.")
+
+    _check_cancel(cancel_check)
+    with TemporaryDirectory(prefix="hpg-verified-") as directory, _render_session(render_audio, cancel_check) as render_clip:
+        render_once = _skip_dead_deck_a_windows(render_clip)
+        clip = Path(directory)/"transition.wav"
+        from .playlist_results import OrderProgress
+        display = OrderProgress(progress, cancel_check) if progress else None
+        rotations = 0
+        while True:
+            try:
+                return search()
+            except RetrySearch:
+                # A pending frame or previous winner may still contain the failed source.
+                phase = "suchen"
+                deadline = min(time.monotonic() + MAX_SEARCH_SECONDS, started + total_seconds)
+                best_complete = identical_complete = None
+                scheduled_states.clear()
+                best = 0
+                available = len(pool) - len(excluded_sources)
+                if previous_songs:
+                    remaining_new = sum(not old and i not in excluded_sources for i, old in enumerate(known))
+                    check_new_songs(total, len(prefix_songs) - retained + min(length, remaining_new))
+                if shrink_all:
+                    length = available
+                if not length or available < length:
+                    raise ValueError(f"Nur {available} erreichbare Titel für {length} Plätze verfügbar.") from None
+                _check_cancel(cancel_check)
