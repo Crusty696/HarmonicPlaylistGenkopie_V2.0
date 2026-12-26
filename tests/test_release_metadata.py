@@ -112,6 +112,22 @@ def test_pyinstaller_bundles_hpg_core_data_json():
   assert vorhanden == ["candidate_preferences.json", "transition_tolerances.json"]
 
 
+def test_pyinstaller_bundles_the_analysis_runtimes_and_their_versions(monkeypatch):
+  """Fehlt eine Version, gilt keine gespeicherte Analyse; fehlt ein Paket, wird keine gespeichert."""
+  import ast
+  from hpg_core.ai_models import cue_service
+  tree = ast.parse((ROOT / "HPG.spec").read_text(encoding="utf-8"))
+  values = {target.id: node.value for node in tree.body if isinstance(node, ast.Assign)
+            for target in node.targets if isinstance(target, ast.Name)}
+  bundled = set(ast.literal_eval(values["_HPG_RUNTIME_DISTRIBUTIONS"]))
+  asked = []
+  monkeypatch.setattr(cue_service.metadata, "version", lambda name: asked.append(name) or "1")
+  cue_service._runtime_versions()
+  assert set(asked) == bundled
+  assert {"onnxruntime", "tensorflow"} <= set(ast.literal_eval(values["hidden_imports"]))
+  assert "datas += copy_metadata(_hpg_distribution)" in (ROOT / "HPG.spec").read_text(encoding="utf-8")
+
+
 def test_pyinstaller_source_fingerprint_mapping_is_exact_and_recursive():
   import ast
   source = (ROOT / "HPG.spec").read_text(encoding="utf-8")

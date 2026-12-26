@@ -31,6 +31,24 @@ def _probe_parallel_initializer():
     }
 
 
+def _probe_analysis_runtime():
+    """Laedt die Modell-Laufzeiten wie die echte Analyse, in einem eigenen Prozess."""
+    from .ai_models import beat_predictor, cue_service
+    missing = sorted(name for name, version in cue_service._runtime_versions().items() if version is None)
+    if missing:
+        raise RuntimeError("Paketversionen fehlen: " + ", ".join(missing))
+    return {"tensorflow": beat_predictor._tensorflow().__version__,
+            "onnxruntime": importlib.import_module("onnxruntime").__version__,
+            "analysis_fingerprint": cue_service.core_fingerprint()}
+
+
+def _check_analysis_runtime(*, timeout=180):
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    with ProcessPoolExecutor(1, mp_context=mp.get_context("spawn")) as executor:
+        return executor.submit(_probe_analysis_runtime).result(timeout=timeout)
+
+
 def _check_parallel_initializer(*, timeout=60):
     """Eigener Produktions-Pool; begrenztes Warten, Cleanup unabhaengig nachpruefen.
 
@@ -160,6 +178,8 @@ def run(report_path):
         fit.reject()
         result["checks"]["native_forms"] = True
         result["checks"]["parallel_initializer"] = _check_parallel_initializer()
+        if sys.platform == "win32":
+            result["checks"]["analysis_runtime"] = _check_analysis_runtime()
         with tempfile.TemporaryDirectory(prefix="hpg-native-smoke-") as tmp:
             root = Path(tmp)
             sr = 8000

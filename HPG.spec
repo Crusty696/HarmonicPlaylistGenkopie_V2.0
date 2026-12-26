@@ -62,7 +62,7 @@ os.environ['PATH'] = _hpg_build_path(
     Path(_hpg_qt_locations[0]) / 'Qt6' / 'bin',
 )
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules, collect_dynamic_libs
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, collect_dynamic_libs, copy_metadata
 
 block_cipher = None
 
@@ -88,6 +88,10 @@ hidden_imports = [
     'numpy',
     'PyQt6',
     'pedalboard',
+    # Erst zur Laufzeit geladen, daher findet PyInstaller sie nicht selbst. Ohne sie
+    # rechnet die Analyse ohne Modelle und speichert kein Ergebnis.
+    'onnxruntime',
+    'tensorflow',
 ]
 
 # Automatische Submodule für Stabilität sammeln
@@ -100,6 +104,14 @@ hidden_imports += collect_submodules('pedalboard')
 datas = collect_data_files('librosa')
 datas += collect_data_files('imageio_ffmpeg', includes=['binaries/**'])
 datas += collect_data_files('pyrekordbox')
+# Diese Versionen gehen in die Analyse-Kennung ein. Fehlen sie im Build, passt
+# keine gespeicherte Analyse mehr und jeder Titel wird neu berechnet.
+_HPG_RUNTIME_DISTRIBUTIONS = (
+    'numpy', 'librosa', 'soxr', 'soundfile', 'audioread', 'imageio-ffmpeg',
+    'onnxruntime-directml', 'tensorflow-cpu', 'tensorflow-intel',
+)
+for _hpg_distribution in _HPG_RUNTIME_DISTRIBUTIONS:
+    datas += copy_metadata(_hpg_distribution)
 # Mitgelieferte JSON-Daten (transition_tolerances.json, candidate_preferences.json):
 # tolerances.py / candidate_preferences.py lesen Path(__file__).parent / 'data'
 _hpg_data_dir = os.path.join(SPECPATH, 'hpg_core', 'data')   # SPECPATH: Spec-Verzeichnis, nicht cwd
