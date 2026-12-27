@@ -61,7 +61,7 @@ def test_main_passes_preview_bytes_to_rating_without_temporary_audio(monkeypatch
     window = SimpleNamespace(
         _close_pending=False, _hearing_native_active=False, _hearing_worker=None,
         _hearing_process=None, playlist_panel=SimpleNamespace(scoring_context={}),
-        _update_hearing_buttons=Mock())
+        _update_hearing_buttons=Mock(), _refresh_hearing_notices=Mock())
     audio = b"RAM-Vorschau"
 
     main.MainWindow._rate_transition_preview(window, transition, (None, audio))
@@ -130,11 +130,13 @@ def test_preview_rank_and_position(monkeypatch, tmp_path, ranks, active, expecte
     monkeypatch.setattr(hearing_panel, "HearingRatingDialog", dialog)
     window = SimpleNamespace(_close_pending=False, _hearing_native_active=False,
         _hearing_worker=None, _hearing_process=None,
-        playlist_panel=SimpleNamespace(scoring_context={}), _update_hearing_buttons=Mock())
+        playlist_panel=SimpleNamespace(scoring_context={}), _update_hearing_buttons=Mock(),
+        _refresh_hearing_notices=Mock())
     main.MainWindow._rate_transition_preview(window, transition, (None, b"preview"))
     if expected is None:
         dialog.assert_not_called()
         assert "Kandidatensatz" in warning.call_args.args[-1]
+        window._refresh_hearing_notices.assert_not_called()
     else:
         warning.assert_not_called()
         title = dialog.return_value.setWindowTitle.call_args.args[0]
@@ -143,10 +145,12 @@ def test_preview_rank_and_position(monkeypatch, tmp_path, ranks, active, expecte
             save = dialog.call_args.kwargs["save"]
             clip = dialog.call_args.args[0]["groups"][0]["clips"][0]
             save("/note", {"pair_id": clip["pair_id"], "note": 4})
+            window._refresh_hearing_notices.assert_called_once()
             saved = json.loads((tmp_path / "transition_ratings.json").read_text(encoding="utf-8"))
             source = saved["ratings"][clip["pair_id"]]["source"]
             assert source["candidate_snapshot"]["rank"] == active
             return
+        window._refresh_hearing_notices.assert_not_called()
     assert not (tmp_path / "transition_ratings.json").exists()
 
 
@@ -200,12 +204,15 @@ def test_ram_rating_persists_metadata_reopens_and_rejects_changed_source(monkeyp
     monkeypatch.setattr(hearing_panel, "HearingRatingDialog", Dialog)
     window = SimpleNamespace(_close_pending=False, _hearing_native_active=False,
         _hearing_worker=None, _hearing_process=None,
-        playlist_panel=SimpleNamespace(scoring_context={}), _update_hearing_buttons=Mock())
+        playlist_panel=SimpleNamespace(scoring_context={}), _update_hearing_buttons=Mock(),
+        _refresh_hearing_notices=Mock())
     preview = (None, audio) if pair_index is None else (None, audio, pair_index)
     main.MainWindow._rate_transition_preview(window, transition, preview)
+    assert window._refresh_hearing_notices.call_count == 2
     ratings = tmp_path / "transition_ratings.json"
     saved_bytes = ratings.read_bytes()
     main.MainWindow._rate_transition_preview(window, transition, preview)
+    assert window._refresh_hearing_notices.call_count == 2
 
     assert ratings.read_bytes() == saved_bytes
     persisted = json.loads(saved_bytes)
@@ -248,10 +255,12 @@ def test_ram_rating_persists_metadata_reopens_and_rejects_changed_source(monkeyp
     assert ratings.read_bytes() == changed
     with pytest.raises(ValueError, match="Bewertungsquelle"):
         opened[1].save("/note", {"pair_id": opened[1].clip["pair_id"], "note": 5})
+    assert window._refresh_hearing_notices.call_count == 2
     assert ratings.read_bytes() == changed
     ratings.write_bytes(saved_bytes)
     main.MainWindow._rate_transition_preview(window, transition, preview)
     assert len(opened) == 3
+    assert window._refresh_hearing_notices.call_count == 2
     assert ratings.read_bytes() == saved_bytes
 
 

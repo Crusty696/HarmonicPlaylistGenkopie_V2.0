@@ -11,6 +11,32 @@ from . import models as _models
 from .models import Track, effective_bpm_diff
 
 
+def peak_time_target(start, total, peak):
+    """Die ursprüngliche Peak-Time-Kurve auf der Uhr des Sets."""
+    progress = start / total if total > 0 else 0.
+    if progress < peak:
+        return (progress / peak) ** 1.5
+    return 1. - ((progress - peak) / (1. - peak)) ** .7
+
+
+def context_bonus(current, candidate, target, trend, streak, genre_weight, genre, compatibility):
+    """Gemeinsame Kontextwertung für vorläufige Sortierung und fertige Kette."""
+    delta = candidate.energy - current.energy
+    score = 10. - min(30., abs(candidate.energy - target)) / 3.
+    if abs(trend) >= 5. and trend * delta > 0 and abs(delta) <= 25:
+        score += 5.
+    if genre_weight > 0:
+        left, right = genre(current), genre(candidate)
+        score += genre_weight * (compatibility(left, right) - .5) * 20.
+        if streak >= 4:
+            score += genre_weight * (4. if right != left else -6.)
+    if abs(candidate.bpm - current.bpm) < .5 and candidate.camelotCode == current.camelotCode and abs(delta) < 5:
+        score -= 12.
+    if abs(delta) > 35:
+        score -= 15.
+    return score
+
+
 def _build_bpm_index(tracks: list[Track]) -> tuple[list[float], list[int]]:
     """Sortierter BPM-Index fuer schnelle Bereichsabfragen ohne Ordnungsverlust."""
     pairs = sorted((float(track.bpm), idx) for idx, track in enumerate(tracks))
@@ -535,7 +561,7 @@ class PlaylistStrategies:
     def _sort_peak_time(self,
         tracks: list[Track], bpm_tolerance: float, **kwargs
     ) -> list[Track]:
-        """Enhanced peak-time arrangement with harmonic considerations and multiple peaks."""
+        """Höhepunkt nach Energie und Spielzeit, mit anschließender harmonischer Glättung."""
         cancel_check = kwargs.get("cancel_check")
         self.services._check_cancel(cancel_check)
         if not tracks:
@@ -543,56 +569,58 @@ class PlaylistStrategies:
 
         peak_position = kwargs.get("peak_position", 70) / 100.0
         if len(tracks) <= 3:
-            combined_by_track = {
-                id(track): combined
-                for track, combined, _norm_bpm, _norm_energy
-                in self.services._prepare_track_metrics(tracks)
-            }
-            peak_curve = self.services._peak_time_curve(len(tracks), peak_position)
+            energy_by_track = self.services._prepare_track_metrics(tracks)
+            from .playlist_search import strategy_fit
 
             def small_score(order) -> tuple:
                 valid, transition_score = self.services._transition_path_score(
                     order, bpm_tolerance, kwargs
                 )
+                peak_curve = self.services._peak_time_curve(order, peak_position)
                 curve_fit = -sum(
-                    abs(combined_by_track[id(track)] - peak_curve[index])
+                    abs(energy_by_track[id(track)] - peak_curve[index])
                     for index, track in enumerate(order)
                 )
-                return valid, curve_fit, transition_score
+                fit = strategy_fit(order, "Peak-Time", kwargs)
+                return valid, fit.value, curve_fit, transition_score
 
             return self.services._small_pool_order(tracks, small_score, cancel_check)
 
-        scored_tracks = self.services._prepare_track_metrics(tracks)
-        count = len(scored_tracks)
+        # Ohne Pläne liefert die Zeitlinie die vollen Laufzeiten. Die Suche bewertet
+        # anschließend jede fertige Reihenfolge nochmals mit den echten Blenden.
+        from .set_timeline import peak_distance
+        metrics = self.services._prepare_track_metrics(tracks)
+        by_energy = sorted(tracks, key=lambda t: metrics[id(t)])
+        peak = by_energy.pop(max(range(len(by_energy)), key=lambda i: by_energy[i].energy))
+        total = sum(t.duration for t in tracks)
+        intro, outro = [], []
+        left, right = 0., total
 
-        # Create a double-peak curve for longer sets
-        peak_curve = self.services._peak_time_curve(count, peak_position)
+        def target(start):
+            return peak_time_target(start, total, peak_position)
 
-        # Sort tracks by curve position preference
-        waveform_positions = sorted(range(count), key=lambda idx: peak_curve[idx])
+        def distance(start):
+            return peak_distance(start, total, peak_position)
 
-        # Assign tracks to positions with harmonic consideration
-        ordered_tracks: list[Optional[Track]] = [None] * count
-
-        # Audit-Fix 2026-07-21: Tracks nach combined_score (Energie+BPM) sortieren,
-        # BEVOR sie auf die Peak-Kurve gelegt werden. Vorher lief die Zuweisung ueber
-        # den Eingabe-Index -> die Peak-Dramaturgie (ruhige Tracks an Start/Ende,
-        # energiereiche am Peak) entstand nie und das Ergebnis haing an der Ladereihenfolge.
-        scored_by_energy = sorted(scored_tracks, key=lambda item: item[1])
-
-        for track_idx in zip(scored_by_energy, waveform_positions):
+        # Die leiseren Titel auf beide Ränder verteilen. Jede Seite darf nur
+        # so weit wachsen, wie der Beginn des Höhepunkts dem Ziel näher kommt.
+        for track in by_energy:
             self.services._check_cancel(cancel_check)
-            track, score, norm_bpm, norm_energy = track_idx[0]
-            position = track_idx[1]
-
-            if position < len(ordered_tracks):
-                ordered_tracks[position] = track
-                if kwargs.get("order_progress") is not None:
-                    _report_order([item for item in ordered_tracks if item is not None], kwargs)
-
-        # Apply harmonic smoothing pass
-        result = [track for track in ordered_tracks if track is not None]
-        return self.services._apply_harmonic_smoothing(result, bpm_tolerance, **kwargs)
+            latest = right - peak.duration
+            can_rise = distance(left + track.duration) <= distance(left)
+            can_fall = distance(latest - track.duration) <= distance(latest)
+            if not can_fall or (can_rise and target(left) <= target(right - track.duration)):
+                intro.append(track)
+                left += track.duration
+            else:
+                outro.append(track)
+                right -= track.duration
+        result = [*intro, peak, *reversed(outro)]
+        _report_order(result, kwargs)
+        # Die Glättung innerhalb der beiden Flanken verschiebt den Höhepunkt nicht.
+        rise = self.services._apply_harmonic_smoothing(intro, bpm_tolerance, **kwargs)
+        fall = self.services._apply_harmonic_smoothing(list(reversed(outro)), bpm_tolerance, **kwargs)
+        return [*rise, peak, *fall]
 
 
     @_reports_final_order
@@ -831,10 +859,13 @@ class PlaylistStrategies:
         if configured_target is not None:
             configured_target = max(0.0, min(100.0, float(configured_target)))
 
-        def _target_energy(position: int, total: int) -> float:
+        full_seconds = sum(t.duration for t in tracks)
+        def _target_energy(position, total, *, elapsed=0.) -> float:
+            by_time = energy_dir == "Auto" and configured_target is None and full_seconds > 0
             return self.services._context_target_energy(
-                position,
-                total,
+                elapsed if by_time else position,
+                full_seconds if by_time else total,
+                by_time=by_time,
                 energy_direction=energy_dir,
                 peak_position=peak_position,
                 pool_average=pool_avg_energy,
@@ -847,7 +878,7 @@ class PlaylistStrategies:
                 valid_edges = 0
                 for position, track in enumerate(order):
                     self.services._check_cancel(cancel_check)
-                    target = _target_energy(position, len(order))
+                    target = _target_energy(position, len(order), elapsed=sum(t.duration for t in order[:position]))
                     total_score += 10.0 - min(30.0, abs(track.energy - target)) / 3.0
                     if position == 0:
                         continue
@@ -902,7 +933,7 @@ class PlaylistStrategies:
         while remaining_count > 0:
             self.services._check_cancel(cancel_check)
             current = final_playlist[-1]
-            target_energy = _target_energy(len(final_playlist), total)
+            target_energy = _target_energy(len(final_playlist), total, elapsed=sum(t.duration for t in final_playlist))
 
             # Energie-Trend aus den letzten 3 Tracks
             recent = [t.energy for t in final_playlist[-3:]]
@@ -939,38 +970,10 @@ class PlaylistStrategies:
                 if base == 0:
                     continue  # BPM-Hard-Gate beibehalten
 
-                score = float(base)
-                # Kontextboni ergaenzen die lokale Basis. Harte Kandidatengates
-                # werden dadurch nicht umgangen; keine reine Camelot-Stufenlogik.
-                # Phase: Naehe zur Ziel-Energie (+10 bei Treffer, faellt linear ab)
-                score += 10.0 - min(30.0, abs(candidate.energy - target_energy)) / 3.0
-                # Trend-Fortfuehrung: Kandidat setzt erkennbare Richtung fort
-                if abs(trend) >= 5.0:
-                    cand_delta = candidate.energy - current.energy
-                    if trend * cand_delta > 0 and abs(cand_delta) <= 25:
-                        score += 5.0
-                if genre_mixing and genre_weight > 0.0:
-                    # Genre-Matrix wirkt kontinuierlich: bei Gewicht 0 ist Genre
-                    # vollstaendig neutral, bei 1 maximal +/-10 Punkte.
-                    genre_compat = self.services.get_genre_compatibility(
-                        streak_genre, self.services._resolve_track_genre(candidate)
-                    )
-                    score += genre_weight * (genre_compat - 0.5) * 20.0
-                    # Fatigue bleibt ein kleiner Zusatz innerhalb desselben Reglers.
-                    if streak >= 4:
-                        fatigue = 4.0 if self.services._resolve_track_genre(candidate) != streak_genre else -6.0
-                        score += genre_weight * fatigue
-                # Repetition-Penalty: Beinahe-Klon direkt hintereinander
-                if (
-                    abs(candidate.bpm - current.bpm) < 0.5
-                    and candidate.camelotCode == current.camelotCode
-                    and abs(candidate.energy - current.energy) < 5
-                ):
-                    score -= 12.0
-                # Energie-Cliff
-                if abs(candidate.energy - current.energy) > 35:
-                    score -= 15.0
-
+                score = float(base) + context_bonus(
+                    current, candidate, target_energy, trend, streak,
+                    genre_weight if genre_mixing else 0., self.services._resolve_track_genre,
+                    self.services.get_genre_compatibility)
                 if score > highest_score:
                     highest_score = score
                     best_idx = cand_idx

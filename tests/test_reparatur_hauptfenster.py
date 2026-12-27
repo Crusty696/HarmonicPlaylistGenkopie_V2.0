@@ -184,10 +184,27 @@ def test_direction(win):
 
 
 def test_timeline_peak(win, monkeypatch):
+    from hpg_core.playlist_results import GraphStats, PathStats, PlaylistGenerationResult
+
     win._published_settings = {"strategy": "Peak-Time", "advanced_params": {"peak_position": 40}}
     capture = Mock()
     monkeypatch.setattr(main.TimelinePanel, "set_timeline", capture)
-    views = win._prepare_uebergangs_views([], {}, [], 2, {}, NS(mode="Peak-Time", occurrences=()))
+    result = PlaylistGenerationResult(
+        run_id="peak-test",
+        mode="Peak-Time",
+        tracks=(),
+        occurrences=(),
+        boundaries=(),
+        metrics=(),
+        recommendations=(),
+        quality=(),
+        scoring_context=(),
+        candidate_choice_snapshot=(),
+        graph_stats=GraphStats(0, 0, 0, 0, 0, 0, 0, 0),
+        path_stats=PathStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0),
+        bpm_tolerance=2.0,
+    )
+    views = win._prepare_uebergangs_views([], {}, [], 2, {}, result)
     for view in views:
         view.deleteLater()
     assert capture.call_args.args[2]["peak_position"] == 40

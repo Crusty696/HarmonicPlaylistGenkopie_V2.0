@@ -1042,20 +1042,11 @@ def _normalize_series(values: list[float]) -> list[float]:
     return [(value - min_value) / span for value in values]
 
 
-def _prepare_track_metrics(
-    tracks: list[Track],
-) -> list[tuple[Track, float, float, float]]:
-    """Return tuples of (track, combined_score, normalized_bpm, normalized_energy)."""
-    bpm_values = [track.bpm for track in tracks]
-    energy_values = [track.energy for track in tracks]
-    normalized_bpm = _normalize_series(bpm_values)
-    normalized_energy = _normalize_series(energy_values)
-
-    metrics: list[tuple[Track, float, float, float]] = []
-    for track, norm_bpm, norm_energy in zip(tracks, normalized_bpm, normalized_energy):
-        combined_score = 0.45 * norm_bpm + 0.55 * norm_energy
-        metrics.append((track, combined_score, norm_bpm, norm_energy))
-    return metrics
+def _prepare_track_metrics(tracks: list[Track]) -> dict[int, float]:
+    """Peak-Time legt die kombinierte Intensität auf die Kurve."""
+    energy = _normalize_series([track.energy for track in tracks])
+    bpm = _normalize_series([track.bpm for track in tracks])
+    return {id(track): .55 * e + .45 * b for track, e, b in zip(tracks, energy, bpm)}
 
 
 # Energy Wave waehlt innerhalb der naechsten ENERGY_WAVE_FENSTER Kandidaten
@@ -1092,18 +1083,16 @@ def _sort_peak_time(tracks: list[Track], bpm_tolerance: float, **kwargs):
     return _strategy_engine()._sort_peak_time(tracks, bpm_tolerance, **kwargs)
 
 
-def _peak_time_curve(count: int, peak_position: float) -> list[float]:
-    """Eine gemeinsame Peak-Kurve fuer normale und exhaustive kleine Pools."""
-    curve = []
-    for idx in range(count):
-        if idx < count * peak_position:
-            curve.append((idx / (count * peak_position)) ** 1.5)
-        else:
-            decline_progress = (idx - count * peak_position) / (
-                count * (1 - peak_position)
-            )
-            curve.append(1.0 - decline_progress**0.7)
-    return curve
+def _peak_time_curve(tracks, peak_position: float) -> list[float]:
+    """Vorläufige Sollkurve nach Spielzeit, bis die aktiven Mixpunkte feststehen."""
+    try:
+        timeline = compute_set_timeline(tracks, peak_position_pct=peak_position)
+    except ValueError:
+        # Keine Zeit erfinden. Die Endprüfung meldet die fehlende Dauer.
+        return [.5] * len(tracks)
+    total = timeline.total_duration_minutes * 60
+    from .playlist_strategies import peak_time_target
+    return [peak_time_target(entry.start_time, total, peak_position) for entry in timeline.entries]
 
 
 def _apply_harmonic_smoothing(
@@ -2100,10 +2089,11 @@ def _context_target_energy(
     peak_position: float,
     pool_average: float,
     configured_target: Optional[float],
+    by_time: bool = False,
 ) -> float:
     if configured_target is not None:
         return configured_target
-    progress = position / max(1, total - 1)
+    progress = position / max(1, total if by_time else total - 1)
     if energy_direction == "Build Up":
         return 30.0 + 55.0 * progress
     if energy_direction == "Cool Down":

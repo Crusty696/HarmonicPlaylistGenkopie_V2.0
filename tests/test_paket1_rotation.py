@@ -206,7 +206,7 @@ def test_checking_saved_choice_never_loses_found_chain(monkeypatch, problem):
 
     clock = _slow_render(monkeypatch, seconds)
     if problem == "gesamtzeit":
-        monkeypatch.setattr(verified, "MAX_TOTAL_SEARCH_SECONDS", 60.)
+        monkeypatch.setattr(verified, "search_time_limit", lambda length: 60.)
     result = _generate(tracks, "ab", _choices(tracks, ab=(200., 60.)), render_audio=True)
     assert _points(result) == ("ab", [(200., 30.)])
     assert clock[0] <= 61.5
@@ -222,7 +222,7 @@ def test_search_deadline_keeps_chain_and_choices_already_checked(monkeypatch):
                        render_audio=True)
     assert _points(result)[0] == names
     assert result.path_stats.saved_honored == 8
-    assert clock[0] <= 50.5 + verified.MAX_SEARCH_SECONDS
+    assert clock[0] <= verified.search_time_limit(len(names))
 
 
 def test_cancel_while_checking_saved_choice(monkeypatch):
@@ -283,12 +283,12 @@ def test_saved_choice_may_move_a_whole_run_of_transitions(monkeypatch, way):
     assert _points(result) == ("abcd", [(200., 120.), (200., 120.), (200., 30.)])
 
 
-def test_saved_choice_leaves_unrelated_transitions_alone(monkeypatch):
-    # Ohne Wiederholung ändert eine gespeicherte Wahl nur, was sie braucht.
+def test_saved_choice_allows_better_unrelated_transitions(monkeypatch):
+    # Auch ohne Wiederholung gewinnt neben der festen Wahl die bessere Note.
     tracks = _pool(monkeypatch, {"ab": [(200., 30., .9), (200., 60., .7)],
                                  "bc": [(150., 30., .8), (150., 60., .97)]})
     result = _generate(tracks, "abc", _choices(tracks, ab=(200., 60.)))
-    assert _points(result) == ("abc", [(200., 60.), (150., 30.)])
+    assert _points(result) == ("abc", [(200., 60.), (150., 60.)])
 
 
 @pytest.mark.parametrize("way", WAYS)

@@ -54,7 +54,10 @@ def test_repair_worker_releases_export_for_new_set(window, tmp_path, monkeypatch
         path = tmp_path / f"{name}.wav"
         if name != "Y":
             path.touch()
-        tracks[name] = make_track(filePath=str(path), fileName=name, title=name, bpm=bpm)
+        # B und Y bleiben musikalisch gleichwertig wie im ursprünglichen Test.
+        e_minor = name == "C"
+        tracks[name] = make_track(filePath=str(path), fileName=name, title=name, bpm=bpm,
+                                  keyNote="E" if e_minor else "A", camelotCode="9A" if e_minor else "8A")
     window.library_panel.verify_audio_box.setChecked(False)
     window.analyzed_raw_tracks = list(tracks.values())
     worker = SimpleNamespace(verify_audio=False, finalize_run=True, ai_failure="",

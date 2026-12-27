@@ -31,6 +31,8 @@ def fixed_history(qtbot, monkeypatch, tmp_path):
         path.touch()
         tracks.append(make_track(filePath=str(path), fileName=path.name, artist="DJ",
                                  title=f"Song {i}", genre="Techno", detected_genre="Techno", bpm=128.))
+        if i % 2:
+            tracks[-1].keyNote, tracks[-1].camelotCode = "E", "9A"
 
     def generate(length=15, pool=tracks[:15]):
         # Einstieg mit synthetischen Analyseergebnissen vor dem Qt-Playlistworker.

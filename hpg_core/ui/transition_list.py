@@ -124,6 +124,9 @@ class TransitionList(QWidget):
         index = min(max(0, self._current), len(self._cards) - 1)
         self._select(index)
 
+    def set_subtitle(self, text: str) -> None:
+        self._subtitle.setText(text)
+
     def current_index(self) -> int:
         return self._current
 

@@ -507,6 +507,8 @@ class TestAnalyzeTrackMixPoints:
     """Diese Tests pruefen Mixpunkte nur fuer einen freigegebenen Track."""
     from hpg_core import analysis
 
+    # Das Klicksignal hat keine Abschnitte; die Takt-Eins ist hier vorgegeben.
+    monkeypatch.setattr(analysis, "_settle_audio_downbeat", lambda result, *_a: result)
     monkeypatch.setattr(analysis, "_estimate_audio_downbeat", lambda *a, **k: (0., .8))
     monkeypatch.setattr(
       analysis,
@@ -843,6 +845,8 @@ def test_voll_pfad_ohne_rekordbox_hat_analyzer_kandidaten_ohne_phrasen(monkeypat
     from unittest.mock import Mock
     from hpg_core import analysis
     monkeypatch.setattr(analysis, "_estimate_audio_downbeat", lambda *a, **k: (0., .8))
+    # Das Klicksignal hat keine Abschnitte; die Takt-Eins ist hier vorgegeben.
+    monkeypatch.setattr(analysis, "_settle_audio_downbeat", lambda result, *_a: result)
     wav = tmp_path / "voll.wav"
     _create_click_wav(str(wav), bpm=128.0, duration=120.0)
     monkeypatch.setattr(analysis, "get_rekordbox_importer",
@@ -1185,6 +1189,8 @@ class TestMixBarsRundung:
     from hpg_core import analysis
     monkeypatch.setattr(analysis, "_estimate_audio_downbeat", lambda *a, **k: (0., .8))
     monkeypatch.setattr(analysis, "_validate_track_beatgrid", lambda *a, **k: analysis.BeatgridValidation("verified", 3, 0.))
+    # Das Klicksignal hat keine Abschnitte; die Takt-Eins ist hier vorgegeben.
+    monkeypatch.setattr(analysis, "_settle_audio_downbeat", lambda result, *_a: result)
 
     importer = Mock()
     importer.get_track_data.return_value = None if pfad == "librosa_voll" else RekordboxTrackData(
@@ -1324,11 +1330,15 @@ class TestMerkmalsfenster:
     importer = Mock()
     importer.get_track_data.return_value = None if pfad == "librosa_voll" else (
       RekordboxTrackData(
-        bpm=128.0, duration=90.0, camelot_code="8A", title="T", artist="A",
+        bpm=0.0 if pfad == "librosa_voll_fremdes_raster" else 128.0,
+        duration=90.0, camelot_code="8A", title="T", artist="A",
       )
     )
     importer.get_track_signature.return_value = "rb-signature"
-    importer.get_beatgrid.return_value = []
+    # Ein Raster, das am Ton nicht stimmt (97 statt 128 BPM).
+    importer.get_beatgrid.return_value = [] if pfad != "librosa_voll_fremdes_raster" else [
+      dict(beat=i % 4 + 1, bpm=97.0, time=0.21 + i * 60.0 / 97.0) for i in range(140)
+    ]
     importer.get_phrases.return_value = []
     importer.get_cue_points.return_value = []
     monkeypatch.setattr(analysis, "get_rekordbox_importer", lambda: importer)
@@ -1370,22 +1380,51 @@ class TestMerkmalsfenster:
       "die Begrenzung greift dort nicht"
     )
 
-  @pytest.mark.parametrize("pfad", ["rekordbox_fast", "librosa_voll"])
-  def test_genre_und_bass_bleiben_am_vollsignal(
+  @pytest.mark.parametrize("pfad", ["rekordbox_fast", "librosa_voll", "librosa_voll_fremdes_raster"])
+  def test_eigenes_raster_springt_ein_wenn_keines_am_ton_stimmt(
     self, monkeypatch, wandel_wav, pfad
   ):
-    """Die Genre-Erkennung darf NICHT mitwandern.
+    """Punkt 1: auch Titel, die Rekordbox kennt, haengen nicht an dessen Raster."""
+    from hpg_core import analysis
+    from hpg_core.downbeat import BeatgridValidation
 
-    `classify_genre` bekommt `bass_intensity` uebergeben. Beide werden vor
-    dem Merkmalsblock aus dem vollen Signal gebildet und muessen dort bleiben.
-    """
-    voll = self._lauf(monkeypatch, wandel_wav, pfad, 90)
-    kurz = self._lauf(monkeypatch, wandel_wav, pfad, 30)
+    fenster = [dict(start_s=start, duration_s=16.0, status="unavailable",
+                    reason="insufficient_audio", results=[]) for start in (7.0, 31.0, 55.0)]
+    bauen = Mock(return_value=dict(bpm=126.0, beat_windows=fenster, anchor_result=(
+      0.4, 0.8, "audio", BeatgridValidation("verified", 3, 2.0),
+      dict(reason="external_alignment", stage="external_alignment", beats_detected=90, beats_used=90),
+      {}, dict(source="audio", method="model_grid", anchor_s=0.4, confidence=0.8, reference=None,
+               bar_position_comparison=analysis._unknown_bar_position_comparison(),
+               neural=dict(reason="model_grid_adopted", transient=False, windows=[],
+                           candidate_anchor_s=0.4)), None)))
+    monkeypatch.setattr(analysis, "_build_model_grid", bauen)
+    genre = Mock(side_effect=analysis.classify_genre)
+    monkeypatch.setattr(analysis, "classify_genre", genre)
+    track = self._lauf(monkeypatch, wandel_wav, pfad, 90)
 
-    assert voll is not None and kurz is not None
-    assert kurz.bass_intensity == voll.bass_intensity
-    assert kurz.detected_genre == voll.detected_genre
-    assert kurz.mfcc_fingerprint == voll.mfcc_fingerprint
+    assert bauen.call_count == 1
+    assert genre.call_args.args[2] == 126.0  # Genre mit dem berichtigten Tempo
+    # Gespeichert wird der Nachweis des eigenen Rasters, nicht der verworfene.
+    assert track.neural_analysis["beat_windows"] == fenster
+    assert (track.bpm, track.first_downbeat, track.beatgrid_source, track.beatgrid_status,
+            track.grid_phase_method) == (126.0, 0.4, "audio", "verified", "native_attack_v1")
+
+  @pytest.mark.parametrize("pfad", ["rekordbox_fast", "librosa_voll"])
+  def test_merkmale_messen_ueber_das_ende_des_kopfes_hinaus(
+    self, monkeypatch, wandel_wav, pfad
+  ):
+    """Punkt 5: Ein Lied, das laenger ist als der Kopf, zaehlt bis zum Schluss."""
+    from hpg_core import analysis
+
+    ganz = self._lauf(monkeypatch, wandel_wav, pfad, 90)
+    monkeypatch.setattr(analysis, "LIBROSA_FAST_PATH_DURATION", 30)
+    monkeypatch.setattr(analysis, "LIBROSA_MAX_DURATION", 30)
+    kurzer_kopf = self._lauf(monkeypatch, wandel_wav, pfad, 90)
+
+    assert ganz is not None and kurzer_kopf is not None
+    for merkmal in ("energy", "bass_intensity", "brightness", "avg_bass",
+                    "timbre_fingerprint", "mfcc_fingerprint"):
+      assert getattr(kurzer_kopf, merkmal) == getattr(ganz, merkmal), merkmal
 
   @pytest.mark.parametrize("pfad", ["rekordbox_fast", "librosa_voll"])
   def test_sektionen_jenseits_des_fensters_bleiben_gemessen(
@@ -1411,20 +1450,11 @@ class TestMerkmalsfenster:
       "den Eltern-Cache verloren"
     )
 
-  def test_kurzer_track_bleibt_bitgleich(self):
-    """Unterhalb des Fensters gibt `fenster()` das Elternobjekt selbst zurueck."""
-    from hpg_core.analysis import FeatureCache
-
-    eltern = FeatureCache(y=np.zeros(1000, dtype=np.float32), sr=22050)
-    assert eltern.fenster(1000) is eltern
-    assert eltern.fenster(5000) is eltern
-    assert eltern.fenster(500) is not eltern
-
 
 class TestMerkmalsfensterArgumente:
   """Absicherung ueber das ARGUMENT statt ueber die Ausgabe.
 
-  Deckt ALLE ACHT fensterabhaengigen Merkmalsaufrufe ab -- auch die, die auf
+  Deckt alle fensterabhaengigen Merkmalsaufrufe ab -- auch die, die auf
   der Fixture stumm bleiben (`detect_vocal_instrumental`,
   `compute_groove_fields`) und die, deren Ausgabe zwar reagiert, deren
   Rueckbau man aber nur so eindeutig sieht.
@@ -1454,8 +1484,10 @@ class TestMerkmalsfensterArgumente:
      Position.
   """
 
-  ACHT = (
+  FUNKTIONEN = (
     "calculate_energy",
+    "calculate_bass_intensity",
+    "classify_genre",
     "calculate_brightness",
     "detect_vocal_instrumental",
     "calculate_danceability",
@@ -1468,7 +1500,7 @@ class TestMerkmalsfensterArgumente:
   FENSTER = (25, 40)
 
   @pytest.mark.parametrize("pfad", ["rekordbox_fast", "librosa_voll"])
-  @pytest.mark.parametrize("funktion", ACHT)
+  @pytest.mark.parametrize("funktion", FUNKTIONEN)
   def test_jeder_aufruf_sieht_das_fenster(self, wandel_wav, pfad, funktion):
     from hpg_core import analysis
 
@@ -1493,9 +1525,9 @@ class TestMerkmalsfensterArgumente:
 
         assert track is not None
         erwartet = int(fenster * 22050)
-        # `calculate_energy` bekommt keinen Cache -- das ist sein ganzer
-        # Vertrag, keine Luecke.
-        ziel = (erwartet, None) if funktion == "calculate_energy" else (erwartet, erwartet)
+        # Diese drei bekommen keinen Cache.
+        ohne_cache = ("calculate_energy", "calculate_bass_intensity", "classify_genre")
+        ziel = (erwartet, None if funktion in ohne_cache else erwartet)
         assert ziel in gesehen, (
           f"{funktion} sieht im Pfad {pfad} bei Fenster {fenster}s nirgends "
           f"{ziel}; gemessen wurden {sorted(set(gesehen))} -- die "
@@ -1505,81 +1537,10 @@ class TestMerkmalsfensterArgumente:
         mp.undo()
 
 
-def test_fenster_gibt_leeren_cache_und_rechnet_bitgleich_zur_fensterrechnung():
-  """`fenster()` darf nichts vom Elternteil uebernehmen, sondern neu rechnen.
-
-  Frueher schnitt die Methode die Elternmatrizen zu. Das war toter Code --
-  an beiden Aufrufstellen ist der Elterncache leer -- und er trug einen
-  Fehler: `chroma_stft` schaetzt `tuning` global ueber das ganze Signal, ein
-  geschnittenes Chroma gehoerte also zu einer anderen Stimmung als das
-  Fenster.
-
-  Der Elterncache wird hier ABSICHTLICH vorher gefuellt. Ohne das waere der
-  Vergleich eine Tautologie -- zwei identisch konstruierte leere Objekte --
-  und bliebe auch bei wieder eingebautem Schnitt gruen.
-  """
-  import dataclasses
-
-  from hpg_core.analysis import FeatureCache
-
-  sr = 22050
-  y = np.random.default_rng(0).standard_normal(20 * sr).astype(np.float32)
-  eltern = FeatureCache(y=y, sr=sr)
-
-  # Alle produktiv vorkommenden Schluessel. `_stft[(2048, 512)]` entsteht in
-  # `analyze_rhythm_complexity` und in `groove.compute_groove_fields`.
-  varianten = (
-    ("mfcc_1024", lambda c: c.get_mfcc(n_mfcc=13, hop_length=1024)),
-    ("mfcc_default", lambda c: c.get_mfcc(n_mfcc=13)),
-    ("rms_1024", lambda c: c.get_rms(hop_length=1024)),
-    ("stft_1024", lambda c: c.get_stft_magnitude(hop_length=1024)),
-    ("stft_512", lambda c: c.get_stft_magnitude(n_fft=2048, hop_length=512)),
-    ("chroma", lambda c: c.get_chroma()),
-    ("centroid", lambda c: c.get_spectral_centroid()),
-    ("flatness", lambda c: c.get_spectral_flatness()),
-    ("contrast", lambda c: c.get_spectral_contrast()),
-    ("onset", lambda c: c.get_onset_strength()),
-  )
-  for _, holen in varianten:
-    holen(eltern)
-  eltern.get_hpss()
-
-  n = 10 * sr
-  kind = eltern.fenster(n)
-
-  # Leerheit aus den Dataclass-Feldern ABLEITEN, nicht aufzaehlen: eine
-  # Namensliste veraltet still, sobald ein Schluessel dazukommt -- genau so
-  # war `_stft[(2048, 512)]` durchgerutscht.
-  privat = [f.name for f in dataclasses.fields(FeatureCache) if f.name.startswith("_")]
-  assert privat, "FeatureCache hat keine privaten Felder mehr -- Test veraltet"
-  for name in privat:
-    wert = getattr(kind, name)
-    leer = wert is None if name == "_hpss" else len(wert) == 0
-    assert leer, (
-      f"{name} ist im Kind nicht leer -- `fenster()` uebernimmt wieder "
-      "Elterndaten. Ein geschnittenes Chroma gehoert zu einer anderen "
-      "Stimmung als das Fenster."
-    )
-
-  # Und was das Kind selbst rechnet, ist bitgleich zur Fensterrechnung.
-  frisch = FeatureCache(y=y[:n], sr=sr)
-  for name, holen in varianten:
-    a, b = holen(kind), holen(frisch)
-    assert a.shape == b.shape, f"{name}: verschiedene Form"
-    assert np.array_equal(a, b), f"{name}: nicht bitgleich zur Fensterrechnung"
-  for teil, (k, f) in enumerate(zip(kind.get_hpss(), frisch.get_hpss())):
-    assert np.array_equal(k, f), f"hpss[{teil}]: nicht bitgleich"
-  assert len(kind.get_hpss()[0]) == n
-
-
 class TestLadegrenzenWerdenBenutzt:
   """D21: dass die Ladestellen die Ladekonstanten noch benutzen, sah kein Test.
 
-  `TestMerkmalsfensterKopplung` in tests/test_config.py prueft das VERHAELTNIS
-  von `FEATURE_WINDOW_DURATION` zu `LIBROSA_FAST_PATH_DURATION`. Ersetzte
-  jemand `duration=LIBROSA_FAST_PATH_DURATION` an der Ladestelle durch ein
-  Literal, liefen die Pfade wieder auseinander und jene Zusicherung bliebe
-  gruen -- sie kennt die Aufrufstelle nicht.
+  Die Einstiegsladung holt das groessere von Merkmalsfenster und Ladegrenze.
 
   Moeglich ist der Test nur, weil die Konstanten Modul-Globals sind
   (`from .config import ...`), der Patch also die Bindung zur Laufzeit
@@ -1603,7 +1564,7 @@ class TestLadegrenzenWerdenBenutzt:
     ],
   )
   def test_ladestelle_nutzt_die_konstante(self, wandel_wav, pfad, konstante, erwartet):
-    from hpg_core import analysis, config
+    from hpg_core import analysis
 
     mp = pytest.MonkeyPatch()
     try:
@@ -1619,11 +1580,8 @@ class TestLadegrenzenWerdenBenutzt:
 
       mp.setattr(analysis, "_load_analysis_audio", spy)
       mp.setattr(analysis, konstante, erwartet)
-      # Mit dem GELTENDEN Fenster fahren, nicht mit einem Testwert: sonst
-      # haengt diese Zusicherung an einer fremden Testkonstante.
-      track = TestMerkmalsfenster._lauf(
-        mp, wandel_wav, pfad, config.FEATURE_WINDOW_DURATION
-      )
+      # Fenster kleiner als beide Ladegrenzen, damit die Ladegrenze entscheidet.
+      track = TestMerkmalsfenster._lauf(mp, wandel_wav, pfad, 25)
 
       assert track is not None
       # Ohne diese Zusicherung waere der Test bei LEERER Liste gruen -- ein

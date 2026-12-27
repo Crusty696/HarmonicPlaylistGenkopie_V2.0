@@ -75,9 +75,7 @@ def test_worker_routes_live_order_and_audio_check_for_each_strategy(
     seen = {}
 
     def select(source, count, history, **kwargs):
-        assert callable(kwargs['compatibility'])
-        assert callable(kwargs['transition_score'])
-        return source[:count], SimpleNamespace(selected=count)
+        pytest.fail("Die Suche muss den vollständigen Bestand erhalten")
 
     def generate(source, **kwargs):
         seen['strategy'] = kwargs['mode']
@@ -91,15 +89,18 @@ def test_worker_routes_live_order_and_audio_check_for_each_strategy(
 
     def verify(source, count, *args, **kwargs):
         seen['verified'] = kwargs
+        seen['strategy'] = kwargs['mode']
         assert kwargs['mode'] == mode
-        assert count == len(kwargs['preferred'])
+        assert len(source) == len(kwargs['preferred']) == 3
+        assert count == (length or 3)
+        chosen = kwargs['preferred'][:count]
         # Same callback as the search uses, including an actual backtrack.
         emit = args[-1]
         emit(1, kwargs['preferred'][0])
         emit(0, None)
-        for i, track in enumerate(kwargs['preferred'], 1):
+        for i, track in enumerate(chosen, 1):
             emit(i, track)
-        return SimpleNamespace(tracks=kwargs['preferred'], mode=mode)
+        return SimpleNamespace(tracks=chosen, mode=mode)
 
     monkeypatch.setattr(playlist_selection, 'select_tracks', select)
     monkeypatch.setattr(playlist, 'generate_playlist_result', generate)
@@ -117,11 +118,9 @@ def test_worker_routes_live_order_and_audio_check_for_each_strategy(
     assert seen['strategy'] == mode
     assert events[0][0] == 1
     assert events[-1][0] == (length or 3)
-    if verify_audio:
-        assert seen['verified']['render_audio'] is True
-        assert (0, None) in events
-    else:
-        assert 'verified' not in seen
+    # Auch „Alle“ braucht hier die Suche. Alle drei Titel haben dieselbe Tonart.
+    assert seen['verified']['render_audio'] is verify_audio
+    assert (0, None) in events
 
 
 @pytest.mark.parametrize('mode', tuple(playlist.STRATEGIES))

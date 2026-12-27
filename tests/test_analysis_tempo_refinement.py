@@ -48,6 +48,8 @@ def test_feintempo_erreicht_alle_vollpfad_verbraucher(monkeypatch, tmp_path, fas
         genre="Techno", confidence=1.0, source="test", mfcc_fingerprint=[0.0] * 13,
     )))
     monkeypatch.setattr(analysis, "_estimate_audio_downbeat", record("downbeat", 2, (0.3, 0.8)))
+    # Das Klicksignal hat keine Abschnitte; die Takt-Eins ist hier vorgegeben.
+    monkeypatch.setattr(analysis, "_settle_audio_downbeat", lambda result, *_a: result)
     monkeypatch.setattr(analysis, "estimate_first_phrase", record("phrase", 2, (0.3, 0.8)))
     structure = TrackStructure(sections=[TrackSection("main", 0.0, 32.0, 0, 16, 50.0)], total_bars=16, phrase_unit=8)
     monkeypatch.setattr(analysis, "analyze_structure_windows", record("structure", 3, (structure, [[0.0, 32.0]], True)))

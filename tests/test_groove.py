@@ -550,3 +550,19 @@ def test_compute_groove_fields_ohne_beat_sektionen_nimmt_das_gesamtfenster():
     )
 
     assert mit.bass_pattern == ohne.bass_pattern
+
+
+def test_compute_groove_fields_misst_auch_die_ungegliederte_mitte():
+    """Punkt 5: Bei langen Titeln fehlte die Mitte im Muster."""
+    from hpg_core.analysis import compute_groove_fields
+
+    y, sr, haelfte, dauer = _gemischter_track()
+
+    def messen(label):
+        return compute_groove_fields(
+            y, sr, bpm=120.0, first_downbeat=0.0, downbeat_confidence=1.0, feature_cache=None,
+            sections=[{'label': 'main', 'start_time': 0.0, 'end_time': haelfte},
+                      {'label': label, 'start_time': haelfte, 'end_time': dauer}])
+
+    assert messen('unanalysed').bass_pattern == messen('main').bass_pattern
+    assert messen('unanalysed').bass_pattern != messen('breakdown').bass_pattern

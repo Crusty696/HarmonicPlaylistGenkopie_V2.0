@@ -1,4 +1,5 @@
 """Eigenes Trackraster aus Modellfenstern fuer Tracks ohne Rekordbox-Raster."""
+import numpy as np
 import pytest
 
 from hpg_core.cache_validation import CacheValidationError, validate_grid_choice
@@ -27,24 +28,81 @@ def _windows(bpm=140.0, **kwargs):
 
 @pytest.mark.parametrize("bpm", [126.0, 138.0, 140.0, 174.0])
 def test_one_tempo_and_downbeat_for_the_whole_track(bpm):
-    grid = fit_model_grid(_windows(bpm))
+    grid = fit_model_grid(_windows(bpm), *_song(0.4, bpm=bpm))
 
     assert grid.bpm == pytest.approx(bpm, abs=0.001)
     assert grid.anchor_s == pytest.approx(0.4, abs=0.001)
     assert 0.0 <= grid.anchor_s < 4 * 60.0 / bpm
-    assert grid.confidence == pytest.approx(0.99)
+    assert 0.3 <= grid.confidence <= 0.99
 
 
 @pytest.mark.parametrize("windows", [
     [],
     _windows()[:2],
-    [_window(87.0, 140.0), _window(252.0, 140.0), _window(443.0, 140.0, status="unavailable")],
+    [_window(87.0, 140.0)] + [_window(t, 140.0, status="unavailable") for t in (252.0, 443.0)],
     [_window(87.0, 140.0), _window(252.0, 150.0), _window(443.0, 140.0)],
-    [_window(87.0, 140.0), _window(252.0, 140.0, shift_one=1), _window(443.0, 140.0, shift_one=2)],
     _windows(jitter=0.030),
-], ids=["leer", "zwei-fenster", "modell-fehlt", "tempo-widerspruch", "takt-widerspruch", "unruhig"])
+], ids=["leer", "zwei-fenster", "zwei-ohne-modell", "tempo-widerspruch", "unruhig"])
 def test_contradicting_or_missing_evidence_gives_no_grid(windows):
-    assert fit_model_grid(windows) is None
+    assert fit_model_grid(windows, *_song(0.4, seconds=120.0)) is None
+
+
+def test_one_silent_window_does_not_discard_the_other_two():
+    grid = fit_model_grid([_window(87.0, 140.0), _window(252.0, 140.0),
+                           _window(443.0, 140.0, status="unavailable")], *_song(0.4))
+
+    assert grid.anchor_s == pytest.approx(0.4, abs=0.001)
+
+
+def _song(first_section, *, beats_per_section=32, bpm=140.0, seconds=300.0, sr=22050, fill=False):
+    """Kick auf jedem Schlag, ab ``first_section`` wechselt je Abschnitt der Klang."""
+    period, rng = 60.0 / bpm, np.random.default_rng(1)
+    t = np.arange(int(seconds * sr)) / sr
+    beat = (t - first_section) / period
+    kick = np.sin(2 * np.pi * 55 * t) * np.exp(-12 * (beat % 1))
+    section = np.floor(beat / beats_per_section).astype(int)
+    audio = 0.4 * kick + 0.12 * (section % 2 == 0) * np.sin(2 * np.pi * 900 * t)
+    if fill:  # lauter Schlag direkt vor jedem Wechsel
+        audio += 0.3 * (np.floor(beat) % beats_per_section == beats_per_section - 1) * rng.normal(size=len(t))
+    return audio.astype(np.float32) + 1e-4 * rng.normal(size=len(t)).astype(np.float32), sr
+
+
+@pytest.mark.parametrize("beat", [0, 1, 2, 3])
+@pytest.mark.parametrize("shift", [(0, 1, 2), (2, 2, 2)], ids=["uneinig", "einig-daneben"])
+def test_section_changes_decide_the_downbeat_not_the_models(beat, shift):
+    """Punkt 1: Uneinige Modelle sperrten Titel, einige lagen zwei Schlaege daneben."""
+    period = 60.0 / 140.0
+    windows = [_window(start, 140.0, shift_one=i) for i, start in zip(shift, (40.0, 130.0, 220.0))]
+    audio, sr = _song(0.4 + beat * period)
+
+    grid = fit_model_grid(windows, audio, sr)
+
+    assert grid.bpm == pytest.approx(140.0, abs=0.001)
+    assert grid.anchor_s == pytest.approx(0.4 + beat * period, abs=0.001)
+
+
+@pytest.mark.parametrize("beat", [0, 1, 2, 3])
+def test_a_loud_fill_before_every_change_gives_no_wrong_downbeat(beat):
+    windows = [_window(start, 140.0, shift_one=i) for i, start in enumerate((40.0, 130.0, 220.0))]
+    audio, sr = _song(0.4 + beat * 60.0 / 140.0, fill=True)
+
+    assert fit_model_grid(windows, audio, sr) is None
+
+
+def test_one_single_drop_does_not_prove_the_downbeat():
+    windows = [_window(start, 140.0, shift_one=i) for i, start in enumerate((130.0, 180.0, 230.0))]
+    audio, sr = _song(0.4, beats_per_section=10_000)
+    drop = int((0.4 + 121 * 60.0 / 140.0) * sr)
+    audio[:drop] *= 0.02
+
+    assert fit_model_grid(windows, audio, sr) is None
+
+
+def test_song_without_section_changes_stays_without_grid():
+    windows = [_window(start, 140.0, shift_one=i) for i, start in enumerate((40.0, 130.0, 220.0))]
+    audio, sr = _song(0.4, beats_per_section=7)
+
+    assert fit_model_grid(windows, audio, sr) is None
 
 
 def _decision(**changes):
@@ -101,3 +159,49 @@ def test_renderer_measures_a_model_grid_with_the_method_that_passed_it():
     spec = TransitionClipSpec.from_plan(plan, track("a"), track("b"))
 
     assert (spec.phase_method_a, spec.phase_method_b) == ("native_attack_v1", "native_attack_v1")
+
+
+def _estimated(method="dsp", status="verified"):
+    from hpg_core.analysis import _unknown_bar_position_comparison
+    from hpg_core.downbeat import BeatgridValidation
+
+    decision = _decision(
+        method=method, bar_position_comparison=_unknown_bar_position_comparison(),
+        neural=dict(reason="adopted" if method == "neural_audio" else "no_candidates",
+                    transient=False, windows=[], candidate_anchor_s=0.4))
+    return (0.4, 0.9, "audio", BeatgridValidation(status, 3, 2.0),
+            dict(reason="voteweak", stage="result"), {}, decision, (0.4, 0.8))
+
+
+@pytest.mark.parametrize("method", ["dsp", "neural_audio"])
+@pytest.mark.parametrize("beat", [0, 1, 2, 3])
+def test_other_audio_grids_get_their_downbeat_from_the_section_changes_too(method, beat):
+    from hpg_core.analysis import _settle_audio_downbeat
+
+    period = 60.0 / 140.0
+    anchor, confidence, _, _, diagnostic, _, decision, phrase = _settle_audio_downbeat(
+        _estimated(method), 140.0, *_song(0.4 + beat * period))
+
+    assert anchor == decision["anchor_s"] == pytest.approx(0.4 + beat * period, abs=0.001)
+    assert confidence == decision["confidence"] >= 0.3
+    assert phrase is None
+    assert diagnostic["reason"] == "ok"  # der alte Grund gilt nach klarer Aussage nicht mehr
+    _validate_anchor(decision, schema_version=8)
+
+
+def test_unclear_downbeat_keeps_the_track_locked():
+    from hpg_core.analysis import _settle_audio_downbeat
+
+    anchor, confidence, _, _, diagnostic, _, decision, _ = _settle_audio_downbeat(
+        _estimated("neural_audio"), 140.0, *_song(0.4, beats_per_section=7))
+
+    assert (anchor, confidence) == (0.4, 0.0)
+    assert diagnostic["reason"] == "voteweak"  # nicht "ok": der Grund der Sperre
+    _validate_anchor(decision, schema_version=8)
+
+
+def test_rejected_and_model_grids_are_left_alone():
+    from hpg_core.analysis import _settle_audio_downbeat
+
+    for result in (_estimated(status="mismatch"), _estimated("model_grid")):
+        assert _settle_audio_downbeat(result, 140.0, None, 22050) is result

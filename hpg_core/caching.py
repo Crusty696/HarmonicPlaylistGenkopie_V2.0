@@ -332,7 +332,10 @@ logger = logging.getLogger(__name__)
 # v184: Rekordbox-Raster je Track an kickreichen Fenstern mit Attack-Messung bewertet;
 # fester Zeitversatz (MP3) wird in Raster, Phrasen und Cues eingerechnet und im
 # Track (grid_phase_method, grid_time_offset_ms) festgehalten.
-CACHE_VERSION = 184
+# v185: Energie, Klang, Groove und das am Ton erkannte Genre stammen aus dem ganzen Lied
+# (bis 1800 s) statt aus einem Ausschnitt. Die eigene Takterkennung springt auch ein,
+# wenn ein Rekordbox-Raster nicht zum Ton passt, und prueft die Eins an Abschnittswechseln.
+CACHE_VERSION = 185
 _CACHE_FILE_OVERRIDE = os.environ.get("HPG_CACHE_FILE", "").strip()
 
 
@@ -712,7 +715,19 @@ def cached_folder_tracks(folder: str, *, folder_only: bool = False) -> list | No
                 "SELECT key, json_extract(data, '$.filePath'),"
                 " json_extract(data, '$.detected_genre'), json_extract(data, '$.genre'),"
                 " json_extract(data, '$.bpm'), json_extract(data, '$.rekordbox_signature'),"
-                " json_extract(data, '$.analysis_mode')"
+                " json_extract(data, '$.analysis_mode'),"
+                " json_extract(data, '$.title'), json_extract(data, '$.fileName'),"
+                " json_extract(data, '$.beatgrid_source'), json_extract(data, '$.beatgrid_status'),"
+                " json_extract(data, '$.first_downbeat'), json_extract(data, '$.downbeat_confidence'),"
+                " json_extract(data, '$.beatgrid_windows_checked'),"
+                " json_extract(data, '$.beatgrid_max_phase_error_ms'),"
+                " json_extract(data, '$.first_phrase'), json_extract(data, '$.phrase_confidence'),"
+                " json_extract(data, '$.bar_position_status'),"
+                " json_array_length(json_extract(data, '$.phrases')),"
+                " json_extract(data, '$.phrase_grid[0]'),"
+                " json_extract(data, '$.measurement_diagnostics.anchor'),"
+                " json_extract(data, '$.measurement_diagnostics.bar_position'),"
+                " json_extract(data, '$.native_beat_analysis')"
                 " FROM cache WHERE CASE WHEN version = ? THEN json_valid(data) ELSE 0 END"
                 " ORDER BY rowid",
                 (CACHE_VERSION,),
@@ -734,7 +749,13 @@ def cached_folder_tracks(folder: str, *, folder_only: bool = False) -> list | No
     metadata_seen = {}
     producer_checked = False
     current_producer = None
-    for key, path, detected, tag, bpm, signature, mode in rows:
+    for (
+        key, path, detected, tag, bpm, signature, mode,
+        title, file_name, bg_source, bg_status,
+        first_downbeat, downbeat_conf, bg_windows, bg_max_err,
+        first_phrase, phrase_conf, bar_pos_status,
+        phrases_len, first_phrase_grid, anchor_raw, bar_pos_raw, native_beat_raw,
+    ) in rows:
         if not (isinstance(path, str) and isinstance(detected, str) and isinstance(tag, str)
                 and isinstance(bpm, (int, float)) and math.isfinite(bpm) and bpm >= 0):
             continue
@@ -777,8 +798,50 @@ def cached_folder_tracks(folder: str, *, folder_only: bool = False) -> list | No
                     metadata_seen[external_key] = external_provenance(path, external, record)[1]
                 if rekordbox_hash + metadata_seen[external_key] != source_signature:
                     continue
-            tracks[identity] = SimpleNamespace(
-                filePath=path, detected_genre=detected, genre=tag, bpm=bpm)
+            diag = {}
+            if isinstance(anchor_raw, str):
+                try:
+                    parsed_anchor = json.loads(anchor_raw)
+                    if isinstance(parsed_anchor, dict):
+                        diag["anchor"] = parsed_anchor
+                except ValueError:
+                    pass
+            if isinstance(bar_pos_raw, str):
+                try:
+                    parsed_bar = json.loads(bar_pos_raw)
+                    if isinstance(parsed_bar, dict):
+                        diag["bar_position"] = parsed_bar
+                except ValueError:
+                    pass
+            native_beat = {}
+            if isinstance(native_beat_raw, str):
+                try:
+                    parsed_nb = json.loads(native_beat_raw)
+                    if isinstance(parsed_nb, dict):
+                        native_beat = parsed_nb
+                except ValueError:
+                    pass
+            tracks[identity] = Track(
+                filePath=path,
+                fileName=file_name if isinstance(file_name, str) and file_name else os.path.basename(path),
+                title=title if isinstance(title, str) and title else os.path.basename(path),
+                detected_genre=detected,
+                genre=tag,
+                bpm=float(bpm),
+                beatgrid_source=bg_source if isinstance(bg_source, str) else "unknown",
+                beatgrid_status=bg_status if isinstance(bg_status, str) else "unknown",
+                first_downbeat=float(first_downbeat) if isinstance(first_downbeat, (int, float)) else 0.0,
+                downbeat_confidence=float(downbeat_conf) if isinstance(downbeat_conf, (int, float)) else 0.0,
+                beatgrid_windows_checked=int(bg_windows) if type(bg_windows) is int else 0,
+                beatgrid_max_phase_error_ms=float(bg_max_err) if isinstance(bg_max_err, (int, float)) else -1.0,
+                first_phrase=float(first_phrase) if isinstance(first_phrase, (int, float)) else -1.0,
+                phrase_confidence=float(phrase_conf) if isinstance(phrase_conf, (int, float)) else 0.0,
+                bar_position_status=bar_pos_status if isinstance(bar_pos_status, str) else "unknown",
+                phrases=[{}] if isinstance(phrases_len, int) and phrases_len > 0 else [],
+                phrase_grid=[float(first_phrase_grid)] if isinstance(first_phrase_grid, (int, float)) else [],
+                measurement_diagnostics=diag,
+                native_beat_analysis=native_beat,
+            )
     return list(tracks.values())
 
 

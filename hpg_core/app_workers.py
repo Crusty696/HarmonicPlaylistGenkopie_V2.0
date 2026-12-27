@@ -823,8 +823,13 @@ class PlaylistGenerationWorker(QThread):
             return
         try:
             from hpg_core.playlist import _complete_run_scoring_context, generate_playlist_result
-            from .models import is_valid_bpm
-            from .playlist_results import OrderProgress
+            from .models import is_valid_bpm, key_to_camelot
+            from .playlist_results import OrderProgress, PlaylistGenerationResult
+            from .playlist_search import key_stats, strategy_fit, strategy_settings
+            from .playlist import STRATEGY_ALIASES, STRATEGIES, StrategyConfig
+            from .verified_playlist import generate_verified_set, transitions_fit, audio_evidence_summary
+            from dataclasses import replace
+            started = time.monotonic()
             from .playlist_selection import (
                 direction_fits, load_transition_rotation, transition_history_key,
             )
@@ -891,75 +896,99 @@ class PlaylistGenerationWorker(QThread):
                             "Wähle eine kürzere Playlist oder passe den Filter an."
                         )
             library = tracks_snapshot
-            if self.selection_length:
-                from .playlist import calculate_compatibility, calculate_transition_objective
-                from .playlist_selection import check_song_list, select_tracks, song_pool
-                from .pair_candidates import preliminary_ordering
+            if self.selection_length and not self.keep_all and valid:
+                from .playlist_selection import (
+                    SelectionReport, empty_history, song_pool, validate_history, validate_playlist_length,
+                )
+                from .playlist_search import seed_order
 
-                # Kopien desselben Songs zählen einmal. Ohne sicheren Taktanfang
-                # gibt es keinen geprüften Übergang.
-                anchored = bool(self.verify_audio and min(self.selection_length, len(valid)) > 1)
-                library = song_pool(tracks_snapshot, anchored=anchored)
-                if anchored and valid and not library:
+                requested = validate_playlist_length(self.selection_length)
+                mode = STRATEGY_ALIASES.get(self.mode, self.mode)
+                if mode not in STRATEGIES:
+                    raise ValueError(f"Unbekannte Playlist-Strategie: {self.mode!r}")
+                config = StrategyConfig.from_mapping(self.advanced_params)
+                history = validate_history(self.selection_history if self.selection_history is not None
+                                           else empty_history())
+                anchored = min(requested, len(valid)) > 1
+                library = song_pool(valid, anchored=anchored)
+                if not library:
                     raise ValueError(f"Keiner der {len(valid)} Titel hat einen sicheren Taktanfang. "
                                      "Wähle andere Musik oder passe den Filter an.")
-                selection_context = dict(context, cancel_check=self.isInterruptionRequested,
-                                         candidate_choice_snapshot=self.candidate_choice_snapshot)
-                with preliminary_ordering():
-                    tracks_snapshot, self.selection_report = select_tracks(
-                        library, self.selection_length, self.selection_history,
-                        compatibility=lambda a, b: calculate_compatibility(a, b, self.bpm_tolerance, **selection_context),
-                        transition_score=lambda a, b: calculate_transition_objective(a, b, self.bpm_tolerance, **selection_context),
-                        previous=self.previous_songs, cancel_check=self.isInterruptionRequested,
-                    )
-            result = generate_playlist_result(
-                list(tracks_snapshot),
-                mode=self.mode,
-                bpm_tolerance=self.bpm_tolerance,
-                advanced_params=self.advanced_params,
-                scoring_context=context,
-                candidate_choice_snapshot=self.candidate_choice_snapshot,
-                cancel_check=self.isInterruptionRequested,
-                order_progress=progress.update,
-                **({"_order_only": True} if self.verify_audio else {}),
-            )
-            from .verified_playlist import generate_verified_set, transitions_fit, audio_evidence_summary
-            preferred = result if isinstance(result, tuple) else result.tracks
-            if isinstance(result, tuple) and not preferred:
+                for track in library:
+                    key_to_camelot(track)
+                count = min(requested, len(library))
+                settings = {**config.effective_kwargs(mode), **context}
+                preferred = seed_order(library, mode, settings, history)
+                result = generate_verified_set(
+                    library, count, self.bpm_tolerance, context, self.candidate_choice_snapshot,
+                    self.isInterruptionRequested, history, self.selection_progress.emit, mode=mode,
+                    render_audio=self.verify_audio, preferred=preferred,
+                    previous_songs=self.previous_songs, transition_history=transition_history,
+                    last_order=last_order, audio_diagnostics=self.audio_diagnostics,
+                    advanced_params=self.advanced_params, started=started,
+                )
+                self.selection_report = SelectionReport(
+                    requested=requested, eligible=len(library), selected=len(result.tracks),
+                    avoided_previous_set=bool(history["last_set"]) and
+                    set(history["last_set"]) != {t.track_id for t in result.tracks},
+                )
+            else:
+                if self.selection_length and not valid:
+                    # Leeres Ergebnis mitsamt BPM-Ausschlüssen wie bei „Alle“ publizieren.
+                    from .playlist_selection import SelectionReport
+                    self.selection_report = SelectionReport(self.selection_length, 0, 0, False)
                 result = generate_playlist_result(
-                    [], mode=self.mode, bpm_tolerance=self.bpm_tolerance,
-                    advanced_params=self.advanced_params, scoring_context=context,
+                    list(tracks_snapshot),
+                    mode=self.mode,
+                    bpm_tolerance=self.bpm_tolerance,
+                    advanced_params=self.advanced_params,
+                    scoring_context=context,
                     candidate_choice_snapshot=self.candidate_choice_snapshot,
                     cancel_check=self.isInterruptionRequested,
+                    order_progress=progress.update,
+                    **({"_order_only": True} if self.verify_audio else {}),
                 )
-            repeats = transition_history and any(
-                transition_history_key(a, b) in transition_history
-                for a, b in zip(preferred, preferred[1:])
-            )
-            wrong_direction = not self.verify_audio and any(
-                not direction_fits(a, b, self.mode) for a, b in zip(preferred, preferred[1:])
-            )
-            if (wrong_direction or (self.verify_audio and preferred)
-                    or (not self.verify_audio and (repeats or not transitions_fit(result)))):
-                progress.update(())
-                result = generate_verified_set(
-                    library, len(preferred), self.bpm_tolerance, context,
-                    self.candidate_choice_snapshot, self.isInterruptionRequested,
-                    self.selection_history, self.selection_progress.emit, mode=self.mode,
-                    render_audio=self.verify_audio, preferred=preferred,
-                    **({"audio_diagnostics": self.audio_diagnostics} if self.verify_audio else {}),
-                    **({"previous_songs": self.previous_songs} if self.selection_length else {}),
-                    **({"transition_history": transition_history, "last_order": last_order}
-                       if transition_history else {}),
-                    **({"keep_all": True} if self.keep_all else {}),
+                preferred = result if isinstance(result, tuple) else result.tracks
+                if isinstance(result, tuple) and not preferred:
+                    result = generate_playlist_result(
+                        [], mode=self.mode, bpm_tolerance=self.bpm_tolerance,
+                        advanced_params=self.advanced_params, scoring_context=context,
+                        candidate_choice_snapshot=self.candidate_choice_snapshot,
+                        cancel_check=self.isInterruptionRequested,
+                    )
+                repeats = transition_history and any(
+                    transition_history_key(a, b) in transition_history
+                    for a, b in zip(preferred, preferred[1:])
                 )
-                if self.verify_audio and not self.selection_length and not self.keep_all:
-                    # Nur bei „Alle“ darf die Suche nach Quellfehlern schrumpfen.
-                    # preferred enthält bereits nur erreichbare Titel mit gültigen BPM.
-                    self.missing_source_excluded += len(preferred) - len(result.tracks)
-            elif self.selection_length and preferred:
-                # Die Suche oben prüft ihre Liste selbst.
-                check_song_list(result.tracks, len(preferred), self.previous_songs)
+                wrong_direction = not self.verify_audio and any(
+                    not direction_fits(a, b, self.mode) for a, b in zip(preferred, preferred[1:])
+                )
+                settings = {**(self.advanced_params or {}), **context}
+                faults, unknown = key_stats(preferred, settings)
+                if (wrong_direction or faults or (self.verify_audio and preferred)
+                        or (not self.verify_audio and (repeats or not transitions_fit(result)))):
+                    progress.update(())
+                    result = generate_verified_set(
+                        library, len(preferred), self.bpm_tolerance, context,
+                        self.candidate_choice_snapshot, self.isInterruptionRequested,
+                        self.selection_history, self.selection_progress.emit, mode=self.mode,
+                        render_audio=self.verify_audio, preferred=preferred, advanced_params=self.advanced_params,
+                        **({"audio_diagnostics": self.audio_diagnostics} if self.verify_audio else {}),
+                        **({"transition_history": transition_history, "last_order": last_order}
+                           if transition_history else {}),
+                        **({"keep_all": True} if self.keep_all else {}),
+                    )
+                    if self.verify_audio and not self.keep_all:
+                        # Nur bei „Alle“ darf die Suche nach Quellfehlern schrumpfen.
+                        # preferred enthält bereits nur erreichbare Titel mit gültigen BPM.
+                        self.missing_source_excluded += len(preferred) - len(result.tracks)
+                elif isinstance(result, PlaylistGenerationResult):
+                    fit = strategy_fit(
+                        result.tracks, result.mode, strategy_settings(valid, result.mode, settings),
+                        [r.plan for r in result.recommendations],
+                        tuple(r.compatibility_score for r in result.recommendations))
+                    result = replace(result, strategy_met=fit.met, strategy_reason=fit.reason,
+                                     key_violations=faults, unknown_keys=unknown)
             if self.keep_all:
                 expected_ids = Counter(t.track_id for t in self.tracks)
                 actual_ids = Counter(t.track_id for t in result.tracks)

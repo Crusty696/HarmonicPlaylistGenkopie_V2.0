@@ -69,7 +69,7 @@
 
 ## 5. SQLite-Cache & Persistenzvertrag (`hpg_core/caching.py`, `cache_validation.py`)
 
-- **Aktuelle Version:** `CACHE_VERSION = 184` in `hpg_core/caching.py`. Standarddatei `%LOCALAPPDATA%\HPG\hpg_cache_v184.db`, überschreibbar via `HPG_CACHE_FILE`. Das Schema enthält `grid_phase_method` und `grid_time_offset_ms`.
+- **Aktuelle Version:** `CACHE_VERSION = 185` in `hpg_core/caching.py`. Standarddatei `%LOCALAPPDATA%\HPG\hpg_cache_v185.db`, überschreibbar via `HPG_CACHE_FILE`. Das Schema enthält `grid_phase_method` und `grid_time_offset_ms`.
 - **Wann `CACHE_VERSION` erhoeht werden MUSS:** Bei jeder Aenderung, die gespeicherte `Track`-Felder, Anker, Phrasenraster, Sektionen oder Mixpunkt-Kandidaten numerisch oder strukturell veraendert — sonst maskieren Alt-Eintraege den Fix stillschweigend! Alte `.db`-Dateien bleiben auf der Platte erhalten (niemals loeschen).
 - **Reine Validierung (`cache_validation.py`):** Prueft Schema, endliche Zahlen, `BEATGRID_SOURCES`, `BEATGRID_STATUSES`, Phraseneinheiten und `MIX_POINT_UNSET = -1.0` (`0.0` ist ein gueltiger Zeitpunkt!), ohne selbst eine SQLite-Verbindung zu oeffnen.
 - **Nebenlaeufigkeit & Quarantaene:** SQLite laeuft im `WAL`-Modus + prozessuebergreifendem `file_lock`. Korrupte Einzelzeilen werden bei Lese-/Validierungsfehlern quarantänisiert, statt den gesamten Lauf abzubrechen.

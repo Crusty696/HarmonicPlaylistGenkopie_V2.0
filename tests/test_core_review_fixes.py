@@ -59,6 +59,7 @@ def test_batch_timeout_lists_all_skipped_files(monkeypatch, caplog):
 def test_transition_repair_recovers_pinned_candidate_outside_shortlist():
     tracks = {name: make_track(filePath=f"{name}.wav", fileName=name, title=name, bpm=bpm)
               for name, bpm in [("A", 124), ("C", 126), ("B", 130), ("X", 128)]}
+    tracks["X"].keyNote, tracks["X"].camelotCode = "E", "9A"
     a, c, b = (tracks[name] for name in "ACB")
     a.mix_out_candidates = [replace(a.mix_out_candidates[0], t=60 / a.bpm * 32 * i) for i in range(5, 14)]
     c.mix_in_candidates = [replace(c.mix_in_candidates[0], t=60 / c.bpm * 32 * i) for i in range(3, 9)]

@@ -44,45 +44,6 @@ class FeatureCache:
         default=None, init=False, repr=False
     )
 
-    def fenster(self, max_samples: int) -> "FeatureCache":
-        """Abgeleiteter Cache ueber die ersten `max_samples` Samples.
-
-        Warum ueberhaupt: Fast-Path und Vollpfad laden verschieden lange
-        Signale und rechnen dieselben Merkmalsfunktionen darauf. Das Ergebnis
-        haengt damit daran, ob Rekordbox-Metadaten vorliegen -- und genau
-        diese Werte vergleicht das Scoring miteinander (D8).
-
-        Ist das Signal nicht laenger als das Fenster, kommt das ELTERNOBJEKT
-        selbst zurueck. Der Fast-Path bekommt es heute, weil
-        `FEATURE_WINDOW_DURATION` GLEICH `LIBROSA_FAST_PATH_DURATION` ist --
-        `config.py` koppelt beide ueber `min`, beide stehen auf 360. Nicht
-        "nie groesser als": der `return self`-Zweig verlangt ein Fenster, das
-        MINDESTENS so lang ist wie das geladene Signal. Stiege die Ladegrenze
-        ueber 360, entstuende auch im Fast-Path ein Kindcache -- fachlich
-        folgenlos, weil das Kind denselben Ausschnitt frisch rechnet. Was
-        wirklich zaehlt, ist `FEATURE_WINDOW_DURATION <= `
-        `LIBROSA_FAST_PATH_DURATION`; das sichert
-        `TestMerkmalsfensterKopplung` in tests/test_config.py.
-
-        Sonst entsteht ein LEERER Cache auf dem Ausschnitt. Er rechnet jede
-        Matrix selbst und ist damit wertgleich zu einer Rechnung auf
-        `self.y[:max_samples]` -- nicht gemessen, sondern dadurch, dass
-        dieselbe Funktion mit denselben Parametern auf denselben Samples
-        laeuft. Ueber das Verhaeltnis der beiden PFADE zueinander sagt das
-        nichts: was Fast-Path und Vollpfad laden, entscheidet `librosa.load`.
-
-        Frueher wurden hier die Matrizen des Elternteils zugeschnitten. Das
-        war toter Code -- an beiden Aufrufstellen steht `fenster()` direkt
-        hinter `FeatureCache(y, sr)`, der Elterncache ist also leer, und der
-        Schnitt lief ueber leere Dicts. Er trug dafuer einen echten Fehler:
-        `chroma_stft` schaetzt `tuning` global ueber das ganze Signal, ein
-        geschnittenes Chroma haette also zu einer anderen Stimmung gehoert
-        als das Fenster (Journal 2026-09-05).
-        """
-        if max_samples >= len(self.y):
-            return self
-        return FeatureCache(y=self.y[:max_samples], sr=self.sr)
-
     def get_mfcc(self, n_mfcc: int = 13, hop_length: int | None = None) -> np.ndarray:
         key = (n_mfcc, hop_length)
         if key not in self._mfcc:

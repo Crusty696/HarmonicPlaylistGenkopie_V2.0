@@ -645,14 +645,17 @@ def _resolve_world(name: str, tag: str, detected: str, bpm: float) -> str:
     return PSYTRANCE_WORLD if bpm >= WORLD_BPM_BORDER else TECHNO_WORLD
 
 
-def genre_world(track: object) -> str:
-    """Techno, Psytrance oder Sonstige: Dateiname vor Tag vor Erkennung vor Tempo."""
+def genre_world(track: object, *, by_tempo: bool = True) -> str:
+    """Techno, Psytrance oder Sonstige: Dateiname vor Tag vor Erkennung vor Tempo.
+
+    ``by_tempo=False`` laesst das Tempo weg; ohne klare Angabe gilt Sonstige.
+    """
     def text(attribute: str) -> str:
         value = getattr(track, attribute, "")
         return value if isinstance(value, str) else ""
 
     try:
-        bpm = float(getattr(track, "bpm", 0.0) or 0.0)
+        bpm = float(getattr(track, "bpm", 0.0) or 0.0) if by_tempo else 0.0
     except (TypeError, ValueError, OverflowError):
         bpm = 0.0
     return _resolve_world(

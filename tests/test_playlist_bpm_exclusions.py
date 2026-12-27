@@ -41,7 +41,10 @@ def _publish(qtbot, monkeypatch, worker, result):
 @pytest.mark.parametrize("length", [0, 15])
 @pytest.mark.parametrize("audio", [False, True])
 @pytest.mark.parametrize("has_valid", [False, True])
-def test_bpm_exclusion_survives_selection_and_audio(qtbot, monkeypatch, length, audio, has_valid):
+def test_bpm_exclusion_survives_selection_and_audio(qtbot, monkeypatch, tmp_path, length, audio, has_valid):
+    # Jede Variante startet mit derselben leeren Titelliste. Die vorige Variante
+    # darf valid.wav nicht schon als zuletzt gewählten Song hinterlegen.
+    monkeypatch.setenv("HPG_PLAYLIST_HISTORY_FILE", str(tmp_path / "history.json"))
     tracks = [Track("zero.wav", "zero.wav", bpm=0.), Track("bad.wav", "bad.wav", bpm=float("nan"))]
     if has_valid:
         tracks.append(Track("valid.wav", "valid.wav", bpm=128.))

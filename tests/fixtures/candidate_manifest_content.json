@@ -6,7 +6,7 @@
     "pair_track_paths": "basename relative to synthetic source root"
   },
   "sha256_by_mode": {
-    "normal": "c891a8f81d1fb395d0f11fcb1c5222034cdd59aec585e4459ce90520eaaf5cf3",
-    "three_notes": "4856141533b1b6b444ec1995ead8b3c339b3632d024e47a5a6dfb0ba75283b21"
+    "normal": "d5f281fe4c4071717024dae1596fc7af817fe599ced390cdde12f4b14ce13e35",
+    "three_notes": "d902e1cbed93c8a68232a4769cf7f025d3624cef288b2df2b9d3499e69b67ecd"
   }
 }

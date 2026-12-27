@@ -15,8 +15,11 @@ from tests.test_reparatur_suche import _tracks, _generate
 
 
 def titles(*bpms):
-    return [make_track(filePath=f"{i}.wav", title=str(i), fileName=str(i), bpm=bpm)
-            for i, bpm in enumerate(bpms)]
+    tracks = [make_track(filePath=f"{i}.wav", title=str(i), fileName=str(i), bpm=bpm)
+              for i, bpm in enumerate(bpms)]
+    for track in tracks[1::2]:
+        track.keyNote, track.camelotCode = "E", "9A"
+    return tracks
 
 
 @pytest.mark.parametrize("mode,sign", [("Warm-Up", 1), ("Cool-Down", -1)])
@@ -372,7 +375,7 @@ def test_confirmation_skips_stale_audio(monkeypatch):
     assert result.tracks == (tracks[0], tracks[2])
 
 
-@pytest.mark.parametrize("elapsed", [95., 301.])
+@pytest.mark.parametrize("elapsed", [35., 41.])
 def test_retry_deadline(monkeypatch, elapsed):
     tracks = titles(126, 126, 126)
     now = [0.]
@@ -385,7 +388,7 @@ def test_retry_deadline(monkeypatch, elapsed):
             raise TransitionSourceError(f"Audioquelle geändert: {b.filePath}")
 
     monkeypatch.setattr(v, "_source_evidence_current", current)
-    if elapsed > v.MAX_TOTAL_SEARCH_SECONDS:
+    if elapsed > v.search_time_limit(2):
         with pytest.raises(ValueError, match="Gesamtzeitlimit"):
             _generate(tracks, 2)
     else:
@@ -394,6 +397,7 @@ def test_retry_deadline(monkeypatch, elapsed):
 
 def test_retry_quota(monkeypatch):
     tracks = titles(126, 126, 126, 126)
+    tracks[1].camelotCode = "9A"  # Quellfehler erreichen, keine unmögliche Tonartfolge.
     previous = set(map(song_key, tracks[2:]))
     failure = TransitionSourceError(f"Audioquelle fehlt: {tracks[1].filePath}")
     monkeypatch.setattr(v, "_render_with_evidence", Mock(side_effect=failure))

@@ -20,6 +20,8 @@ def _run(tmp_path, monkeypatch, *, early=False, invalid=False, late=1,
         return make_track(filePath=str(path), fileName=path.name, title=name, bpm=bpm)
 
     tracks = [track(name) for name in ("Alpha", "Bravo", "Charlie", "Delta")]
+    if length:
+        tracks[2].keyNote, tracks[2].camelotCode = "E", "9A"
     if early:
         tracks.append(track("Missing", present=False))
     if invalid:

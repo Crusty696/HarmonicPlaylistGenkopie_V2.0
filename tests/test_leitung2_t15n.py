@@ -18,7 +18,10 @@ def library(tmp_path, monkeypatch):
     for name, bpm in zip("ACBXY", (124, 126, 130, 128, 130)):
         path = tmp_path / f"{name}.wav"
         path.write_bytes(b"synthetic source")
-        tracks[name] = make_track(filePath=str(path), fileName=name, title=name, bpm=bpm)
+        # Beim Einfügen bleiben beide Anschlüsse und die Folge X–B–Y zulässig.
+        e_minor = name in ("C", "X")
+        tracks[name] = make_track(filePath=str(path), fileName=name, title=name, bpm=bpm,
+                                  keyNote="E" if e_minor else "A", camelotCode="9A" if e_minor else "8A")
     return tracks
 
 

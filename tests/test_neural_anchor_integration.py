@@ -116,6 +116,9 @@ def setup_adoption(pipeline, monkeypatch, fast=True):
     monkeypatch.setattr(analysis, 'analyze_structure_windows', structure)
     monkeypatch.setattr(analysis, 'calculate_genre_aware_mix_points', mixpoints)
     monkeypatch.setattr(analysis, '_persist_analysis_result', lambda *a: True)
+    # Diese Tests prüfen die Ankerwahl davor; das Dauersignal hat keine Abschnitte.
+    # Im Betrieb setzt dieser Schritt das Verfahren danach auf 'dsp', siehe test_model_grid.py.
+    monkeypatch.setattr(analysis, '_settle_audio_downbeat', lambda result, *_a: result)
     return path, importer, phrases
 
 

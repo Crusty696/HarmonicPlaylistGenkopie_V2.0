@@ -119,6 +119,7 @@ class ResultPublicationMixin:
             analytics_panel.set_analytics(
                 quality_metrics, playlist, bpm_tolerance,
                 transition_plan, scoring_context,
+                generation_result=generation_result,
             )
             toolbar.set_info(self.toolbar.info_label.text())
             toolbar.set_run_state(self.run_state)

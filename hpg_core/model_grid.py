@@ -3,13 +3,16 @@
 Fuer Tracks ohne Rekordbox-Raster. Die Fenster liegen an kickreichen Stellen
 quer ueber den Track; eine gemeinsame Gerade durch alle Beats liefert Tempo
 und Anker. Das Ergebnis ist ein Kandidat und wird erst nach der Kickpruefung
-am Audio uebernommen. Dieses Modul liest und schreibt keine Dateien.
+am Audio uebernommen. Die Takt-Eins kommt aus den Abschnittswechseln des ganzen
+Lieds: Clubmusik wechselt ihre Abschnitte auf einer Eins. Die Modelle zaehlen
+dafuer nicht; sie lagen bei hoher Sicherheit oft zwei Schlaege daneben. Dieses Modul liest und schreibt keine Dateien.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.signal import butter, sosfiltfilt
 
 from .downbeat import (
     BEATGRID_MAX_INTERVAL_DEVIATION,
@@ -19,7 +22,14 @@ from .downbeat import (
 
 _MAX_FIT_ERROR_SECONDS = 0.010   # 95 % aller Modellbeats, ein Modellfeld
 _MAX_TEMPO_DRIFT = 0.005         # Gerade gegen Median der Fenstertempi
-_MIN_DOWNBEAT_SHARE = 0.75
+_MIN_BEAT_WINDOWS = 2            # die Kickpruefung bestaetigt danach alle drei Fenster
+_SECTION_BANDS = ((30, 130), (130, 500), (500, 2500), (2500, 9000))
+_SECTION_BEATS = 8               # Vergleich zwei Takte davor gegen zwei Takte danach
+_SECTION_CHANGES = 64
+# Vorsprung der Eins vor dem zweitbesten Schlag. Gemessen am 27.12.2026 an 160
+# Titeln mit bestaetigtem Rekordbox-Raster: 141 entschieden, davon 96,5 % richtig.
+_MIN_SECTION_LEAD = 0.15
+_MIN_SECTION_EVIDENCE = 8        # so viele gleich starke Wechsel muessen die Eins tragen
 
 
 @dataclass(frozen=True)
@@ -30,22 +40,74 @@ class ModelGrid:
     beats_used: int
 
 
-def fit_model_grid(beat_windows) -> ModelGrid | None:
-    """None, sobald ein Modell fehlt, sich widerspricht oder das Tempo schwankt."""
+def section_votes(audio, sr, period, offset):
+    """Stimmenanteil je Schlag mod 4 aus den staerksten Abschnittswechseln.
+
+    Je Schlaggrenze zaehlt, wie stark sich die Bandenergie dort sprunghaft
+    aendert und danach zwei Takte lang anders bleibt. Steht vor jedem Wechsel
+    ein lauter Fuellschlag, teilen sich zwei Schlaege die Stimmen; dann fehlt
+    der Vorsprung und der Titel bleibt ohne Raster.
+    """
+    first = -int(np.floor(offset / period))
+    count = int((len(audio) / sr - (offset + first * period)) / period)
+    if count < 8 * _SECTION_BEATS:
+        return None
+    edges = ((offset + (first + np.arange(count + 1)) * period) * sr).astype(int).clip(0, len(audio))
+    strength = np.zeros(count)
+    centre = np.arange(_SECTION_BEATS, count - _SECTION_BEATS)
+    for low, high in _SECTION_BANDS:
+        band = sosfiltfilt(butter(4, [low, high], fs=sr, btype="bandpass", output="sos"), audio)
+        total = np.concatenate(([0.0], np.cumsum(band.astype(np.float64) ** 2)))
+        level = 10 * np.log10((total[edges[1:]] - total[edges[:-1]]) / np.maximum(1, np.diff(edges)) + 1e-7)
+        summed = np.concatenate(([0.0], np.cumsum(level)))
+        before = summed[centre] - summed[centre - _SECTION_BEATS]
+        after = summed[centre + _SECTION_BEATS] - summed[centre]
+        step = np.abs(level[centre] - level[centre - 1])
+        strength[centre] += np.sqrt(np.abs(after - before) / _SECTION_BEATS * step)
+    votes, squares = np.zeros(4), np.zeros(4)
+    for _ in range(_SECTION_CHANGES):
+        beat = int(strength.argmax())
+        if strength[beat] <= 0:
+            break
+        votes[(beat + first) % 4] += strength[beat]
+        squares[(beat + first) % 4] += strength[beat] ** 2
+        strength[max(0, beat - 3):beat + 4] = 0
+    best = int(votes.argmax())
+    if votes[best] ** 2 < _MIN_SECTION_EVIDENCE * squares[best] or squares[best] <= 0:
+        return None  # ein einzelner grosser Wechsel beweist keine Eins
+    return votes / votes.sum()
+
+
+def section_downbeat(audio, sr, period, offset):
+    """``(Schlag mod 4, Sicherheit)`` der Takt-Eins, ``None`` ohne klaren Vorsprung."""
+    votes = section_votes(audio, sr, period, offset)
+    if votes is None:
+        return None
+    second, best = np.sort(votes)[-2:]
+    confidence = min(float(best), 0.99)
+    if best - second < _MIN_SECTION_LEAD or confidence < DOWNBEAT_RELIABLE_MIN:
+        return None
+    return int(np.argmax(votes)), confidence
+
+
+def fit_model_grid(beat_windows, audio, sr) -> ModelGrid | None:
+    """None, sobald Schlaege oder Takt-Eins unsicher sind oder das Tempo schwankt.
+
+    ``audio`` ist das ganze Lied; seine Abschnittswechsel bestimmen die Takt-Eins.
+    """
     if len(beat_windows) != BEATGRID_MIN_WINDOWS:
         return None
-    tempos, beats = [], []
+    tempos, beats, covered = [], [], 0
     for window in beat_windows:
-        results = window.get("results") or []
-        if window.get("status") != "evaluated" or len(results) != 2:
-            return None
-        for item in results:
-            decoder = item.get("decoder")
-            if (item.get("status") != "ok" or not decoder
-                    or decoder.get("status") != "ok" or decoder.get("ambiguous")):
-                return None
+        decoders = [item["decoder"] for item in window.get("results") or []
+                    if item.get("status") == "ok" and (item.get("decoder") or {}).get("status") == "ok"
+                    and not item["decoder"].get("ambiguous")]
+        covered += bool(decoders)
+        for decoder in decoders:
             tempos.append(float(decoder["bpm"]))
             beats.extend(decoder["beats"])
+    if covered < _MIN_BEAT_WINDOWS:
+        return None
     if not beats or min(tempos) <= 0 or max(tempos) / min(tempos) - 1.0 > BEATGRID_MAX_INTERVAL_DEVIATION:
         return None
     rough = float(np.median(tempos))
@@ -61,16 +123,9 @@ def fit_model_grid(beat_windows) -> ModelGrid | None:
     error = np.abs(times - (offset + numbers * period))
     if float(np.percentile(error, 95)) > _MAX_FIT_ERROR_SECONDS:
         return None
-    votes = np.zeros(4)
-    for number, beat in zip(numbers, beats):
-        if beat["position"] == 1:
-            votes[int(number) % 4] += 1
-    if votes.sum() <= 0:
+    downbeat = section_downbeat(audio, sr, period, offset)
+    if downbeat is None:
         return None
-    one = int(np.argmax(votes))
-    share = float(votes[one] / votes.sum())
-    confidence = min(share, 0.99)
-    if share < _MIN_DOWNBEAT_SHARE or confidence < DOWNBEAT_RELIABLE_MIN:
-        return None
+    one, confidence = downbeat
     anchor = float((offset + one * period) % (4.0 * period))
     return ModelGrid(round(float(60.0 / period), 3), anchor, confidence, len(beats))

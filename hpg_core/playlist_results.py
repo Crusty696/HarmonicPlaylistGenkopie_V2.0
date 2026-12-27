@@ -299,6 +299,14 @@ class PlaylistGenerationResult:
     graph_stats: GraphStats
     path_stats: PathStats
     bpm_tolerance: float
+    lists_compared: int = 0
+    pairs_evaluated: int = 0
+    search_seconds: float = 0.
+    search_end_reason: str = ""
+    key_violations: int = 0
+    unknown_keys: int = 0
+    strategy_met: bool | None = None
+    strategy_reason: str = ""
 
     @property
     def all_transitions_planned(self) -> bool:

@@ -25,6 +25,7 @@ David hat Python für das gesamte HPG-Projekt auch für künftige Sitzungen ausd
 ## Projektverträge
 
 - HPG bereitet DJ-Sets vor. Playlist, Oberfläche, Hörprobe und Export verwenden die im Playlist-Ergebnis festgehaltenen Übergangspläne. Qt-Oberflächenänderungen im Hauptthread ausführen.
+- Die App muss vollständig ohne Rekordbox arbeiten (David, 27.12.2026). Rekordbox-Daten dienen nur zur Unterstützung oder zum Vergleich, nie als Voraussetzung. Einen Titel nie nur wegen fehlender Rekordbox-Daten sperren und David nie auffordern, Titel in Rekordbox zu analysieren.
 - Paarbewertungen verwenden lokale Messfenster. Globale Trackwerte dürfen fehlende lokale Pflichtmessungen nicht ersetzen. Unbekannte Vocals allein dürfen kein Paar sperren. Mixpunkte individuell aus Trackstruktur und musikalischen Merkmalen bestimmen.
 - Originalmusik ausschließlich am Quellort lesen und abspielen. Originale nicht kopieren, verschieben, umbenennen, löschen oder in Git aufnehmen. Hörbewertungen, Produktivdatenbanken, Cache-, Lock- und Coverage-Dateien schützen. Tests mit isoliertem Zustand ausführen.
 - Vorhandene Änderungen und Benutzerartefakte bewahren. `Claude-Autopilot-v5/`, `Claude-Autopilot-v6/` und `Claude-Autopilot-v6.zip` nicht ändern, verschieben oder stagen.

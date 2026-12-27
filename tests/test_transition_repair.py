@@ -19,8 +19,11 @@ def make_set(*tracks):
 
 @pytest.fixture
 def tracks():
-    return {name: make_track(filePath=f"{name}.wav", fileName=name, title=name, bpm=bpm)
-            for name, bpm in [("A", 124), ("C", 126), ("B", 130), ("X", 128), ("Y", 130)]}
+    result = {name: make_track(filePath=f"{name}.wav", fileName=name, title=name, bpm=bpm)
+              for name, bpm in [("A", 124), ("C", 126), ("B", 130), ("X", 128), ("Y", 130)]}
+    # Der Anschluss A–C–X–B muss auch die Tonartregel erfüllen.
+    result["C"].keyNote, result["C"].camelotCode = "E", "9A"
+    return result
 
 
 @pytest.fixture(autouse=True)

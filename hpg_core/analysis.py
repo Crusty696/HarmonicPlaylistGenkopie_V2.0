@@ -540,14 +540,18 @@ BEAT_SECTION_LABELS = ("main", "drop")
 
 
 def _beat_sektionen(sections: list | None) -> list[tuple[float, float]]:
-    """Sammelt die Zeitbereiche der Sektionen mit Beat."""
+    """Sammelt die Zeitbereiche der Sektionen mit Beat.
+
+    Die bei langen Titeln ungegliederte Mitte zaehlt mit: Groove misst das ganze
+    Lied, und ohne Label laesst sich dort kein Breakdown ausnehmen.
+    """
     if not sections:
         return []
     bereiche = []
     for sec in sections:
         if not isinstance(sec, dict):
             continue
-        if sec.get('label') not in BEAT_SECTION_LABELS:
+        if sec.get('label') not in (*BEAT_SECTION_LABELS, 'unanalysed'):
             continue
         start_s = sec.get('start_time')
         end_s = sec.get('end_time')
@@ -1080,6 +1084,20 @@ def _load_analysis_audio(
         )
     expected_frames = int(round(duration * target_rate))
     return np.ascontiguousarray(mono[:expected_frames], dtype=np.float32), target_rate
+
+
+def _load_song(file_path, head_limit):
+    """Lädt das Lied einmal und liefert Kopf und Messfenster samt Zwischenspeichern.
+
+    Der Kopf (``head_limit`` Sekunden) dient Tempo, Tonart, Struktur und
+    Mixpunkten. Energie, Klang, Groove und Genre messen über das ganze Lied.
+    """
+    song, sr = _load_analysis_audio(
+        file_path, duration=max(FEATURE_WINDOW_DURATION, head_limit))
+    head = song[:int(head_limit * sr)]
+    window = song[:int(FEATURE_WINDOW_DURATION * sr)]
+    cache = FeatureCache(head, sr)
+    return head, sr, cache, window, cache if len(window) == len(head) else FeatureCache(window, sr)
 
 
 def calculate_energy(y: np.ndarray) -> int:
@@ -2275,7 +2293,7 @@ def _build_model_grid(file_path, duration, y, sr):
         if not starts:
             return None
         beat_windows = _collect_beat_windows(file_path, duration, y, sr, window_starts=starts)
-        grid = fit_model_grid(beat_windows)
+        grid = fit_model_grid(beat_windows, y, sr)
         if grid is None:
             return None
         clips, rate = [], None
@@ -2309,6 +2327,30 @@ def _build_model_grid(file_path, duration, y, sr):
                       beats_detected=grid.beats_used, beats_used=grid.beats_used)
     return dict(bpm=grid.bpm, beat_windows=beat_windows, anchor_result=(
         float(anchor), grid.confidence, 'audio', validation, diagnostic, details, decision, None))
+
+
+def _settle_audio_downbeat(anchor_result, bpm, song, sr):
+    """Prueft die geschaetzte Takt-Eins an den Abschnittswechseln des ganzen Lieds.
+
+    Das Schlagraster bleibt. Eine klar andere Eins verschiebt den Anker um ganze
+    Schlaege; ohne klare Aussage faellt die Sicherheit auf null und der Titel
+    bleibt gesperrt. Rekordbox- und Modellraster kommen unveraendert zurueck.
+    """
+    anchor, _, source, validation, diagnostic, details, decision, _ = anchor_result
+    if (source != 'audio' or validation.status != 'verified'
+            or decision['method'] not in {'dsp', 'neural_audio'}):
+        return anchor_result
+    from .model_grid import section_downbeat
+    period = 60.0 / bpm
+    downbeat = section_downbeat(song, sr, period, anchor)
+    neural = dict(decision['neural'])
+    if neural['reason'] == 'adopted':
+        neural['reason'] = 'baseline_preferred'
+    beat, confidence = downbeat or (0, 0.0)
+    diagnostic = {**diagnostic, 'reason': 'voteweak' if downbeat is None else 'ok', 'stage': 'result'}
+    anchor = float((anchor + beat * period) % (4 * period)) if beat else anchor
+    decision = {**decision, 'method': 'dsp', 'anchor_s': anchor, 'confidence': confidence, 'neural': neural}
+    return anchor, confidence, source, validation, diagnostic, details, decision, None
 
 
 def _grid_measurement_choice(grid, beatgrid_source, validation):
@@ -3897,28 +3939,14 @@ def _analyze_rekordbox_path(
     # For duration and some missing data, we still need librosa (quick load only)
     # K2 Audit-Fix: Dauer begrenzen — BPM/Key kommt aus Rekordbox, nur Energy/Genre noetig
     try:
-        y, sr = _load_analysis_audio(
-            file_path, duration=LIBROSA_FAST_PATH_DURATION
-        )
-        # Fensterbreite EINMAL je Pfad. Stand sie an mehreren Stellen,
-        # konnte `energy` gegen ein anderes Fenster laufen als die
-        # uebrigen sieben Merkmale, ohne dass ein Test das sieht.
-        fenster_samples = int(FEATURE_WINDOW_DURATION * sr)
-        feature_cache = FeatureCache(y, sr)
-        # D8: gemeinsames Messfenster fuer die Merkmale. Bewusst EIGENE
-        # Namen -- wuerden `y` und `feature_cache` neu gebunden, wanderten
-        # auch `calculate_bass_intensity`, `classify_genre`, der
-        # MFCC-Fingerabdruck, die Sektionsschleife und die
-        # Strukturfenster still mit. Genau EINMAL gebunden, damit kein
-        # Merkmal gegen ein anderes Fenster laufen kann.
-        y_fenster = y[:fenster_samples]
-        cache_fenster = feature_cache.fenster(fenster_samples)
+        y, sr, feature_cache, y_fenster, cache_fenster = _load_song(
+            file_path, LIBROSA_FAST_PATH_DURATION)
         # Echte Datei-Dauer, nicht die abgeschnittene aus y (max FAST_PATH_DURATION)
         duration = file_duration
 
         # Calculate energy and bass (not in Rekordbox)
         energy = calculate_energy(y_fenster)
-        bass_intensity = calculate_bass_intensity(y, sr)
+        bass_intensity = calculate_bass_intensity(y_fenster, sr)
 
         pcm_proof = {}
         lufs, lufs_status, lufs_coverage, lufs_channels, lufs_sample_rate = (
@@ -3952,10 +3980,7 @@ def _analyze_rekordbox_path(
 
         # DJ Brain: Genre-Klassifikation
         genre_result = classify_genre(
-            y, sr, bpm, bass_intensity, genre
-        )
-        logger.info(
-            f"Genre: {genre_result.genre} (confidence: {genre_result.confidence:.2f}, source: {genre_result.source})"
+            y_fenster, sr, bpm, bass_intensity, genre
         )
 
         # Downbeat-Anker (2026-07-17): zuerst der exakte Rekordbox-Beatgrid
@@ -3968,12 +3993,28 @@ def _analyze_rekordbox_path(
             source=file_path,
         )
         phrase_unit = GENRE_PHRASE_UNITS.get(genre_result.genre, 8)
-        (first_downbeat, downbeat_confidence, beatgrid_source, beatgrid_validation,
-         downbeat_diagnostics, grid_diagnostics, anchor_decision, phrase_estimate) = _resolve_track_anchor(
+        anchor_result = _resolve_track_anchor(
             file_path, duration, bpm, y, sr, rekordbox_grid, beat_windows,
             reference_bpm=rekordbox_data.bpm, reference_attempt=reference_attempt,
             phrase_unit=phrase_unit, native_context=native_context,
             reference_path_match=getattr(rekordbox_data, "path_match", "unknown"))
+        own_grid = None
+        if anchor_result[3].status != "verified" and not native_context['accepted']:
+            # Rekordbox hat kein Raster oder eines, das am Ton nicht stimmt.
+            own_grid = _build_model_grid(file_path, duration, y_fenster, sr)
+            if own_grid is not None:
+                bpm, anchor_result = own_grid['bpm'], own_grid['anchor_result']
+                beat_windows = own_grid['beat_windows']
+                tempo_transient, tempo_diagnostic = False, None
+                # Genre und Phrasenlaenge haengen am Tempo, das eben korrigiert wurde.
+                genre_result = classify_genre(y_fenster, sr, bpm, bass_intensity, genre)
+                phrase_unit = GENRE_PHRASE_UNITS.get(genre_result.genre, 8)
+        logger.info(
+            f"Genre: {genre_result.genre} (confidence: {genre_result.confidence:.2f}, source: {genre_result.source})"
+        )
+        anchor_result = _settle_audio_downbeat(anchor_result, bpm, y_fenster, sr)
+        (first_downbeat, downbeat_confidence, beatgrid_source, beatgrid_validation,
+         downbeat_diagnostics, grid_diagnostics, anchor_decision, phrase_estimate) = anchor_result
         anchor_decision["neural"]["transient"] |= tempo_transient or native_context.get('transient', False)
         phrase_usage_blocked = bar_position_usage_blocked(anchor_decision)
         bar_position_status = _classify_bar_position_status(
@@ -4002,6 +4043,8 @@ def _analyze_rekordbox_path(
         )
         grid_phase_method, grid_time_offset_ms = _grid_measurement_choice(
             rekordbox_grid, beatgrid_source, beatgrid_validation)
+        if own_grid is not None:
+            grid_phase_method = 'native_attack_v1'
         if grid_time_offset_ms:
             # Raster, Phrasen und Cues muessen dieselbe Zeitachse tragen.
             phrases = shift_phrases(phrases, grid_time_offset_ms, duration=file_duration)
@@ -4170,7 +4213,7 @@ def _analyze_rekordbox_path(
         )
         # M1 Audit-Fix: MFCC kommt aus classify_genre() (spart doppelte Berechnung)
         mfcc_fingerprint = genre_result.mfcc_fingerprint or calculate_mfcc_fingerprint(
-            y, sr, feature_cache=feature_cache
+            y_fenster, sr, feature_cache=cache_fenster
         )
         logger.debug(
             f"Features: brightness={brightness}, vocal={vocal_instrumental}, dance={danceability}"
@@ -4412,13 +4455,8 @@ def _analyze_audio_path(
         # K2 Audit-Fix: Safety-Net gegen extrem lange Dateien (>10 Min)
         # Echte Datei-Dauer zuerst bestimmen (sehr schnell), dann nur max. 10 Min laden
         duration = file_duration
-        y, sr = _load_analysis_audio(file_path, duration=LIBROSA_MAX_DURATION)
-        # Siehe Fast-Path: Fensterbreite einmal je Pfad.
-        fenster_samples = int(FEATURE_WINDOW_DURATION * sr)
-        feature_cache = FeatureCache(y, sr)
-        # D8: siehe Fast-Path. Eigene Namen, genau einmal gebunden.
-        y_fenster = y[:fenster_samples]
-        cache_fenster = feature_cache.fenster(fenster_samples)
+        y, sr, feature_cache, y_fenster, cache_fenster = _load_song(
+            file_path, LIBROSA_MAX_DURATION)
 
         # --- BPM-Erkennung: ID3-Tag liefert den Wert, Audio prueft den Faktor ---
         # AUDIT-FIX 2026-08-14: Frueher stand hier "Beatport-Exporte enthalten
@@ -4543,7 +4581,7 @@ def _analyze_audio_path(
             tempo_transient, tempo_diagnostic = False, None
         else:
             own_grid = (None if rekordbox_grid
-                        else _build_model_grid(file_path, duration, y, sr))
+                        else _build_model_grid(file_path, duration, y_fenster, sr))
             if own_grid is not None:
                 bpm, beat_windows = own_grid['bpm'], own_grid['beat_windows']
                 reference_attempt, tempo_transient, tempo_diagnostic = None, False, None
@@ -4602,7 +4640,7 @@ def _analyze_audio_path(
                 key_confidence = 0.0  # Database metadata has no measured confidence.
 
         energy = calculate_energy(y_fenster)
-        bass_intensity = calculate_bass_intensity(y, sr)
+        bass_intensity = calculate_bass_intensity(y_fenster, sr)
 
         pcm_proof = {}
         lufs, lufs_status, lufs_coverage, lufs_channels, lufs_sample_rate = (
@@ -4610,19 +4648,31 @@ def _analyze_audio_path(
         )
 
         # DJ Brain: Genre-Klassifikation
-        genre_result = classify_genre(y, sr, bpm, bass_intensity, genre)
-        logger.info(
-            f"Genre: {genre_result.genre} (confidence: {genre_result.confidence:.2f}, source: {genre_result.source})"
-        )
+        genre_result = classify_genre(y_fenster, sr, bpm, bass_intensity, genre)
 
         phrase_unit = GENRE_PHRASE_UNITS.get(genre_result.genre, 8)
-        (first_downbeat, downbeat_confidence, beatgrid_source, beatgrid_validation,
-         downbeat_diagnostics, grid_diagnostics, anchor_decision, phrase_estimate) = (
+        anchor_result = (
             own_grid['anchor_result'] if own_grid is not None else _resolve_track_anchor(
                 file_path, duration, bpm, y, sr, rekordbox_grid, beat_windows,
                 reference_bpm=rekordbox_data.bpm if rekordbox_data is not None else None,
                 reference_attempt=reference_attempt, phrase_unit=phrase_unit, native_context=native_context,
                 reference_path_match=getattr(rekordbox_data, "path_match", "unknown")))
+        if (rekordbox_grid and anchor_result[3].status != "verified"
+                and not native_context['accepted']):
+            own_grid = _build_model_grid(file_path, duration, y_fenster, sr)
+            if own_grid is not None:
+                bpm, anchor_result = own_grid['bpm'], own_grid['anchor_result']
+                beat_windows = own_grid['beat_windows']
+                tempo_transient, tempo_diagnostic = False, None
+                # Genre und Phrasenlaenge haengen am Tempo, das eben korrigiert wurde.
+                genre_result = classify_genre(y_fenster, sr, bpm, bass_intensity, genre)
+                phrase_unit = GENRE_PHRASE_UNITS.get(genre_result.genre, 8)
+        logger.info(
+            f"Genre: {genre_result.genre} (confidence: {genre_result.confidence:.2f}, source: {genre_result.source})"
+        )
+        anchor_result = _settle_audio_downbeat(anchor_result, bpm, y_fenster, sr)
+        (first_downbeat, downbeat_confidence, beatgrid_source, beatgrid_validation,
+         downbeat_diagnostics, grid_diagnostics, anchor_decision, phrase_estimate) = anchor_result
         anchor_decision["neural"]["transient"] |= tempo_transient or native_context.get('transient', False)
         phrase_usage_blocked = bar_position_usage_blocked(anchor_decision)
         bar_position_status = _classify_bar_position_status(
@@ -4825,7 +4875,7 @@ def _analyze_audio_path(
         )
         # M1 Audit-Fix: MFCC kommt aus classify_genre() (spart doppelte Berechnung)
         mfcc_fingerprint = genre_result.mfcc_fingerprint or calculate_mfcc_fingerprint(
-            y, sr, feature_cache=feature_cache
+            y_fenster, sr, feature_cache=cache_fenster
         )
         logger.debug(
             f"Features: brightness={brightness}, vocal={vocal_instrumental}, dance={danceability}"

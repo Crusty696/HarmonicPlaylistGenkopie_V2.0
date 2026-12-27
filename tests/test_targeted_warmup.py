@@ -15,6 +15,10 @@ def test_warmup_recovers_at_57_by_reordering_required_tracks(monkeypatch, tmp_pa
                    bpm=135 + (57 if i == 58 else i) / 10)
         for i in range(1, 63)
     ]
+    # Nur die Ganztitel-Tonart variieren. Die lokalen Fenster von 57 und 58
+    # bleiben gleich gut, damit erst die Tonprüfung den Rücksprung auslöst.
+    for track in tracks[1::2]:
+        track.keyNote, track.camelotCode = "E", "9A"
     left, first, second, right = tracks[55:59]
     rejected = (first.filePath, second.filePath)
     attempts = _render_only(monkeypatch, lambda spec: (spec.track_a_path, spec.track_b_path) != rejected)

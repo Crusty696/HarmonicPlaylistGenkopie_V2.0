@@ -123,6 +123,8 @@ def test_retry_erreicht_beide_pfade_und_bewahrt_referenzdiagnose(
     monkeypatch.setattr(analysis, "get_cached_track", lambda *a, **k: None)
     monkeypatch.setattr(analysis, "cache_track", Mock(return_value=True))
     monkeypatch.setattr(analysis, "_collect_beat_windows", lambda *a: [])
+    # Das Klicksignal hat keine Abschnitte; die Takt-Eins ist hier vorgegeben.
+    monkeypatch.setattr(analysis, "_settle_audio_downbeat", lambda result, *_a: result)
     calls, validator = _prepare(monkeypatch)
     validator.side_effect = lambda *a, **k: BeatgridValidation(
         "mismatch" if k.get("grid_points") else "verified", 3,

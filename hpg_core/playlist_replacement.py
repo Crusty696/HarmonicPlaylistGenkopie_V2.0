@@ -1,5 +1,6 @@
 """Replace marked occurrences, preserving the rest of an existing set."""
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import logging
@@ -12,6 +13,7 @@ from .playlist import (
     _build_generation_result, _candidate_timing, _rank_fixed_boundaries, calculate_compatibility,
 )
 from .playlist_results import TrackOccurrence
+from .playlist_search import key_issue, key_issues, key_stats
 from .playlist_selection import (
     check_new_songs, direction_fits, required_new, song_key, song_pool, transition_history_key,
 )
@@ -63,6 +65,7 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
     history = transition_history or {}
     changed = {i for i in range(n-1) if i in slots or i+1 in slots}
     context = base.scoring_context_dict()
+    retained_issues = key_issues(base.tracks, context)
     choices = base.candidate_choice_snapshot_dict()
     ranks, checked = {}, {}
     unavailable = set()
@@ -116,6 +119,11 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
                 continue
             if pos-1 in changed and not direction_fits(path[-1].track, track, base.mode):
                 continue
+            if pos:
+                before = path[-2].track if pos > 1 else None
+                issue = key_issue(before, path[-1].track, track, context)
+                if issue is not None and issue not in retained_issues:
+                    continue
             if pos+1 < n and pos+1 not in slots and pos in slots:
                 right = base.occurrences[pos+1]
                 if not direction_fits(track, right.track, base.mode) or not rank(item,right)[0][0]:
@@ -234,7 +242,12 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
         clip = Path(folder)/"transition.wav"
         result = search()
     if result is None:
-        raise ValueError("Kein passender Austausch mit sicheren Anschlüssen gefunden. Das bisherige Set bleibt erhalten.")
+        raise ValueError("Kein passender Austausch mit sicheren Anschlüssen und passender Tonart gefunden. "
+                         "Das bisherige Set bleibt erhalten.")
+    if key_issues(result.tracks, context) - retained_issues:
+        raise ValueError("Der Austausch würde einen neuen Tonartfehler erzeugen. Das bisherige Set bleibt erhalten.")
+    faults, unknown = key_stats(result.tracks, context)
+    result = replace(result, key_violations=faults, unknown_keys=unknown)
     proofs = [entry[1] for entry in evidence]
     verified._assert_current_observations(result, proofs)
     shown = [[c for c in rank(a, b)[0][0] if checked.get((a.ordinal, b.ordinal, c.key), True)]

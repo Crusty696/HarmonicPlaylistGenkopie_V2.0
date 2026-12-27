@@ -248,6 +248,19 @@ from hpg_core.theme import (
 from hpg_core.error_reporter import get_error_reporter
 from hpg_core.resource_limits import filter_library_tracks as apply_resource_limits
 from hpg_core.genres import TECHNO_WORLD, resolve_track_genre
+from hpg_core.ui.display_status import (
+    count_heard_transitions,
+    format_genre_display,
+    format_genre_with_source,
+    format_search_summary,
+    format_usability_line,
+    genre_contradiction_world,
+    genre_source_label,
+    heard_note_for_transition,
+    load_heard_transition_notes,
+    score_hearing_notice,
+    summarize_track_usability,
+)
 # AUDIT-FIX F1 (2026-07-24): hpg_config war nur lokal in init_ui importiert;
 # refresh_ai_providers() referenzierte es als Global -> NameError beim Aktivieren
 # der KI-Checkbox (Button blieb dauerhaft deaktiviert). Import jetzt auf Modulebene.
@@ -1533,6 +1546,21 @@ class LibraryPanel(QWidget):
         layout.addWidget(self.track_filter)
         self.track_filter.hide()
 
+        self._usability_summary = summarize_track_usability(())
+        usability_row = QHBoxLayout()
+        usability_row.setSpacing(6)
+        self.usability_label = QLabel("")
+        self.usability_label.setWordWrap(True)
+        self.usability_label.setStyleSheet(f"QLabel {{ color: {COLORS['text_secondary']}; font-size: 11px; }}")
+        self.usability_label.hide()
+        usability_row.addWidget(self.usability_label, 1)
+        self.blocked_details_button = QPushButton("Gesperrte Titel …")
+        self.blocked_details_button.setEnabled(False)
+        self.blocked_details_button.hide()
+        self.blocked_details_button.clicked.connect(self._show_blocked_tracks)
+        usability_row.addWidget(self.blocked_details_button)
+        layout.addLayout(usability_row)
+
         self.progress_widget = AnalysisProgressWidget()
         layout.addWidget(self.progress_widget)
         self.advanced_params = AdvancedParametersWidget(self)
@@ -1596,6 +1624,11 @@ class LibraryPanel(QWidget):
         same = previous is not None and os.path.normcase(previous) == os.path.normcase(path)
         if not same:
             self.track_filter.set_loading()
+            self._usability_summary = summarize_track_usability(())
+            self.usability_label.setText("Titelstatus wird gelesen …")
+            self.usability_label.show()
+            self.blocked_details_button.setEnabled(False)
+            self.blocked_details_button.hide()
         elif self._genre_want is not None:
             same = self._genre_want[1]
         self._genre_want = (path, same, folder_only)
@@ -1629,6 +1662,7 @@ class LibraryPanel(QWidget):
         tracks = result[0] if result else None
         if tracks is not None or not same or folder_only != self._displayed_folder_only:
             self.track_filter.set_tracks(tracks or [], same_library=same)
+            self._update_usability(tracks or [])
             self._displayed_folder_only = folder_only
         self.genres_ready.emit(path)
 
@@ -1641,7 +1675,66 @@ class LibraryPanel(QWidget):
         """Das Analyseergebnis ist vollstaendiger als jede Antwort aus dem Cache."""
         self._stop_genre_read()
         self.track_filter.set_tracks(tracks, same_library=True)
+        self._update_usability(tracks)
         self._displayed_folder_only = False
+
+    def _update_usability(self, tracks):
+        self._usability_summary = summarize_track_usability(tracks or ())
+        has_tracks = self._usability_summary.total > 0
+        self.usability_label.setText(format_usability_line(self._usability_summary) if has_tracks else "")
+        self.usability_label.setVisible(has_tracks)
+        has_blocked = self._usability_summary.blocked > 0
+        self.blocked_details_button.setEnabled(has_blocked)
+        self.blocked_details_button.setVisible(has_blocked)
+
+    def _build_blocked_tracks_dialog(self):
+        summary = self._usability_summary
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Gesperrte Titel ({summary.blocked})")
+        dialog.resize(1060, 500)
+        dlg_layout = QVBoxLayout(dialog)
+        info = QLabel(
+            f"{summary.usable} nutzbar · {summary.blocked} gesperrt (von {summary.total} Titeln). "
+            "Für diese Titel gibt es keine geprüften Übergänge (sie werden bei Listen fester Länge übersprungen)."
+        )
+        info.setWordWrap(True)
+        dlg_layout.addWidget(info)
+        table = QTableWidget(len(summary.blocked_items), 3, dialog)
+        table.setHorizontalHeaderLabels(["Titel", "Grund", "Dateipfad"])
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.verticalHeader().hide()
+
+        class _ElideLeftDelegate(QStyledItemDelegate):
+            def initStyleOption(self, option, index):
+                super().initStyleOption(option, index)
+                option.textElideMode = Qt.TextElideMode.ElideLeft
+
+        table.setItemDelegateForColumn(2, _ElideLeftDelegate(table))
+        for row, item in enumerate(summary.blocked_items):
+            title_it = QTableWidgetItem(item.title)
+            reason_it = QTableWidgetItem(item.reason)
+            path_it = QTableWidgetItem(item.file_path)
+            title_it.setToolTip(item.title)
+            reason_it.setToolTip(item.reason)
+            path_it.setToolTip(item.file_path)
+            table.setItem(row, 0, title_it)
+            table.setItem(row, 1, reason_it)
+            table.setItem(row, 2, path_it)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        table.setColumnWidth(0, 210)
+        table.setWordWrap(False)
+        dlg_layout.addWidget(table, 1)
+        close_btn = QPushButton("Schließen", dialog)
+        close_btn.clicked.connect(dialog.accept)
+        dlg_layout.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignRight)
+        dialog._table = table
+        return dialog
+
+    def _show_blocked_tracks(self):
+        self._build_blocked_tracks_dialog().exec()
 
     def get_advanced_parameters(self):
         return self.advanced_params.get_parameters()
@@ -1813,6 +1906,19 @@ class PlaylistEnergyCurve(QWidget):
         super().mouseReleaseEvent(event)
 
 
+class _GenreTableItem(QTableWidgetItem):
+    """Sortiert nach Genre-Text ohne vorgestelltes Warnzeichen."""
+
+    def __init__(self, text: str, sort_key: str):
+        super().__init__(text)
+        self._sort_key = (sort_key or "").casefold()
+
+    def __lt__(self, other):
+        if isinstance(other, _GenreTableItem):
+            return self._sort_key < other._sort_key
+        return self._sort_key < (other.text() or "").casefold()
+
+
 class PlaylistPanel(QWidget):
     """Playlist-Tabelle mit Quality-Header und Drag-Drop."""
 
@@ -1855,6 +1961,7 @@ class PlaylistPanel(QWidget):
         self.scoring_context = {}  # HPG-001: aktiver Scoring-Vertrag
         self.generation_result = None
         self._occurrence_ids = ()
+        self._genre_contradictions: dict[int, str | None] = {}
         self._reorder_rollback_failed = False
         self._reorder_table_snapshot = None
         self.init_ui()
@@ -1935,6 +2042,23 @@ class PlaylistPanel(QWidget):
         self.energy_curve.row_requested.connect(self._jump_to_track)
         view_options.addWidget(self.energy_curve, 1)
         layout.addLayout(view_options)
+
+        self.search_summary_label = QLabel("")
+        self.search_summary_label.setWordWrap(True)
+        self.search_summary_label.setStyleSheet(
+            f"QLabel {{ color: {COLORS['text_primary']}; font-size: 11px; padding: 2px 0; }}"
+        )
+        self.search_summary_label.hide()
+        layout.addWidget(self.search_summary_label)
+
+        self.score_notice_label = QLabel("")
+        self.score_notice_label.setWordWrap(True)
+        self.score_notice_label.setStyleSheet(
+            f"QLabel {{ color: {COLORS['text_secondary']}; font-size: 11px; font-style: italic; }}"
+        )
+        self.score_notice_label.hide()
+        layout.addWidget(self.score_notice_label)
+
         self._table_layout = QHBoxLayout()
         self._table_layout.addWidget(self._table_stack, 3)
         self.details_text = QPlainTextEdit()
@@ -2029,8 +2153,12 @@ class PlaylistPanel(QWidget):
         except ValueError:
             self.details_text.setPlainText("Auswahl wird aktualisiert.")
             return
+        track = self.playlist[index]
         self.details_text.setPlainText(playlist_track_details(
-            self.playlist[index], index, self.transition_recommendations,
+            track,
+            index,
+            self.transition_recommendations,
+            genre_contradiction=self._genre_contradictions.get(id(track)),
         ))
 
     def set_playlist_data(
@@ -2047,6 +2175,9 @@ class PlaylistPanel(QWidget):
             self._reorder_table_snapshot.deleteLater()
             self._reorder_table_snapshot = None
         self.playlist = playlist
+        self._genre_contradictions = {
+            id(track): genre_contradiction_world(track) for track in playlist
+        }
         self.quality_metrics = quality_metrics
         self.bpm_tolerance = bpm_tolerance
         # HPG-001: Scoring-Kontext merken, damit Tabelle/Reorder/Quality
@@ -2075,7 +2206,33 @@ class PlaylistPanel(QWidget):
         else:
             self.transition_recommendations = transition_recommendations
 
+        if playlist:
+            self.refresh_hearing_notice()
+        else:
+            self.score_notice_label.clear()
+            self.score_notice_label.hide()
+
+        search_summary = format_search_summary(self.generation_result)
+        self.search_summary_label.setText(search_summary)
+        self.search_summary_label.setVisible(bool(search_summary))
+
         self._populate_table()
+
+    def refresh_hearing_notice(self):
+        if not self.playlist:
+            self.score_notice_label.clear()
+            self.score_notice_label.hide()
+            return
+        heard_notes = load_heard_transition_notes()
+        recs_by_idx = recommendations_by_index(self.transition_recommendations)
+        active_recs = tuple(
+            recs_by_idx[i]
+            for i in range(max(0, len(self.playlist) - 1))
+            if i in recs_by_idx
+        )
+        planned_count, rated_count = count_heard_transitions(active_recs, heard_notes)
+        self.score_notice_label.setText(score_hearing_notice(planned_count, rated_count))
+        self.score_notice_label.show()
 
     def _passung_tooltip(self, metrics) -> str:
         """Zeigt die zehn lokal gemessenen Faktoren des aktiven Mixpaars."""
@@ -2279,11 +2436,18 @@ class PlaylistPanel(QWidget):
                 item.setData(TRACK_FILE_PATH_ROLE, track.filePath)
                 self.table.setItem(i, col, item)
 
-            # Genre-Badge
-            genre_item = QTableWidgetItem(effective_genre)
+            # Genre-Badge (Quelle: 'aus Datei' oder 'am Ton erkannt'; Warnzeichen bei Widerspruch)
+            contradiction = self._genre_contradictions.get(id(track))
+            genre_display, genre_tooltip = format_genre_display(
+                effective_genre, track, contradiction
+            )
+            genre_sort_key = format_genre_with_source(effective_genre, track)
+            genre_item = _GenreTableItem(genre_display, genre_sort_key)
             fg_color, bg_color = GENRE_COLORS.get(effective_genre, GENRE_DEFAULT)
             genre_item.setForeground(QColor(fg_color))
             genre_item.setBackground(QColor(bg_color))
+            if genre_tooltip:
+                genre_item.setToolTip(genre_tooltip)
             self.table.setItem(i, PlaylistColumn.GENRE, genre_item)
 
             # Genre Confidence
@@ -2705,6 +2869,7 @@ class MixTipsPanel(QWidget):
         self._active_candidate_keys = {}
         self._rejected_candidate_sources = {}
         self._detail_cards = {}
+        self._summary_labels = {}
         self._preview_placeholders = {}
 
         empfehlungen_nach_index = recommendations_by_index(self.transition_recommendations)
@@ -2720,6 +2885,24 @@ class MixTipsPanel(QWidget):
 
         previous = self.selected_transition()
         self._pair_indices = [index for index, _ in eintraege]
+        self._heard_notes = load_heard_transition_notes()
+        unique_tracks = {}
+        for tr in self._playlist_for_tips:
+            unique_tracks.setdefault(id(tr), tr)
+        for rec in self.transition_recommendations or ():
+            for tr in (getattr(rec, "from_track", None), getattr(rec, "to_track", None)):
+                if tr is not None:
+                    unique_tracks.setdefault(id(tr), tr)
+        self._genre_contradictions = {
+            tid: genre_contradiction_world(tr) for tid, tr in unique_tracks.items()
+        }
+        self._active_transition_recs = tuple(
+            rec for _, rec in eintraege if rec is not None
+        )
+        planned_count, rated_count = count_heard_transitions(
+            self._active_transition_recs, self._heard_notes
+        )
+        self.transition_list.set_subtitle(score_hearing_notice(planned_count, rated_count))
         self.transition_list.setVisible(bool(eintraege))
         if not eintraege:
             self.transition_list.set_items([])
@@ -2750,6 +2933,38 @@ class MixTipsPanel(QWidget):
         self.select_transition(previous)
         self._show_transition(self.transition_list.current_index())
         self.container_layout.addStretch()
+
+    def _format_card_summary(self, card_index, rec, fit_label, sichtbarer_score, ausfuehrbar):
+        status_text = fit_label if ausfuehrbar else "Kein Übergang: " + _pair_reason(self._card_pairs, card_index).splitlines()[0]
+        heard_note = heard_note_for_transition(rec, getattr(self, "_heard_notes", {}))
+        if ausfuehrbar:
+            hearing_tag = (
+                f"durch Hören bewertet (Note {heard_note}/5)"
+                if heard_note is not None
+                else "berechnet, nicht durch Hören bestätigt"
+            )
+            return (
+                f"{status_text} | Score {sichtbarer_score}/100 ({hearing_tag}) | "
+                f"BPM {rec.bpm_delta:+.1f} | Energie {rec.energy_delta:+d}"
+            )
+        return f"{status_text} | BPM {rec.bpm_delta:+.1f} | Energie {rec.energy_delta:+d}"
+
+    def refresh_hearing_notices(self):
+        self._heard_notes = load_heard_transition_notes()
+        active_recs = getattr(self, "_active_transition_recs", None)
+        if active_recs is None:
+            active_recs = tuple(recommendations_by_index(self.transition_recommendations).values())
+        planned_count, rated_count = count_heard_transitions(
+            active_recs, self._heard_notes
+        )
+        self.transition_list.set_subtitle(score_hearing_notice(planned_count, rated_count))
+        for card_index, (label, rec, fit_label, score, ausfuehrbar) in list(
+            getattr(self, "_summary_labels", {}).items()
+        ):
+            try:
+                label.setText(self._format_card_summary(card_index, rec, fit_label, score, ausfuehrbar))
+            except RuntimeError:
+                self._summary_labels.pop(card_index, None)
 
     def _ensure_card(self, card_index):
         """Teure Detailansicht erst bei Auswahl oder Vorschau aufbauen."""
@@ -2812,21 +3027,31 @@ class MixTipsPanel(QWidget):
             ):
                 from_color = GENRE_COLORS.get(from_genre, GENRE_DEFAULT)[0]
                 to_color = GENRE_COLORS.get(to_genre, GENRE_DEFAULT)[0]
+                from_contra = self._genre_contradictions.get(id(rec.from_track))
+                to_contra = self._genre_contradictions.get(id(rec.to_track))
+                from_genre_text, from_tip = format_genre_display(from_genre, rec.from_track, from_contra)
+                to_genre_text, to_tip = format_genre_display(to_genre, rec.to_track, to_contra)
                 genre_label = QLabel(
                     f'<span style="color: {from_color}; font-weight: bold;">'
-                    f"{html_mod.escape(str(from_genre))}</span>"
+                    f"{html_mod.escape(str(from_genre_text))}</span>"
                     f" -> "
                     f'<span style="color: {to_color}; font-weight: bold;">'
-                    f"{html_mod.escape(str(to_genre))}</span>"
+                    f"{html_mod.escape(str(to_genre_text))}</span>"
                 )
+                tips = [tip for tip, c in ((from_tip, from_contra), (to_tip, to_contra)) if c and tip]
+                if tips:
+                    genre_label.setToolTip("\n".join(tips))
+                genre_label.setWordWrap(True)
                 genre_label.setStyleSheet("QLabel { font-size: 11px; }")
                 card_layout.addWidget(genre_label)
 
             # Risk-Summary
-            status_text = fit_label if ausfuehrbar else "Kein Übergang: " + _pair_reason(self._card_pairs, card_index).splitlines()[0]
-            summary = QLabel(
-                f"{status_text}" + (f" | Score {sichtbarer_score}/100 | " if ausfuehrbar else " | ") +
-                f"BPM {rec.bpm_delta:+.1f} | Energie {rec.energy_delta:+d}"
+            summary_text = self._format_card_summary(
+                card_index, rec, fit_label, sichtbarer_score, ausfuehrbar
+            )
+            summary = QLabel(summary_text)
+            self._summary_labels[card_index] = (
+                summary, rec, fit_label, sichtbarer_score, ausfuehrbar
             )
             summary.setWordWrap(True)
             summary.setStyleSheet(
@@ -4041,13 +4266,19 @@ class AnalyticsPanel(QWidget):
         meter_layout.setContentsMargins(0, 0, 0, 0)
         meter_layout.setVerticalSpacing(3)
         meter_layout.addWidget(QLabel("<b>Playlist-Qualität</b>"), 0, 0, 1, 3)
+        self.score_notice_label = QLabel("Übergangsnoten: berechnet, nicht durch Hören bestätigt.")
+        self.score_notice_label.setWordWrap(True)
+        self.score_notice_label.setStyleSheet(
+            f"QLabel {{ color: {COLORS['text_secondary']}; font-size: 11px; font-style: italic; }}"
+        )
+        meter_layout.addWidget(self.score_notice_label, 1, 0, 1, 3)
         self._meter_values = {}
         for row, (key, label) in enumerate((
             ("overall_score", "Gesamtqualität"),
             ("harmonic_flow", "Harmonischer Fluss"),
             ("energy_consistency", "Energiekonsistenz"),
             ("bpm_smoothness", "BPM-Stetigkeit"),
-        ), 1):
+        ), 2):
             bar = QProgressBar()
             bar.setRange(0, 1000)
             bar.setTextVisible(False)
@@ -4079,6 +4310,13 @@ class AnalyticsPanel(QWidget):
             facts.addWidget(value, row, 1)
             self._facts[key] = value
         summary_layout.addLayout(facts)
+        self.search_summary_label = QLabel("")
+        self.search_summary_label.setWordWrap(True)
+        self.search_summary_label.setStyleSheet(
+            f"QLabel {{ color: {COLORS['text_primary']}; font-size: 11px; padding: 2px 0; }}"
+        )
+        self.search_summary_label.hide()
+        summary_layout.addWidget(self.search_summary_label)
         summary_layout.addWidget(QLabel("<b>Hinweise</b>"))
         self._advice = []
         for _ in range(4):
@@ -4176,6 +4414,7 @@ class AnalyticsPanel(QWidget):
     def set_analytics(
         self, quality_metrics, playlist=None, bpm_tolerance=6.0,
         transition_recommendations=None, scoring_context=None,
+        generation_result=None,
     ):
         """Zeigt die publizierten Qualitätsmetriken und Tonartwechsel."""
         self.wheel.set_playlist(
@@ -4188,7 +4427,27 @@ class AnalyticsPanel(QWidget):
             context.get("allow_experimental", True),
         )
         self._quality_metrics = quality_metrics
+        recs_by_idx = recommendations_by_index(transition_recommendations)
+        if playlist:
+            self._transition_recommendations = tuple(
+                recs_by_idx[i]
+                for i in range(max(0, len(playlist) - 1))
+                if i in recs_by_idx
+            )
+        else:
+            self._transition_recommendations = tuple(recs_by_idx.values())
+        self.refresh_hearing_notice()
+        search_summary = format_search_summary(generation_result)
+        self.search_summary_label.setText(search_summary)
+        self.search_summary_label.setVisible(bool(search_summary))
         self.refresh_theme()
+
+    def refresh_hearing_notice(self):
+        heard_notes = load_heard_transition_notes()
+        planned_count, rated_count = count_heard_transitions(
+            getattr(self, "_transition_recommendations", ()), heard_notes
+        )
+        self.score_notice_label.setText(score_hearing_notice(planned_count, rated_count))
 
     def refresh_theme(self):
         self.hearing_box.setStyleSheet(f"""
@@ -5580,6 +5839,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 finally:
                     if os.path.exists(temp):
                         os.unlink(temp)
+            self._refresh_hearing_notices()
 
         dialog = None
         try:
@@ -5614,6 +5874,11 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 dialog.deleteLater()
             self._hearing_native_active = False
             self._update_hearing_buttons()
+
+    def _refresh_hearing_notices(self):
+        self.playlist_panel.refresh_hearing_notice()
+        self.mix_tips_panel.refresh_hearing_notices()
+        self.analytics_panel.refresh_hearing_notice()
 
     def _show_hearing_rating(self, session, folder, read_only=False, analysis_origin="unknown"):
         if self._close_pending or self._hearing_native_active or (self._hearing_process is not None and self._hearing_process.state() != QProcess.ProcessState.NotRunning):
@@ -7306,7 +7571,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 source_worker.scan_count - len(playlist), len(self._analysis_issues) - unreadable
             ))
             ready = source_worker.scan_count - missing
-            message = (f"Bibliothek: {ready}/{source_worker.scan_count} Titel bereit; "
+            self.library_panel.show_analyzed_genres(playlist)
+            usability = summarize_track_usability(playlist)
+            message = (f"Bibliothek: {ready}/{source_worker.scan_count} Titel bereit "
+                       f"({usability.usable} nutzbar, {usability.blocked} gesperrt); "
                        f"{source_worker.cache_hits} aus Cache, "
                        f"{source_worker.new_analyses} neu, {missing} fehlend.")
             if unreadable:
@@ -8210,8 +8478,18 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             )
             return
 
-        transitions_info = "Übergangsanalyse:\n\n"
         recommendations = recommendations_by_index(self.playlist_panel.transition_recommendations)
+        heard_notes = load_heard_transition_notes()
+        active_recs = tuple(
+            recommendations[i]
+            for i in range(len(self.playlist) - 1)
+            if i in recommendations
+        )
+        planned_count, rated_count = count_heard_transitions(active_recs, heard_notes)
+        transitions_info = (
+            "Übergangsanalyse:\n"
+            f"{score_hearing_notice(planned_count, rated_count)}\n\n"
+        )
         for i in range(len(self.playlist) - 1):
             current = self.playlist[i]
             next_track = self.playlist[i + 1]

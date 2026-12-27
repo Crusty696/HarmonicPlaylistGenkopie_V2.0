@@ -158,6 +158,11 @@ def _calculate_timeline_entries(
     return entries, total
 
 
+def peak_distance(start, total, target):
+    """Abstand des hörbaren Titelstarts zum Ziel als Anteil der Set-Spielzeit."""
+    return abs(start / total - target) if total > 0 else 1.
+
+
 def _identify_peak_track(
     entries: list[SetTimelineEntry], total_seconds: float, peak_position_pct: float
 ) -> int:
@@ -165,20 +170,12 @@ def _identify_peak_track(
     if not entries:
         return 0
 
-    peak_time = total_seconds * peak_position_pct
-    best_peak_idx = 0
-    best_peak_score = -1.0
-
-    for i, entry in enumerate(entries):
-        mid = (entry.start_time + entry.end_time) / 2.0
-        # Score: Energie * (1 - Abstand zum Peak-Zeitpunkt)
-        time_factor = 1.0 - min(abs(mid - peak_time) / max(total_seconds, 1.0), 1.0)
-        energy_factor = entry.track.energy / 100.0
-        score = energy_factor * 0.6 + time_factor * 0.4
-        if score > best_peak_score:
-            best_peak_score = score
-            best_peak_idx = i
-
+    # Die App zeigt den hörbaren Start des energiereichsten Titels.
+    # Nur bei gleicher Energie entscheidet die Nähe zum gewünschten Zeitpunkt.
+    best_peak_idx = max(range(len(entries)), key=lambda i: (
+        entries[i].track.energy,
+        -peak_distance(entries[i].start_time, total_seconds, peak_position_pct),
+    ))
     entries[best_peak_idx].is_peak = True
     return best_peak_idx
 

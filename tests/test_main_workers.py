@@ -3408,6 +3408,8 @@ def _rec_mit_kandidaten(index=0):
 
 
 def _panel_generation_result(rec, metrics, occurrence_ids=(("run", 0), ("run", 1))):
+  from hpg_core.playlist_results import GraphStats, PathStats, PlaylistGenerationResult
+
   occurrences = tuple(
     SimpleNamespace(occurrence_id=occurrence_id, track=track)
     for occurrence_id, track in zip(
@@ -3422,9 +3424,20 @@ def _panel_generation_result(rec, metrics, occurrence_ids=(("run", 0), ("run", 1
     recommendation=recommendation,
     metrics=metrics,
   )
-  return SimpleNamespace(
+  return PlaylistGenerationResult(
+    run_id="panel-test",
+    mode="Harmonic Flow",
+    tracks=(rec.from_track, rec.to_track),
     occurrences=occurrences,
     boundaries=(boundary,),
+    metrics=(),
+    recommendations=(rec,),
+    quality=(),
+    scoring_context=(),
+    candidate_choice_snapshot=(),
+    graph_stats=GraphStats(2, 2, 0, 1, 1, 0, 0, 0),
+    path_stats=PathStats(1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0.0),
+    bpm_tolerance=2.0,
   )
 
 
@@ -5369,6 +5382,9 @@ def test_worker_two_consecutive_15_track_generations_keep_eight_new(tmp_path):
   from tests.fixtures.track_factories import make_track
   tracks = [make_track(filePath=str(tmp_path / f"track-{i}.wav"), fileName=f"track-{i}.wav",
                        artist="A", title=f"Titel {i}", bpm=128.0) for i in range(23)]
+  # Unterschiedliche Ganztitel-Tonarten bei identischen lokalen Messfenstern.
+  for track in tracks[1::2]:
+    track.keyNote, track.camelotCode = "E", "9A"
   last_songs = tmp_path / "last.json"
   def generate():
     worker = main.PlaylistGenerationWorker(

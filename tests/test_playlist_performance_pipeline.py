@@ -14,28 +14,23 @@ def test_audio_worker_keeps_full_library_and_finalizes_only_once(monkeypatch, mo
     monkeypatch.setattr('pathlib.Path.is_file', lambda path: True)
     monkeypatch.setattr(pair_candidates, '_phrase_points_usable', lambda track: True)
     source = [Track(f'C:/library/{i}.wav', f'{i}.wav', bpm=126.) for i in range(80)]
-    selected = source[-25:]
     calls = []
 
     def select(library, count, history, **kwargs):
-        assert len(library) == 80 and count == 25
-        return library[-count:], SimpleNamespace(selected=count)
+        pytest.fail("Eine vorab festgelegte Teilmenge schließt bessere Listen aus")
 
     def generate(tracks, **kwargs):
-        assert kwargs['_order_only'] is True
-        assert [t.filePath for t in tracks] == [t.filePath for t in selected]
-        assert kwargs['mode'] == mode
-        kwargs['order_progress'](tracks)
-        calls.append('order')
-        return tuple(tracks)
+        pytest.fail("Keine zweite Sortierung vor der Suche")
 
     expected = SimpleNamespace(tracks=())
 
     def verify(library, count, *args, **kwargs):
         assert len(library) == 80 and count == 25
         assert kwargs['mode'] == mode and kwargs['render_audio'] is True
-        assert len(kwargs['preferred']) == 25
+        assert set(kwargs['preferred']) == set(library)
         assert library[-1].filePath == source[-1].filePath
+        for size, track in enumerate(library[:count], 1):
+            args[-1](size, track)
         calls.append('finalize')
         return expected
 
@@ -51,7 +46,7 @@ def test_audio_worker_keeps_full_library_and_finalizes_only_once(monkeypatch, mo
     worker.selection_progress.connect(lambda size, track: events.append(size))
     worker.run()
     assert not errors and results == [expected]
-    assert calls == ['order', 'finalize'] and 25 in events
+    assert calls == ['finalize'] and 25 in events
 
 
 @pytest.mark.parametrize('mode', tuple(playlist.STRATEGIES))

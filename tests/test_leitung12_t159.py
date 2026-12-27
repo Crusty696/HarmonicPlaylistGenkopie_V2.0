@@ -33,16 +33,29 @@ def sichtbar(window, tmp_path):
     return alt
 
 
-def _sichtbar(window, result):
+def _gleiches_set(aktuell, erwartet, identisch=True):
+    if identisch:
+        return aktuell is erwartet
+    return (
+        aktuell is not None
+        and aktuell.run_id == erwartet.run_id
+        and aktuell.tracks == erwartet.tracks
+        and aktuell.occurrences == erwartet.occurrences
+        and aktuell.boundaries == erwartet.boundaries
+        and aktuell.recommendations == erwartet.recommendations
+    )
+
+
+def _sichtbar(window, result, identisch=True):
     panel = window.playlist_panel
-    assert window.current_generation_result is result
+    assert _gleiches_set(window.current_generation_result, result, identisch=identisch)
     assert panel._table_stack.currentWidget() is panel.table
     assert [panel.table.item(i, 1).text() for i in range(panel.table.rowCount())] == [
         track.title for track in result.tracks
     ]
 
 
-def _abschluss(window, state, result, fehler):
+def _abschluss(window, state, result, fehler, identisch=True):
     panel = window.playlist_panel
     checks = {
         f"Zustand {window.run_state.value} statt {state.value}": window.run_state == state,
@@ -51,13 +64,13 @@ def _abschluss(window, state, result, fehler):
         "Prüfworker gehalten": window._verified_edit_worker is None,
         "Lauf aktiv": not window._run_is_active(),
         "Erzeugen gesperrt": window.toolbar.generate_btn.isEnabled(),
-        "anderes Set": window.current_generation_result is result,
+        "anderes Set": _gleiches_set(window.current_generation_result, result, identisch=identisch),
         "Set-Tabelle verdeckt": panel._table_stack.currentWidget() is panel.table,
         "Startfehler entweicht": fehler is None,
     }
     probleme = [grund for grund, ok in checks.items() if not ok]
     assert not probleme, ", ".join(probleme)
-    _sichtbar(window, result)
+    _sichtbar(window, result, identisch=identisch)
 
 
 def _aufruf(start, action):
@@ -112,6 +125,6 @@ def test_ki_fehler_fuehrt_einmal_zur_teilweisen_playlist(
     fehler = _aufruf(start, lambda: _deliver_current_analysis(window, list(neu.tracks)))
     window._cleanup_analysis_worker(window.worker)
     _wait_playlist_worker(qtbot, window)
-    _abschluss(window, main.RunState.PARTIAL, neu, fehler)
+    _abschluss(window, main.RunState.PARTIAL, neu, fehler, identisch=False)
     generate.assert_called_once()
     assert "KI-Anreicherung unvollstaendig" in window.status_bar.status_label.text()
