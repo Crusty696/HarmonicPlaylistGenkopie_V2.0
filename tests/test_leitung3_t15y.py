@@ -25,6 +25,7 @@ def _open_rating(folder, label, patch, app_folder=None):
     window = SimpleNamespace(_close_pending=False, _hearing_native_active=False,
                              _hearing_worker=None, _hearing_process=None,
                              playlist_panel=SimpleNamespace(scoring_context={}),
+                             mix_tips_panel=SimpleNamespace(_ram_preview_cache={}),
                              _update_hearing_buttons=Mock(),
                              _refresh_hearing_notices=Mock())
     main.MainWindow._rate_transition_preview(window, transition, (None, b"test"))

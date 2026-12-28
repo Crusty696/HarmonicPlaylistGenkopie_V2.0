@@ -2720,34 +2720,30 @@ def _edge_pair(edge):
     return edge.from_occurrence_id, edge.to_occurrence_id
 
 
+def _note_preview(records, result, selected, signature):
+    """Merkt, welche Mixpunkte eine Vorschau bestanden haben und welche nicht."""
+    from hpg_core.playlist import _candidate_timing
+    from hpg_core.render_selection import add_rejections
+    edge, failed = result.boundaries[selected.boundary_index], getattr(selected, "failed_timings", None) or {}
+    active = _candidate_timing(edge.selected) if edge.selected is not None else None
+    add_rejections(records, _edge_pair(edge), signature, failed, None if active in failed else active)
+
+
 def _publish_set_edit(window, result, *, preview=None):
     """Nur Änderungen desselben Sets übernehmen dessen belegte Ablehnungen."""
-    from hpg_core.render_selection import current_rejections, without_rejected_previews
+    from hpg_core.render_selection import current_rejections
 
     records = dict(getattr(window.mix_tips_panel, "_rejected_candidate_sources", {}))
     if preview is not None:
         selected, signature = preview
-        timings = getattr(selected, "failed_timings", ())
-        if timings:
-            from hpg_core.render_selection import RejectedVariants
-            pair = _edge_pair(result.boundaries[selected.boundary_index])
-            old = records.get(pair)
-            if old is None or old.sources != signature:
-                old = RejectedVariants(signature)
-            records[pair] = RejectedVariants(signature, old.manual, old.preview | timings)
+        _note_preview(records, result, selected, signature)
 
     current = current_rejections(result, records)
-    for index, record in current.items():
-        active = result.boundaries[index].selected
-        if active is not None and record.blocks(active):
-            raise ValueError("Der gewählte Mixpunkt wurde für diese Quellen bereits abgelehnt.")
-    if current:
-        result = without_rejected_previews(result, {i: r.preview for i, r in current.items()})
     window._publiziere_generation_result(result)
     if current:
-        window.mix_tips_panel._rejected_candidate_sources = {
+        window.mix_tips_panel.set_rejections({
             _edge_pair(result.boundaries[i]): record for i, record in current.items()
-        }
+        })
 
 
 class MixTipsPanel(QWidget):
@@ -2866,6 +2862,7 @@ class MixTipsPanel(QWidget):
         self._repair_buttons = {}
         self._kandidaten_tabellen = {}
         self._candidate_buttons = {}
+        self._candidate_warnings = {}
         self._active_candidate_keys = {}
         self._rejected_candidate_sources = {}
         self._detail_cards = {}
@@ -3205,8 +3202,15 @@ class MixTipsPanel(QWidget):
                 candidate_header = QVBoxLayout()
                 candidate_header.addWidget(QLabel("<b>Kandidaten</b>"))
                 candidate_header.addWidget(choose, alignment=Qt.AlignmentFlag.AlignLeft)
+                warning = QLabel()
+                warning.setWordWrap(True)
+                warning.resize(0, 0)  # Verborgen bekommt es vom Layout keine Größe.
+                warning.setStyleSheet(f"QLabel {{ color: {COLORS['accent_danger']}; font-weight: 600; }}")
+                self._candidate_warnings[card_index] = warning
+                candidate_header.addWidget(warning)
                 card_layout.addLayout(candidate_header)
                 card_layout.addWidget(table)
+                self._mark_rejections(card_index)
 
             # Karten-Layout merken fuer spaeteres Einhaengen des PreviewWidgets
             self._card_layouts[card_index] = card_layout
@@ -3338,19 +3342,47 @@ class MixTipsPanel(QWidget):
         from hpg_core.render_selection import current_rejections
         base = self._generation_result
         current = current_rejections(base, self._rejected_candidate_sources)
-        return {_edge_pair(base.boundaries[i]): record.manual | record.preview
-                for i, record in current.items()}
+        return {_edge_pair(base.boundaries[i]): record.timings for i, record in current.items()}
 
-    def _candidate_rejected(self, index, key):
-        if not self._rejected_candidate_sources or key is None:
-            return False
+    def failed_checks(self, index):
+        """Kandidatenschlüssel mit nicht bestandener Audioprüfung und dem Grund dafür."""
+        if self._generation_result is None or not self._rejected_candidate_sources:
+            return {}
+        from hpg_core.playlist import _candidate_timing
         edge = self._generation_result.boundaries[index]
         record = self._rejected_candidate_sources.get(_edge_pair(edge))
-        if record is None:
-            return False
-        key = MainWindow._tuple_key(key)
-        return any(c.key == key and record.blocks(c) for c in edge.snapshots) and (
-            record.sources == self._preview_source_signature(index))
+        if record is None or record.sources != self._preview_source_signature(index):
+            return {}
+        return {c.key: record.timings[_candidate_timing(c)] for c in edge.snapshots if record.blocks(c)}
+
+    def active_failure(self, index):
+        """Grund, falls der aktive Mixpunkt die Audioprüfung nicht bestanden hat, sonst None."""
+        failed = self.failed_checks(index)
+        active = self._generation_result.boundaries[index].selected if failed else None
+        return failed.get(active.key) if active is not None else None
+
+    def set_rejections(self, records):
+        self._rejected_candidate_sources = records
+        for index in self._kandidaten_tabellen:
+            self._mark_rejections(index)
+
+    def _mark_rejections(self, index):
+        """Kennzeichnet nicht bestandene Kandidaten. Wählbar bleiben sie."""
+        from hpg_core.render_selection import plain_reason
+        failed, table = self.failed_checks(index), self._kandidaten_tabellen[index]
+        for row in range(table.rowCount()):
+            item = table.item(row, 0)
+            reason = failed.get(MainWindow._tuple_key(item.data(Qt.ItemDataRole.UserRole)))
+            item.setText(item.text().removesuffix(" ⚠") + (" ⚠" if reason else ""))
+            usual = Qt.ItemDataRole.UserRole + 1
+            if item.data(usual) is None:
+                item.setData(usual, item.toolTip())
+            item.setToolTip(f"{plain_reason(reason)}. Technisch: {reason}" if reason else item.data(usual))
+        table.resizeColumnToContents(0)
+        reason = self.active_failure(index)
+        label = self._candidate_warnings[index]
+        label.setText(f"⚠ Achtung: {plain_reason(reason)}. Bitte selbst anhören." if reason else "")
+        label.setVisible(bool(reason))
 
     def _on_kandidat_gewaehlt(self, card_index, table):
         key = self._marked_candidate(table)
@@ -3358,7 +3390,6 @@ class MixTipsPanel(QWidget):
             self._candidate_choices_enabled
             and key is not None
             and key != self._active_candidate_keys.get(card_index)
-            and not self._candidate_rejected(card_index, key)
         )
 
     def _confirm_candidate(self, card_index):
@@ -5740,6 +5771,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             render_spec = asdict(TransitionClipSpec.from_plan(
                 transition.plan, from_track, to_track
             ))
+            # Eine Wahl trotz nicht bestandener Prüfung wurde ohne strenge Prüfung gerendert.
+            played = self.mix_tips_panel._ram_preview_cache.get(int(pair_index))
+            if played is not None and not played[3].strict_beat_sync:
+                render_spec["strict_beat_sync"] = False
         except (AttributeError, TypeError, ValueError) as exc:
             QMessageBox.warning(self, "Übergang bewerten", f"Renderplan nicht rekonstruierbar: {exc}")
             return
@@ -7782,7 +7817,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             if expected_signature is None or panel._preview_source_signature(index) != expected_signature:
                 raise ValueError("Trackquelle hat sich nach dem Rendern geändert; bitte erneut rendern.")
             if selected.playlist is not base:
-                from dataclasses import asdict
+                from dataclasses import replace
                 old_cache = dict(panel._ram_preview_cache)
                 old_sources = dict(panel._ram_preview_sources)
                 _publish_set_edit(self, selected.playlist, preview=(selected, expected_signature))
@@ -7799,12 +7834,19 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                     spec = TransitionClipSpec.from_plan(
                         recommendation.plan, recommendation.from_track, recommendation.to_track)
                     signature = panel._preview_source_signature(old_index)
-                    if (asdict(spec) == asdict(cached[3]) and signature is not None
+                    # Eine gewarnte Wahl wurde ohne strenge Prüfung gerendert, der Mixpunkt ist derselbe.
+                    spec = replace(spec, strict_beat_sync=cached[3].strict_beat_sync)
+                    if (spec == cached[3] and signature is not None
                             and old_sources.get(old_index) == signature):
                         panel._ram_preview_cache[old_index] = cached
                         panel._ram_preview_sources[old_index] = signature
                 if panel._preview_source_signature(index) != expected_signature:
                     raise ValueError("Trackquelle hat sich nach dem Rendern geändert; bitte erneut rendern.")
+            else:
+                records = dict(panel._rejected_candidate_sources)
+                _note_preview(records, base, selected, expected_signature)
+                if records != panel._rejected_candidate_sources:
+                    panel.set_rejections(records)
             panel._show_ram_preview(
                 index, selected.audio, peaks, duration, selected.spec,
                 source_signature=expected_signature,
@@ -7888,9 +7930,11 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                     and not self._run_is_active()
                     and dialog.worker.proposal is not None):
                 try:
+                    warning = ""
                     if action == "positions" or dialog.worker.verify_audio:
                         from hpg_core.verified_playlist import _assert_current_observations
                         _assert_current_observations(dialog.worker.proposal, dialog.worker.proofs)
+                        warning = self._note_failed_checks(dialog.worker.proposal, dialog.worker.proofs)
                     _publish_set_edit(self, dialog.worker.proposal)
                     if not self._ranking_stale:
                         from hpg_core.saved_set import missing_source_paths
@@ -7913,7 +7957,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                             "Vollstaendige Harmonie-/Taktpruefung des Sets nicht nachgewiesen.")
                     else:
                         message = "Vorschlag uebernommen (Plan, Audio nicht geprueft)."
-                    self.status_bar.set_status(message + self._playlist_selection_warning)
+                    self.status_bar.set_status(message + warning + self._playlist_selection_warning)
         finally:
             if dialog.worker.isRunning():
                 dialog.worker.requestInterruption()
@@ -7967,42 +8011,50 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             self._finish_run(previous_state, "Audioprüfung verworfen. Das Set wurde zwischenzeitlich geändert.")
             return
         if worker.result is None:
-            rejected = getattr(worker, "rejected_sources", None)
-            if rejected is not None and worker.selection is not None:
-                index, candidate = worker.selection
-                from hpg_core.playlist import _candidate_timing
-                from hpg_core.render_selection import RejectedVariants
-                panel = self.mix_tips_panel
-                if panel._preview_source_signature(index) == rejected:
-                    pair = _edge_pair(worker.base.boundaries[index])
-                    old = panel._rejected_candidate_sources.get(pair)
-                    if old is None or old.sources != rejected:
-                        old = RejectedVariants(rejected)
-                    panel._rejected_candidate_sources[pair] = RejectedVariants(
-                        rejected, old.manual | {_candidate_timing(candidate)}, old.preview)
+            get_error_reporter().log_error("verified_playlist_edit", worker.error, {})
             self._finish_run(previous_state, f"Audioprüfung fehlgeschlagen: {worker.error}")
             return
         try:
             self._check_delivered_audio(worker.result, worker)
+            warning = self._note_failed_checks(worker.result, getattr(worker, "audio_diagnostics", None) or ())
             status = commit(worker.result)
         except Exception as error:
             get_error_reporter().log_error("verified_playlist_edit", str(error), {})
             self._finish_run(previous_state, f"Übernahme fehlgeschlagen: {error}")
             return
         evidence = getattr(worker, "audio_evidence", None) or {}
-        # Die Übernahme kann abgelehnte Vorschauangebote aus einer Kopie entfernen.
         published = self.current_generation_result
         committed = published is not None and published is not worker.base
         if committed and self._export_blocked and not self._ranking_stale:
             from hpg_core.saved_set import missing_source_paths
             self._set_export_enabled(not missing_source_paths(published))
         # Eine abgelehnte Wahl ändert das Set nicht und meldet nur den Grund.
-        if committed and not evidence.get("fully_confirmed"):
+        if committed and warning:
+            self._finish_run(RunState.PARTIAL, status + warning)
+        elif committed and not evidence.get("fully_confirmed"):
             status += (" | Nur technische Audiogates bestaetigt; "
                        "Harmonie/Takt/Phrasen nicht vollstaendig bestaetigt.")
             self._finish_run(RunState.PARTIAL, status)
         else:
             self._finish_run(previous_state, status)
+
+    def _note_failed_checks(self, result, observations):
+        """Merkt trotz Audioprüfung übernommene Mixpunkte für die Anzeige und nennt sie."""
+        from hpg_core.playlist import _candidate_timing
+        from hpg_core.render_selection import add_rejections, plain_reason
+        notes, records = [], dict(self.mix_tips_panel._rejected_candidate_sources)
+        for edge, evidence in zip(result.boundaries, observations):
+            if not evidence:
+                continue  # Dieser Übergang wurde nicht neu geprüft.
+            reason, timing = evidence.get("rejection"), _candidate_timing(edge.selected)
+            if reason is not None:
+                notes.append(f"Übergang {edge.index + 1}→{edge.index + 2}: {plain_reason(reason)}")
+            sources = evidence.get("source_state_before")
+            if sources and None not in sources:
+                add_rejections(records, _edge_pair(edge), sources,
+                               {timing: reason} if reason is not None else {}, timing if reason is None else None)
+        self.mix_tips_panel.set_rejections(records)
+        return f" | ⚠ Achtung, {'; '.join(notes)}. Bitte selbst anhören." if notes else ""
 
     def _on_candidate_chosen(self, index: int, candidate_key) -> None:
         """Klick in der Kandidatentabelle: Wahl je Paar merken, Uebergaenge neu
@@ -8077,7 +8129,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             (item for item in boundary.snapshots if item.key == normalized_key),
             None,
         )
-        if kandidat is None or self.mix_tips_panel._candidate_rejected(index, normalized_key):
+        if kandidat is None:
             return
         occurrence_by_id = {
             occurrence.occurrence_id: occurrence
@@ -8240,7 +8292,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             if self._requires_audio_verification():
                 def commit(result):
                     _publish_set_edit(self, result)
-                    return "Playlist umsortiert. Audioprüfung bestanden."
+                    return "Playlist umsortiert und am Ton geprüft."
 
                 self._start_verified_playlist_edit(
                     altes_result, alter_zustand,

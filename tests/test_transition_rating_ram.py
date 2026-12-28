@@ -61,6 +61,7 @@ def test_main_passes_preview_bytes_to_rating_without_temporary_audio(monkeypatch
     window = SimpleNamespace(
         _close_pending=False, _hearing_native_active=False, _hearing_worker=None,
         _hearing_process=None, playlist_panel=SimpleNamespace(scoring_context={}),
+        mix_tips_panel=SimpleNamespace(_ram_preview_cache={}),
         _update_hearing_buttons=Mock(), _refresh_hearing_notices=Mock())
     audio = b"RAM-Vorschau"
 
@@ -130,7 +131,8 @@ def test_preview_rank_and_position(monkeypatch, tmp_path, ranks, active, expecte
     monkeypatch.setattr(hearing_panel, "HearingRatingDialog", dialog)
     window = SimpleNamespace(_close_pending=False, _hearing_native_active=False,
         _hearing_worker=None, _hearing_process=None,
-        playlist_panel=SimpleNamespace(scoring_context={}), _update_hearing_buttons=Mock(),
+        playlist_panel=SimpleNamespace(scoring_context={}),
+        mix_tips_panel=SimpleNamespace(_ram_preview_cache={}), _update_hearing_buttons=Mock(),
         _refresh_hearing_notices=Mock())
     main.MainWindow._rate_transition_preview(window, transition, (None, b"preview"))
     if expected is None:
@@ -204,7 +206,8 @@ def test_ram_rating_persists_metadata_reopens_and_rejects_changed_source(monkeyp
     monkeypatch.setattr(hearing_panel, "HearingRatingDialog", Dialog)
     window = SimpleNamespace(_close_pending=False, _hearing_native_active=False,
         _hearing_worker=None, _hearing_process=None,
-        playlist_panel=SimpleNamespace(scoring_context={}), _update_hearing_buttons=Mock(),
+        playlist_panel=SimpleNamespace(scoring_context={}),
+        mix_tips_panel=SimpleNamespace(_ram_preview_cache={}), _update_hearing_buttons=Mock(),
         _refresh_hearing_notices=Mock())
     preview = (None, audio) if pair_index is None else (None, audio, pair_index)
     main.MainWindow._rate_transition_preview(window, transition, preview)

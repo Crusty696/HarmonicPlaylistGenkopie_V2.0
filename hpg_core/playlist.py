@@ -3311,8 +3311,15 @@ def rebuild_result_for_order(
     blocked = {}
     ranked = None
     if rejected_timings:
-        blocked = {i: rejected_timings[pair] for i, pair in enumerate(zip(requested, requested[1:]))
-                   if pair in rejected_timings}
+        # Eine Wahl von Hand bleibt gültig, gesperrt wird nur für die Automatik.
+        own = {(e.from_occurrence_id, e.to_occurrence_id): _candidate_timing(e.selected)
+               for e in previous_result.boundaries
+               if e.selected is not None and _snapshot_flag(e.selected, "gespeicherte_wahl")}
+        if fixed_candidate is not None:
+            index, candidate = fixed_candidate
+            own[requested[index:index+2]] = _candidate_timing(candidate)
+        blocked = {i: set(rejected_timings[pair]) - {own.get(pair)}
+                   for i, pair in enumerate(zip(requested, requested[1:])) if pair in rejected_timings}
         if blocked and reserve_index is None:
             # Bisherige Kurzreserven auch jenseits der Kurzliste anbieten, ohne
             # sie bei veränderten Nachbarn als einzige Lösung festzuschreiben.
@@ -3322,21 +3329,36 @@ def rebuild_result_for_order(
             ranked = _rank_fixed_boundaries(
                 occurrences, previous_result.bpm_tolerance, previous_result.scoring_context_dict(),
                 selected_choices, cancel_check, preferred=retained)
-    return _build_generation_result(
-        run_id=previous_result.run_id,
-        mode=previous_result.mode,
-        occurrences=occurrences,
-        input_tracks=previous_result.graph_stats.input_tracks,
-        invalid_bpm_excluded=previous_result.graph_stats.invalid_bpm_excluded,
-        bpm_tolerance=previous_result.bpm_tolerance,
-        context=previous_result.scoring_context_dict(),
-        choice_snapshot=selected_choices,
-        cancel_check=cancel_check,
-        fixed_candidate=fixed_candidate,
-        preferred=preferred,
-        ranked_boundaries=ranked,
-        rejected_timings=blocked,
-    )
+    def build():
+        return _build_generation_result(
+            run_id=previous_result.run_id,
+            mode=previous_result.mode,
+            occurrences=occurrences,
+            input_tracks=previous_result.graph_stats.input_tracks,
+            invalid_bpm_excluded=previous_result.graph_stats.invalid_bpm_excluded,
+            bpm_tolerance=previous_result.bpm_tolerance,
+            context=previous_result.scoring_context_dict(),
+            choice_snapshot=selected_choices,
+            cancel_check=cancel_check,
+            fixed_candidate=fixed_candidate,
+            preferred=preferred,
+            ranked_boundaries=ranked,
+            rejected_timings=blocked,
+        )
+
+    result = build()
+    chosen = [i for i, pair in enumerate(zip(requested, requested[1:])) if pair in own] if blocked else []
+    if chosen:
+        # Lässt eine Wahl von Hand sonst eine Lücke, gelten nicht bestandene Mixpunkte
+        # wieder, die nächsten zuerst.
+        for i in sorted(blocked, key=lambda i: min(abs(i - j) for j in chosen)):
+            if result.path_stats.planned == len(result.boundaries):
+                break
+            del blocked[i]
+            wider = build()
+            if wider.path_stats.planned > result.path_stats.planned:
+                result = wider
+    return result
 
 
 def benchmark_algorithms(

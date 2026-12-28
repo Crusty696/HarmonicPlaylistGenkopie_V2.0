@@ -38,7 +38,7 @@ def _check_sources(sources):
             raise ValueError("Quelle hat sich geändert")
 
 
-def render_wav_bytes(spec, sources=(), *, capture_diagnostics=False, weighted_harmony_scope="off"):
+def render_wav_bytes(spec, sources=(), *, capture_diagnostics=False, weighted_harmony_scope="off", keep_cue=False):
     """Benutzt unverändert den gemeinsamen DSP-Renderer und bindet Quellen."""
     from hpg_core.transition_renderer import TransitionClipSpec, render_transition_clip
 
@@ -49,9 +49,9 @@ def render_wav_bytes(spec, sources=(), *, capture_diagnostics=False, weighted_ha
     with _NamedWavBuffer() as buffer:
         if capture_diagnostics:
             render_transition_clip(TransitionClipSpec(**spec), buffer, diagnostics=diagnostics,
-                                   weighted_harmony_scope=weighted_harmony_scope)
+                                   weighted_harmony_scope=weighted_harmony_scope, keep_cue=keep_cue)
         else:
-            render_transition_clip(TransitionClipSpec(**spec), buffer)
+            render_transition_clip(TransitionClipSpec(**spec), buffer, keep_cue=keep_cue)
         data = buffer.getvalue()
     if not data or len(data) > MAX_PLAYBACK_BYTES:
         raise ValueError("Audioausgabe leer oder über dem Playback-Limit")

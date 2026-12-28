@@ -122,3 +122,23 @@ def test_plan_is_found_again_when_only_its_label_differs(rendered, monkeypatch):
     monkeypatch.setattr(playlist_replacement, "_rank_fixed_boundaries", relabelled)
     changed, _proofs, _removed = replace_positions(base, {3}, tracks)
     assert [rec.plan for rec in changed.recommendations[:2]] == [rec.plan for rec in base.recommendations[:2]]
+
+
+def test_replacement_keeps_an_unchanged_transition_that_fails_the_audio_check(rendered, monkeypatch):
+    """Eine gewarnte Wahl anderswo in der Liste darf den Austausch nicht verhindern."""
+    tracks = _tracks("abcdefgh")
+    base = _generate(tracks, 4)
+    kept = base.tracks[0].filePath
+
+    def render(_render, _clip, _plan, first, _second):
+        if first.filePath == kept:
+            return False, {"rejection": "nicht messbar"}
+        return True, {"source_proof_status": "source_and_pcm_bound"}
+
+    monkeypatch.setattr(verified, "_render_with_evidence", render)
+    changed, proofs, _ = replace_positions(base, {3}, tracks)
+    assert _names(changed)[:3] == _names(base)[:3] and _names(changed)[3] != _names(base)[3]
+    assert changed.recommendations[0].plan == base.recommendations[0].plan
+    assert [proof.get("rejection") for proof in proofs] == ["nicht messbar", None, None]
+    with pytest.raises(ValueError, match="Das bisherige Set bleibt erhalten"):
+        replace_positions(base, {1}, tracks)

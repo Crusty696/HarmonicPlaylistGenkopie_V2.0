@@ -179,7 +179,7 @@ def test_verified_candidate_saves_only_after_render(qtbot, monkeypatch, tmp_path
     finally:
         release.set()
     qtbot.waitUntil(lambda: not window._run_is_active())
-    if outcome == "success":
+    if outcome in ("success", "error"):  # Auch ohne bestandene Prüfung gilt die Wahl.
         result = window.current_generation_result
         assert result is not original
         chosen = result.boundaries[0].selected
@@ -188,6 +188,7 @@ def test_verified_candidate_saves_only_after_render(qtbot, monkeypatch, tmp_path
             verified_playlist.TransitionClipSpec.from_plan(result.recommendations[0].plan, *result.tracks)
         ]
         persist.assert_called_once()
+        assert ("Übergang 1→2: nicht synchron" in window.status_bar.status_label.text()) is (outcome == "error")
     else:
         assert window.current_generation_result is replacement
         persist.assert_not_called()

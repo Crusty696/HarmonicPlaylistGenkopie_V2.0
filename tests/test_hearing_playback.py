@@ -11,7 +11,8 @@ import pytest
 def test_memory_render_returns_readable_wav_without_disk_output(monkeypatch, tmp_path):
     from hpg_core import hearing_playback as playback
 
-    def render(_spec, output):
+    def render(_spec, output, *, keep_cue):
+        assert keep_cue is False
         sf.write(output, np.zeros((8000, 2), dtype=np.float32), 8000, subtype="PCM_16")
         return output
 
@@ -262,3 +263,29 @@ def test_preflight_process_contract_rejects_failed_children_and_cleans_up(
     assert not process.alive
     assert ("terminate" in events) == (scenario in {"late", "cancel"})
     assert ("recv" in events) == (scenario in {"late", "error_exit"})
+
+
+@pytest.mark.parametrize("keep_cue", [False, True])
+def test_keep_cue_plays_b_from_the_planned_position(tmp_path, monkeypatch, keep_cue):
+    """Eine Wahl trotz nicht bestandener Prüfung darf den Einsatz nicht verschieben."""
+    from dataclasses import asdict
+    from hpg_core import transition_renderer as renderer
+    from hpg_core.hearing_playback import render_wav_bytes
+    sr = 8000
+    for name in ("a", "b"):
+        sf.write(tmp_path / f"{name}.wav", np.random.default_rng(1).uniform(-.3, .3, (sr * 20, 2)), sr)
+    lengths = []
+    real = renderer._align_beat_phase
+
+    def align(ref, seg, *args, lead_frames, **kwargs):
+        result = real(ref, seg, *args, lead_frames=lead_frames, **kwargs)
+        lengths.append(len(seg) - len(result) - lead_frames)
+        return result
+
+    monkeypatch.setattr(renderer, "_align_beat_phase", align)
+    # Das Raster von B liegt 0,2 s neben dem geplanten Einsatz.
+    spec = renderer.TransitionClipSpec(str(tmp_path / "a.wav"), str(tmp_path / "b.wav"), 8., 8., 4., target_sr=sr,
+                              pre_roll_sec=1., post_roll_sec=1., first_downbeat_b=.2,
+                              downbeat_reliable_a=True, downbeat_reliable_b=True)
+    assert render_wav_bytes(asdict(spec), keep_cue=keep_cue)
+    assert (lengths == [0]) is keep_cue

@@ -1,5 +1,4 @@
 """Ablehnungen gehören zum Set, auch wenn eine Nachbarreserve die Ansicht ersetzt."""
-from contextlib import contextmanager
 from copy import deepcopy
 from unittest.mock import Mock
 
@@ -7,9 +6,9 @@ import pytest
 from PyQt6.QtCore import Qt
 
 import main
-from hpg_core import candidate_choices, render_selection_worker, verified_playlist
-from hpg_core.playlist import _build_generation_result
-from hpg_core.render_selection import render_with_reserve
+from hpg_core import candidate_choices, render_selection_worker
+from hpg_core.playlist import _build_generation_result, _candidate_timing
+from hpg_core.render_selection import RejectedVariants, render_with_reserve
 from hpg_core.saved_set import save_result
 from hpg_core.transition_renderer import TransitionRejectedError
 from tests.test_collection_main_integration import window
@@ -44,15 +43,8 @@ def test_rejected_choice_scope_after_panel_change(window, qtbot, tmp_path, monke
         path = tmp_path / "abd.hpgset"
         save_result(path, other)
 
-    @contextmanager
-    def reject_choice(enabled, cancel_check):
-        def reject(spec, destination):
-            raise TransitionRejectedError("A/B abgelehnt")
-        yield reject
-
     save = Mock()
     monkeypatch.setattr(candidate_choices, "merke", save)
-    monkeypatch.setattr(verified_playlist, "_render_session", reject_choice)
     monkeypatch.setattr(render_selection_worker, "RenderSelectionWorker", Renderer)
     monkeypatch.setattr(main.QMessageBox, "warning", Mock())
     install = Mock()
@@ -72,12 +64,10 @@ def test_rejected_choice_scope_after_panel_change(window, qtbot, tmp_path, monke
         assert table.item(row, 0).isSelected()
         return panel._candidate_buttons[0]
 
+    original.set_rejections({main._edge_pair(base.boundaries[0]): RejectedVariants(
+        signature, {_candidate_timing(target): "A/B abgelehnt"})})
     button = mark_target(original)
-    assert button.isEnabled()
-    button.click()
-    qtbot.waitUntil(lambda: window._verified_edit_worker is None, timeout=10000)
-    assert window.current_generation_result is base
-    assert not mark_target(original).isEnabled(), window.status_bar.status_label.text()
+    assert button.isEnabled() and target.key in original.failed_checks(0)
 
     if other_set:
         window.open_saved_set(str(path))
@@ -107,4 +97,7 @@ def test_rejected_choice_scope_after_panel_change(window, qtbot, tmp_path, monke
     assert panel._preview_source_signature(0) == signature
     assert window.current_generation_result.boundaries[0].selected.key != target.key
     save.assert_not_called()
-    assert mark_target(panel).isEnabled() is other_set
+    assert mark_target(panel).isEnabled()
+    failed = {_candidate_timing(c) for c in window.current_generation_result.boundaries[0].snapshots
+              if c.key in panel.failed_checks(0)}
+    assert (_candidate_timing(target) in failed) is not other_set

@@ -111,9 +111,11 @@ class TransitionRepairDialog(QDialog):
             lines.extend(("", "Entfernte Titel", *removed))
         self.preview.setPlainText("\n".join(lines))
         if self.action == "positions":
+            failed = sum("rejection" in proof for proof in self.worker.proofs)
             self.message.setText(
                 f"{len(removed)} Titel ausgetauscht. Alle {len(self.worker.proofs)} Übergänge "
-                "technisch geprüft. Harmonie, Takt und Phrasen sind nicht vollständig bestätigt.")
+                "technisch geprüft" + (f", {failed} davon nicht bestanden" if failed else "") + ". "
+                "Harmonie, Takt und Phrasen sind nicht vollständig bestätigt.")
         else:
             self.message.setText("Vorgeschlagene Reihenfolge")
         self.apply_button.setEnabled(True)

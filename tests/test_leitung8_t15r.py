@@ -107,7 +107,8 @@ def test_qt_kurzreserve_mit_abweichenden_nachbarwahlen(window, qtbot, tmp_path, 
     flags = dict(active.flags)
     assert flags["gespeicherte_wahl_ungueltig"] and not flags["gespeicherte_wahl"]
     assert flags["gespeicherte_wahl_grund"] == invalid_field + "_abweichung"
-    assert all(c.overlap_sec not in attempts[:-1] for c in result.boundaries[1].snapshots)
+    failed = {c.overlap_sec for c in result.boundaries[1].snapshots if c.key in panel.failed_checks(1)}
+    assert failed == {c.overlap_sec for c in result.boundaries[1].snapshots} & set(attempts[:-1]) != set()
     assert panel._ram_preview_cache[1][0] == silence
     assert panel._ram_preview_cache[1][3].crossfade_sec == active.overlap_sec
     assert panel._preview_buttons[1].text() == "Vorschau geladen"

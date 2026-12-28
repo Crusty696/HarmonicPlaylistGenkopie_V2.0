@@ -39,7 +39,8 @@ def test_reserve_bewahrt_wahl_und_zaehler_auch_im_set(tmp_path, count, saved):
             section["end_bar"] = round(section["end_time"] * track.bpm / 240)
     base = make_set(*tracks)
     index = 0 if count == 2 else 1
-    choices = dict(_wahl(base, i) for i in range(count - 1)) if saved else {}
+    # Eine eigene Wahl an der gerenderten Kante bliebe bestehen. Hier geht es um die Automatik.
+    choices = dict(_wahl(base, i) for i in range(count - 1) if i != index) if saved else {}
     base = rebuild_result_for_order(base, [o.occurrence_id for o in base.occurrences], choices)
     assert base.path_stats.saved_honored == len(choices)
     render = Mock(side_effect=[TransitionLoudnessError("Pegel"), b"RAM"])
@@ -53,7 +54,7 @@ def test_reserve_bewahrt_wahl_und_zaehler_auch_im_set(tmp_path, count, saved):
     for current in (result, load_result(path)):
         assert current.candidate_choice_snapshot_dict() == choices
         assert current.graph_stats.saved_present == current.path_stats.saved_present == len(choices)
-        assert current.path_stats.saved_honored == len(choices) - int(saved)
+        assert current.path_stats.saved_honored == len(choices)
         assert current.graph_stats.candidate_snapshots == sum(len(e.snapshots) for e in current.boundaries)
         for i, edge in enumerate(current.boundaries):
             if i != index:
@@ -104,12 +105,15 @@ def test_kurzreserve_ausserhalb_der_liste_bewahrt_auditwerte(invalid):
     base = rebuild_result_for_order(base, [o.occurrence_id for o in base.occurrences], {key: choice})
     assert all(c.blend_bars != MIN_TRANSITION_BARS for c in base.boundaries[0].snapshots)
 
-    def short_only(spec, sources):
-        if spec["crossfade_sec"] > MIN_TRANSITION_BARS * 240 / a.bpm + 1e-6:
+    def short_only(spec, sources, keep_cue=False):
+        if not keep_cue and spec["crossfade_sec"] > MIN_TRANSITION_BARS * 240 / a.bpm + 1e-6:
             raise TransitionLoudnessError("Pegel")
         return b"RAM"
 
     result = render_with_reserve(base, 0, [], lambda: None, render=short_only).playlist
+    if not invalid:
+        assert result is base  # Die eigene Wahl gilt trotz Audioprüfung.
+        return
     edge = result.boundaries[0]
     assert edge.selected.blend_bars == MIN_TRANSITION_BARS
     assert result.candidate_choice_snapshot_dict() == {key: choice}

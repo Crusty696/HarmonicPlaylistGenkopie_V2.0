@@ -52,14 +52,6 @@ class _MissingAudioSource(TransitionSourceError):
     """Eine analysierte Quelldatei ist inzwischen nicht mehr verfügbar."""
 
 
-class RejectedSelection(ValueError):
-    """Die ausdrücklich gewählte Variante wurde bei unveränderten Quellen abgelehnt."""
-
-    def __init__(self, message, sources):
-        super().__init__(message)
-        self.sources = sources
-
-
 @contextmanager
 def _render_session(enabled, cancel_check, *, workers=None):
     """Nur vorrechnen. Der Aufrufer übernimmt Ergebnisse in seiner eigenen Reihenfolge."""
@@ -520,7 +512,7 @@ def _render_with_evidence(render_clip, clip, plan, first, second):
             after = measured_sources()
             if None not in before and before == after:
                 evidence["rejected_sources"] = before
-            evidence["rejection"] = str(error)
+            evidence.update(rejection=str(error), source_state_before=before, source_state_after=after)
             raise
         after = measured_sources()
         source_bound = all(a is not None and a==b for a,b in zip(before, after))
@@ -559,6 +551,8 @@ def _render_with_evidence(render_clip, clip, plan, first, second):
                 evidence[f"{name}_{side}"] = value
         return response
     ok = _renders_audibly(observe, clip, plan, first, second)
+    if not ok:
+        evidence.setdefault("rejection", "kein gültiges hörbares Audio")
     return ok, evidence
 
 
@@ -590,6 +584,7 @@ def audio_evidence_summary(records, expected):
             incomplete_candidate_scope += 1
     qualified = {"measured_compatible"}
     unconfirmed = sum(n for status,n in counts.items() if status not in qualified)
+    failed = any("rejection" in rec for rec in records or ())
     return dict(rendered_transitions=len(records or ()), expected_transitions=expected,
                 unknown_harmony_transitions=unknown_transitions, harmony_windows=dict(counts),
                 unconfirmed_harmony_windows=unconfirmed, unconfirmed_barphase_transitions=unconfirmed_barphase,
@@ -597,9 +592,10 @@ def audio_evidence_summary(records, expected):
                 unconfirmed_phraseorigin_transitions=unconfirmed_phrase_origin,
                 unconfirmed_source_proof_transitions=unconfirmed_source_proof,
                 candidate_scope_incomplete_transitions=incomplete_candidate_scope,
-                technically_confirmed=(expected > 0 and len(records or ())==expected
+                technically_confirmed=(expected > 0 and len(records or ())==expected and not failed
                                        and not unconfirmed_source_proof),
-                fully_confirmed=(expected > 0 and len(records or ())==expected and not unknown_transitions
+                fully_confirmed=(expected > 0 and len(records or ())==expected and not failed
+                                 and not unknown_transitions
                                  and not unconfirmed and not unconfirmed_barphase
                                  and not unconfirmed_period and not unconfirmed_phrase_origin
                                  and not unconfirmed_source_proof and not incomplete_candidate_scope))
@@ -611,6 +607,9 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
     Weiter benachbarte Titel behalten ihren Plan. Neue Nachbarn bekommen den
     ersten Plan, der in die Kette passt und die Audioprüfung besteht.
     ``selection`` ist eine Wahl von Hand (Kante, Kandidat) und gilt genau so.
+    Sie gilt auch, wenn sie die Audioprüfung nicht besteht. Lässt sie einem
+    Nachbarn keinen bestandenen Plan übrig, bekommt der seinen besten
+    nicht bestandenen. Der Grund steht als ``rejection`` im Nachweis.
     """
     ordered_ids = tuple(map(tuple, ordered_ids))
     by_id = {item.occurrence_id: item for item in base.occurrences}
@@ -645,13 +644,38 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
         lists[fixed] = [c for c in ranked[fixed] if c.blend_bars == selection[1].blend_bars
                         and _candidate_timing(c) == _candidate_timing(selection[1])][:1]
 
+    all_lists = [list(options) for options in lists]
+    unheard, tolerated = {}, set()
+
+    def chosen_by_hand(i, candidate):
+        return i == fixed or _is_saved_choice(candidate)
+
+    def beside_a_choice(j):
+        return selection is not None or any(
+            _is_saved_choice(plans.get(ordered_ids[k:k+2])) for k in (j-1, j+1) if k >= 0)
+
+    def tolerate(i):
+        """Lässt den nächsten nur am Ton gescheiterten Nachbarn einer Wahl von Hand trotzdem zu."""
+        near = min((j for j in unheard if j not in tolerated and beside_a_choice(j)),
+                   key=lambda j: abs(j-i), default=None)
+        if near is None:
+            return False
+        tolerated.add(near)
+        lists[near] = list(all_lists[near])
+        return True
+
+    for i, options in enumerate(lists):
+        # Schon früher nicht Bestandenes nur aus der Suche ausschließen, nicht aus dem Angebot.
+        excluded = (rejected_timings or {}).get(ordered_ids[i:i+2], ())
+        lists[i] = [c for c in options if chosen_by_hand(i, c) or _candidate_timing(c) not in excluded]
+        if len(lists[i]) < len(options):
+            unheard[i] = "hat die Audioprüfung nicht bestanden."
+            if not lists[i] and beside_a_choice(i):
+                tolerated.add(i)
+                lists[i] = list(options)
+
     def candidates(i):
-        # Nur aus der Suche ausschließen. Das Angebot behält seine Ränge.
         options = lists[i]
-        if rejected_timings:
-            excluded = rejected_timings.get(ordered_ids[i:i+2])
-            if excluded:
-                options = [c for c in options if _candidate_timing(c) not in excluded]
         if i in keep:
             return tuple(c for c in options if _candidate_timing(c) == _candidate_timing(keep[i]))[:1]
         return tuple(c for c in options
@@ -683,7 +707,7 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
         keep.pop(i, None)
         if i != fixed:
             lists[i] = [c for c in lists[i] if _candidate_timing(c) != _candidate_timing(chosen)]
-        if i == fixed or not lists[i]:
+        if (i == fixed or not lists[i]) and not (i in unheard and tolerate(i)):
             raise failure(i, reason)
 
     proofs = {}
@@ -706,7 +730,9 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
                         keep.pop(j, None)
                     continue
                 if rec.plan is None:
-                    raise failure(rec.index, rejected.get(rec.index, "passt nicht in die Übergangskette."))
+                    if tolerate(rec.index):
+                        continue
+                    raise failure(rec.index, rejected.get(rec.index) or unheard.get(rec.index, "passt nicht in die Übergangskette."))
                 reason = (f"liegt mit {rec.compatibility_score} % unter {MIN_PASSEND_PERCENT} %."
                           if rec.compatibility_score < MIN_PASSEND_PERCENT else "überschreitet das Quellfenster.")
                 discard(rec.index, proposed.boundaries[rec.index].selected, reason)
@@ -721,12 +747,14 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
                 except TransitionSourceError as error:
                     raise TransitionSourceError(_source_message(error, first, second)) from error
                 if not passed:
-                    detail = evidence.get("rejection", "kein gültiges hörbares Audio")
-                    reason = f"hat die Audioprüfung nicht bestanden ({detail})."
-                    if rec.index == fixed and evidence.get("rejected_sources"):
-                        raise RejectedSelection(str(failure(rec.index, reason)), evidence["rejected_sources"])
-                    discard(rec.index, edge.selected, reason)
-                    break
+                    detail = evidence["rejection"]
+                    if rec.index not in tolerated and not chosen_by_hand(rec.index, edge.selected):
+                        unheard[rec.index] = f"hat die Audioprüfung nicht bestanden ({detail})."
+                        discard(rec.index, edge.selected, unheard[rec.index])
+                        break
+                    logging.getLogger(__name__).info(
+                        "Trotz Audioprüfung übernommen: Übergang %d→%d, Mixpunkt %s, Grund %s",
+                        rec.index+1, rec.index+2, _candidate_timing(edge.selected), detail)
                 proofs[rec.index] = rec.plan, evidence
             else:
                 break
@@ -736,9 +764,9 @@ def change_verified_order(base, ordered_ids, choices, cancel_check=None, selecti
     observations = [proofs[i][1] for i in range(len(lists))]
     _assert_current_observations(result, observations)
     if fixed is not None:
-        lists[fixed] = ranked[fixed]
+        all_lists[fixed] = ranked[fixed]
     faults, unknown = key_stats(result.tracks, context)
-    return replace(offer_candidates(result, lists), key_violations=faults, unknown_keys=unknown), observations
+    return replace(offer_candidates(result, all_lists), key_violations=faults, unknown_keys=unknown), observations
 
 
 def propose_transition_repair(base, index, action, library, cancel_check=None, *, verify_audio=False,
@@ -1323,8 +1351,8 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 except TransitionSourceError as error:
                     source_failure(a, b, error)
                 observations.append(evidence)
-        offered = [[c for c in rank(a, b) if verified.get((a, b, c.key), True) is True]
-                   for a, b in zip(path, path[1:])]
+        # Auch nicht bestandene Vorschläge bleiben sichtbar und von Hand wählbar.
+        offered = [rank(a, b) for a, b in zip(path, path[1:])]
         return offer_candidates(final, offered), observations
 
     def best_edges(path, found, allowed, lookup=rank):

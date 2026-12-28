@@ -258,9 +258,11 @@ def _source_grid_b(bar_sec_b, relation, output_grid_sec):
 # ---------------------------------------------------------------------------
 
 def render_transition_clip(spec: TransitionClipSpec, output_path: str, *, diagnostics: dict | None = None,
-                           weighted_harmony_scope: str = "off") -> str:
+                           weighted_harmony_scope: str = "off", keep_cue: bool = False) -> str:
     """
     Rendert den Transition-Clip und speichert ihn als 16-bit PCM WAV.
+
+    ``keep_cue`` hält den geplanten Einsatz von B auch ohne strenge Prüfung.
 
     Lade-Strategie:
       Track A: start = mix_out_sec - pre_roll_sec,  dauer = pre_roll_sec + crossfade_sec
@@ -445,7 +447,7 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str, *, diagno
                 seg_a[pre_frames:], seg_b, spec.bpm_a, sr,
                 known_first_beat_a=known_a, known_first_beat_b=known_b,
                 lead_frames=b_lead_frames, bar_aligned=bar_aligned,
-                preserve_cue=spec.strict_beat_sync,
+                preserve_cue=spec.strict_beat_sync or keep_cue,
                 bar_grid_frames=(
                     int(round(output_grid_sec * sr)) if half_double else None
                 ),

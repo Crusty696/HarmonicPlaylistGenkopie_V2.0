@@ -1028,7 +1028,6 @@ class VerifiedPlaylistEditWorker(QThread):
         self.ordered_ids = ordered_ids
         self.choices = choices
         self.selection = selection
-        self.rejected_sources = None
         self.rejected_timings = rejected_timings
         self.result = None
         self.error = ""
@@ -1036,7 +1035,7 @@ class VerifiedPlaylistEditWorker(QThread):
         self.audio_diagnostics = []
 
     def run(self):
-        from .verified_playlist import RejectedSelection, audio_evidence_summary, change_verified_order
+        from .verified_playlist import audio_evidence_summary, change_verified_order
 
         try:
             proposal, observations = change_verified_order(
@@ -1046,9 +1045,6 @@ class VerifiedPlaylistEditWorker(QThread):
                 observations, max(0, len(proposal.tracks)-1))
             self.audio_diagnostics = observations
             self.result = proposal
-        except RejectedSelection as error:
-            self.rejected_sources = error.sources
-            self.error = str(error)
         except InterruptedError:
             return
         except Exception as error:

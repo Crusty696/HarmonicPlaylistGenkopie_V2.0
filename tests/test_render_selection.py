@@ -170,7 +170,8 @@ def test_stale_gui_result_is_not_published():
 
 def test_gui_publishes_plan_before_installing_audio():
     from main import MainWindow
-    base, updated = object(), object()
+    base, updated = object(), SimpleNamespace(boundaries=(
+        SimpleNamespace(from_occurrence_id=("lauf", 0), to_occurrence_id=("lauf", 1), selected=None),))
     events = []
     signature = ("source-a", "source-b")
     panel = SimpleNamespace(_ram_preview_cache={}, _ram_preview_sources={}, _preview_transitions={},

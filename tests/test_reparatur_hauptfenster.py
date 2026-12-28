@@ -535,6 +535,7 @@ def test_review_export_after_repair(win, tmp_path, monkeypatch, action, availabl
     dialog = Mock()
     dialog.exec.return_value = main.QDialog.DialogCode.Accepted
     dialog.worker.proposal = proposal
+    dialog.worker.proofs = []
     dialog.worker.removed = set()
     dialog.worker.isRunning.return_value = False
     monkeypatch.setattr("hpg_core.ui.transition_repair.TransitionRepairDialog", Mock(return_value=dialog))

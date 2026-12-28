@@ -196,8 +196,10 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
                         if side == 0:
                             return
                         break
+                    # Ein unveränderter Übergang bleibt, auch wenn er die Prüfung am Ton nicht besteht.
                     checked[edge_key] = ((rec.plan, proof) if passed and
-                                         proof.get("source_proof_status") == "source_and_pcm_bound" else None)
+                                         proof.get("source_proof_status") == "source_and_pcm_bound"
+                                         or pos-1 not in changed and "rejection" in proof else None)
                 if not checked[edge_key]:
                     if pos-1 not in changed:
                         raise ValueError(f"Bisheriger Übergang {pos} → {pos+1} nicht mehr sicher prüfbar.")
@@ -255,6 +257,5 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
     result = replace(result, key_violations=faults, unknown_keys=unknown)
     proofs = [entry[1] for entry in evidence]
     verified._assert_current_observations(result, proofs)
-    shown = [[c for c in rank(a, b)[0][0] if checked.get((a.ordinal, b.ordinal, c.key), True)]
-             for a, b in zip(result.occurrences, result.occurrences[1:])]
+    shown = [rank(a, b)[0][0] for a, b in zip(result.occurrences, result.occurrences[1:])]
     return verified.offer_candidates(result, shown), proofs, {old[i] for i in slots}

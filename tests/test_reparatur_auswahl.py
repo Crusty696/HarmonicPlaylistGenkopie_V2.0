@@ -73,13 +73,13 @@ def test_fixed_quota(rendered):
         playlist_replacement.replace_positions(base, {3}, tracks, previous=set(map(song_key, base.tracks[:3])))
 
 
-def test_rejected_plan_not_offered(monkeypatch):
+def test_rejected_plan_not_chosen_but_offered(monkeypatch):
     base = make_set(*titles(126, 126))
     seen = _render_only(monkeypatch, lambda spec: len(seen) > 1)
     result, _ = v.change_verified_order(base, [o.occurrence_id for o in base.occurrences], {})
-    rejected = seen[0]
-    assert (rejected.mix_out_sec, rejected.mix_in_sec, rejected.crossfade_sec) not in {
-        v._candidate_timing(c) for c in result.boundaries[0].snapshots}
+    rejected = seen[0].mix_out_sec, seen[0].mix_in_sec, seen[0].crossfade_sec
+    assert v._candidate_timing(result.boundaries[0].selected) != rejected
+    assert rejected in {v._candidate_timing(c) for c in result.boundaries[0].snapshots}
 
 
 def test_source_error(monkeypatch):
@@ -183,12 +183,15 @@ def test_long_replacement(monkeypatch, rendered):
     assert len(proofs) == n-1 and result.occurrences[-1].track in tracks[2:]
 
 
-def test_preview_does_not_offer_failed_plan():
+def test_preview_keeps_offering_the_failed_plan_and_reports_it():
     base = make_set(*titles(126, 126, 126))
     selection = render_selection.render_with_reserve(
         base, 0, [], lambda: None, render=Mock(side_effect=[TransitionLoudnessError("Pegel"), b"ok"]))
     rejected = v._candidate_timing(base.boundaries[0].selected)
-    assert rejected not in {v._candidate_timing(c) for c in selection.playlist.boundaries[0].snapshots}
+    edge = selection.playlist.boundaries[0]
+    assert v._candidate_timing(edge.selected) != rejected
+    assert rejected in {v._candidate_timing(c) for c in edge.snapshots}
+    assert selection.failed_timings == {rejected: "Pegel"}
 
 
 def test_repair_preserves_checked_offers(monkeypatch):
@@ -196,9 +199,9 @@ def test_repair_preserves_checked_offers(monkeypatch):
     base = make_set(*tracks)
     seen = _render_only(monkeypatch, lambda spec: len(seen) > 1)
     revised = v.propose_transition_repair(base, 0, "reorder", tracks, verify_audio=True)
-    rejected = seen[0]
-    assert (rejected.mix_out_sec, rejected.mix_in_sec, rejected.crossfade_sec) not in {
-        v._candidate_timing(c) for c in revised.boundaries[0].snapshots}
+    rejected = seen[0].mix_out_sec, seen[0].mix_in_sec, seen[0].crossfade_sec
+    assert v._candidate_timing(revised.boundaries[0].selected) != rejected
+    assert rejected in {v._candidate_timing(c) for c in revised.boundaries[0].snapshots}
 
 
 def test_insert_impossible_quota():

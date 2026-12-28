@@ -3,7 +3,7 @@
 Ein Erfolg liefert den gesamten neu aufgebauten Playlistzustand. Aufrufer
 duerfen nicht nur das Audio uebernehmen und alte Mixpunkte anzeigen.
 """
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from collections.abc import Mapping
 from collections import Counter
 import json
@@ -28,19 +28,42 @@ class RenderSelection:
     audio: bytes
     rejected: tuple[tuple[str, str], ...]
     diagnostic_summary: dict | None = None
-    failed_timings: frozenset = frozenset()
+    failed_timings: dict = field(default_factory=dict)  # Mixpunkt -> Grund
 
 
 @dataclass(frozen=True)
 class RejectedVariants:
-    """Nur im offenen Set, für genau zwei bekannte Quellzustände."""
+    """Nicht bestandene Mixpunkte im offenen Set, für genau zwei bekannte Quellzustände.
+
+    Die Automatik lässt sie aus. Von Hand bleiben sie wählbar.
+    """
     sources: tuple
-    manual: frozenset = frozenset()
-    preview: frozenset = frozenset()
+    timings: dict = field(default_factory=dict)  # Mixpunkt -> Grund
 
     def blocks(self, candidate):
-        timing = _candidate_timing(candidate)
-        return timing in self.manual or timing in self.preview
+        return _candidate_timing(candidate) in self.timings
+
+
+def add_rejections(records, pair, sources, timings, passed=None):
+    """Ergänzt Ablehnungen eines Paars, alte gelten nur bei gleichen Quellen weiter.
+
+    ``passed`` ist ein jetzt bestandener Mixpunkt. Er verliert seine Ablehnung.
+    """
+    old = records.pop(pair, None)
+    known = {**(old.timings if old is not None and old.sources == sources else {}), **timings}
+    known.pop(passed, None)
+    if known:
+        records[pair] = RejectedVariants(sources, known)
+
+
+def plain_reason(reason):
+    """Grund einer nicht bestandenen Audioprüfung in Alltagssprache."""
+    text = reason.lower()
+    if "kick" in text and "messbar" in text or "deck-a-fenster" in text:
+        return "Takt nicht bestätigt, kein klarer Bass-Schlag messbar"
+    if "6 ms" in text or "taktphase" in text:
+        return "Takt nicht bestätigt, die Bass-Schläge liegen nicht genau aufeinander"
+    return reason
 
 
 def current_rejections(result, records):
@@ -58,31 +81,6 @@ def current_rejections(result, records):
             if None not in sources and sources == record.sources:
                 current[edge.index] = record
     return current
-
-
-def without_rejected_previews(result, rejected):
-    """Bestehende Ränge und Wahl bewahren, nur abgelehnte Angebote entfernen."""
-    removed = 0
-    for index, timings in rejected.items():
-        edge = result.boundaries[index]
-        offered = tuple(c for c in edge.snapshots
-                        if c == edge.selected or _candidate_timing(c) not in timings)
-        if len(offered) == len(edge.snapshots):
-            continue
-        if not removed:
-            edges = list(result.boundaries)
-            recs = list(result.recommendations)
-        removed += len(edge.snapshots) - len(offered)
-        recs[index] = replace(recs[index], candidates=offered)
-        edges[index] = replace(edge, snapshots=offered, recommendation=recs[index])
-    if not removed:
-        return result
-    present = sum(bool(edge.snapshots) for edge in edges)
-    graph = replace(result.graph_stats, boundaries_with_candidates=present,
-                    boundaries_without_candidates=len(edges) - present,
-                    candidate_snapshots=sum(len(edge.snapshots) for edge in edges))
-    return replace(result, boundaries=tuple(edges), recommendations=tuple(recs),
-                   graph_stats=graph, path_stats=replace(result.path_stats, with_candidates=present))
 
 
 def summarize_preview_diagnostics(diagnostics):
@@ -237,10 +235,15 @@ def render_with_reserve(result, index, sources, checkpoint, *, render=render_wav
     tried, rejected = set(), []
     failed_windows = set()
     reasons = {}
-    failed_timings = set()
+    failed_timings = {}
     neighbors = {}
 
-    def attempt(candidate_result, *, pair_only=False):
+    def by_hand(i):
+        edge = result.boundaries[i] if 0 <= i < len(result.boundaries) else None
+        return edge is not None and edge.selected is not None and bool(
+            _snapshot_flag(edge.selected, "gespeicherte_wahl"))
+
+    def attempt(candidate_result, *, pair_only=False, accept=False):
         checkpoint()
         plan = candidate_result.recommendations[0 if pair_only else index].plan
         if plan is None:
@@ -263,14 +266,18 @@ def render_with_reserve(result, index, sources, checkpoint, *, render=render_wav
                 diagnostic_summary = summarize_preview_diagnostics(diagnostics)
             else:
                 audio = render(asdict(spec), sources)
+            failed_timings.pop((plan.mix_out_a, plan.mix_in_b, plan.overlap), None)
         except TransitionRejectedError as error:
             if window is not None and isinstance(error, ReferenceDeckABeatSyncError):
                 failed_windows.add(window)
             rejected.append((identity, str(error)))
             reasons.setdefault(type(error), str(error))
-            failed_timings.add((plan.mix_out_a, plan.mix_in_b, plan.overlap))
+            failed_timings[plan.mix_out_a, plan.mix_in_b, plan.overlap] = str(error)
             checkpoint()
-            return None
+            if not accept:
+                return None
+            spec = replace(spec, strict_beat_sync=False)
+            audio = render(asdict(spec), sources, keep_cue=True)
         checkpoint()
         if not isinstance(audio, bytes) or not 0 < len(audio) <= MAX_PLAYBACK_BYTES:
             raise ValueError('Ungueltige RAM-Ausgabe der Renderreserve')
@@ -287,12 +294,11 @@ def render_with_reserve(result, index, sources, checkpoint, *, render=render_wav
                 for i, old in enumerate(result.recommendations) if i != index
             ):
                 return None
-        if failed_timings:
-            candidate_result = without_rejected_previews(candidate_result, {index: failed_timings})
         return RenderSelection(candidate_result, index, spec, audio, tuple(rejected), diagnostic_summary,
-                               frozenset(failed_timings))
+                               dict(failed_timings))
 
-    selected = attempt(result)
+    # Eine Wahl von Hand gilt auch ohne bestandene Prüfung.
+    selected = attempt(result, accept=by_hand(index))
     if selected is not None:
         return selected
     candidates = rank_pair_candidates(a, b, bpm_tolerance=result.bpm_tolerance,
@@ -363,6 +369,15 @@ def render_with_reserve(result, index, sources, checkpoint, *, render=render_wav
             if selected is not None:
                 return selected
         candidates = deferred
+    active = result.boundaries[index].selected
+    warned = active is not None and index in blocked and blocked[index].blocks(active)
+    if warned or any(map(by_hand, range(len(result.boundaries)))):
+        # Mit Warnung übernommen oder an eine Wahl im Set gebunden: der bisherige Plan ist hörbar.
+        tried.clear()
+        failed_windows.clear()
+        selected = attempt(result, accept=True)
+        if selected is not None:
+            return selected
     error_type = next(iter(reasons)) if len(reasons) == 1 else TransitionRejectedError
     detail = " / ".join(dict.fromkeys(reasons.values())) or "Kein passender Plan in der Übergangskette"
     raise error_type(f"Kein Kandidat bestand die Audioprüfung in der begrenzten Reserve "

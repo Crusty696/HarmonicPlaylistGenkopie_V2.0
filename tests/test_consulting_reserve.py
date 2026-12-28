@@ -58,7 +58,7 @@ def test_preview_rejection_after_neighbor_choice(window, qtbot, tmp_path, monkey
     assert panel is not original and panel._preview_source_signature(1) == signature
     reserve = window.current_generation_result.boundaries[1]
     assert reserve.selected.blend_bars == 8
-    assert rejected not in {_timing(c) for c in reserve.snapshots}
+    assert [_timing(c) for c in reserve.snapshots if c.key in panel.failed_checks(1)] == [rejected]
 
     if changed:
         (tmp_path / "C.wav").write_bytes(b"changed synthetic source")
@@ -81,4 +81,7 @@ def test_preview_rejection_after_neighbor_choice(window, qtbot, tmp_path, monkey
     offered = {_timing(c) for c in snapshots}
     assert offered == {_timing(c) for c in after.recommendations[1].candidates}
     assert longer in offered
-    assert (rejected in offered) == changed, (rejected, offered)
+    # Sichtbar und wählbar bleibt er immer, gekennzeichnet nur bei gleichen Quellen.
+    assert rejected in offered
+    failed = [_timing(c) for c in snapshots if c.key in panel.failed_checks(1)]
+    assert failed == ([] if changed else [rejected])

@@ -66,9 +66,11 @@ def test_hearing_refresh_without_playlist_parses_typed_bpm(qtbot, monkeypatch, t
 
 
 def test_unchanged_render_keeps_panel_and_resumes_queue():
-    base = object()
+    edges = tuple(SimpleNamespace(from_occurrence_id=("lauf", i), to_occurrence_id=("lauf", i + 1), selected=None)
+                  for i in range(2))
+    base = SimpleNamespace(boundaries=edges)
     signature = ("source-a", "source-b")
-    panel = Mock()
+    panel = Mock(_rejected_candidate_sources={})
     panel._preview_source_signature.return_value = signature
     panel._ram_preview_cache = {}
     panel._ram_preview_sources = {}
