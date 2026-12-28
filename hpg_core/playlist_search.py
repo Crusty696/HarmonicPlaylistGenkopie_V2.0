@@ -1,9 +1,11 @@
 """Regeln und Vergleich ganzer Playlists. Keine Renderer- oder GUI-Abhängigkeit."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
+from hashlib import blake2b
 from heapq import nsmallest
 from statistics import fmean
 
@@ -297,6 +299,34 @@ def network_options(candidates, first, second):
                                bool(dict(c.flags).get("gespeicherte_wahl")))
         frontier.append((option, end))
     return tuple(option for option, _ in frontier)
+
+
+NETWORK_TRACKS_PER_POSITION = 10
+
+
+def network_focus(pool, sources, worlds, length):
+    """Dichte Tempogruppen zuerst verbinden. Weitere Titel kommen in jeder Runde dran."""
+    size = NETWORK_TRACKS_PER_POSITION * length
+    if len(sources) <= size:
+        return set(sources)
+    # Ein BPM breites Fenster um jeden Titel statt fester Rundungsgrenzen.
+    # Die exakte Tempoprüfung des einzelnen Paares bleibt davon unabhängig.
+    tempos = {}
+    for i in sources:
+        tempos.setdefault(worlds[i], []).append(pool[i].bpm)
+    for values in tempos.values():
+        values.sort()
+
+    def priority(i):
+        values, bpm = tempos[worlds[i]], pool[i].bpm
+        neighbours = bisect_right(values, bpm + .5) - bisect_left(values, bpm - .5)
+        # Gleichstände reproduzierbar streuen, unabhängig von der Reihenfolge
+        # im Bestand und von gemeinsamen Ordner- oder Dateinamenpräfixen.
+        identity = pool[i].track_id
+        spread = blake2b(identity.encode("utf-8", "surrogatepass"), digest_size=8).digest()
+        return -neighbours, spread, identity
+
+    return set(nsmallest(size, sources, key=priority))
 
 
 def beam_orders(graph, pool, seeds, length, codes, known, max_known, mode, settings,

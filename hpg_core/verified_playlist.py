@@ -4,12 +4,14 @@ from concurrent.futures import ProcessPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import lru_cache
+from heapq import nlargest, nsmallest
 from itertools import islice
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 import logging
+import os
 import time
 from types import SimpleNamespace
 
@@ -31,8 +33,9 @@ from .playlist_selection import (
     song_key, song_pool, transition_history_key,
 )
 from .playlist_search import (
-    SearchWinner, beam_orders, key_code, key_fault, key_issue, key_issues, key_stats, list_quality, minimum_run_faults,
-    network_options, replacements, strategy_fit, strategy_settings, target_cost,
+    NETWORK_TRACKS_PER_POSITION, SearchWinner, beam_orders, key_code, key_fault, key_issue, key_issues, key_stats,
+    list_quality, minimum_run_faults,
+    network_focus, network_options, replacements, strategy_fit, strategy_settings, target_cost,
 )
 from .theme import MIN_PASSEND_PERCENT
 from .transition_renderer import (
@@ -59,27 +62,123 @@ class RejectedSelection(ValueError):
 
 
 @contextmanager
-def _render_session(enabled, cancel_check):
+def _render_session(enabled, cancel_check, *, workers=None):
+    """Nur vorrechnen. Der Aufrufer übernimmt Ergebnisse in seiner eigenen Reihenfolge."""
     from .app_workers import TransitionRenderWorker, _render_clip_subprocess_wrapper
-    executor = ProcessPoolExecutor(max_workers=1) if enabled else None
+    from .transition_renderer import _source_state
+    capacity = max(1, (os.cpu_count() or 1) // 2) if workers is None else workers
+    width = min(4, max(1, capacity)) if enabled else 1
+    executor = ProcessPoolExecutor(max_workers=width) if enabled else None
+    pending = []
+    next_timeout = float("inf")
+    folder = None
+    stats = Counter()
+
+    def snapshot(spec):
+        return _source_state(spec.track_a_path), _source_state(spec.track_b_path)
+
+    def start(spec, destination, sources=None):
+        future = executor.submit(_render_clip_subprocess_wrapper, (spec, destination, True))
+        job = SimpleNamespace(spec=spec, destination=destination, sources=sources, future=future,
+                              expires=time.monotonic() + 60., finished=None)
+        future.add_done_callback(lambda _: setattr(job, "finished", time.monotonic()))
+        stats["started"] += 1
+        return job
+
+    def check_timeout(job):
+        if (job.finished if job.finished is not None else time.monotonic()) >= job.expires:
+            raise TimeoutError("Zeitlimit beim Rendern des Übergangs erreicht")
+
+    def poll():
+        nonlocal next_timeout
+        if not pending or (now := time.monotonic()) < next_timeout:
+            return
+        next_timeout = float("inf")
+        for job in pending:
+            if job.future.done():
+                continue
+            if job.expires <= now:
+                # Nur wartende Vorausaufträge zurückziehen. Das Zeitlimit
+                # prüft render() erst, wenn die Suche das Ergebnis anfordert.
+                job.future.cancel()
+            else:
+                next_timeout = min(next_timeout, job.expires)
+
+    def fill(current):
+        nonlocal folder, next_timeout
+        if width == 1:
+            return
+        room = width - 1 - sum(not j.future.done() for j in pending)
+        if room <= 0:
+            return
+        for spec in islice(render.upcoming, width - 1):
+            if spec == current.spec or any(j.spec == spec for j in pending):
+                continue
+            sources = snapshot(spec)
+            if None in sources:
+                continue  # Erst bei Anforderung über eine fehlende Quelle entscheiden.
+            if folder is None:
+                folder = TemporaryDirectory(prefix="ahead-", dir=Path(current.destination).parent)
+            # Fertige, noch nicht angeforderte WAVs nur kurz aufbewahren.
+            if len(pending) >= 2 * width:
+                old = next(j for j in pending if j.future.done())
+                pending.remove(old)
+                destination = old.destination
+            else:
+                destination = str(Path(folder.name) / (uuid4().hex + ".wav"))
+            pending.append(start(spec, destination, sources))
+            next_timeout = min(next_timeout, pending[-1].expires)
+            room -= 1
+            if not room:
+                break
 
     def render(spec, destination):
         for path in (spec.track_a_path, spec.track_b_path):
             if not Path(path).is_file():
                 raise _MissingAudioSource(f"Audioquelle fehlt: {path}")
-        future = executor.submit(_render_clip_subprocess_wrapper, (spec, destination, True))
-        expires = time.monotonic() + 60.
-        while not wait((future,), timeout=.1).done:
+        poll()
+        job = next((j for j in pending if j.spec == spec), None)
+        if job is None:
+            job = start(spec, destination)
+        else:
+            pending.remove(job)
+            for path, old, current in zip((spec.track_a_path, spec.track_b_path), job.sources, snapshot(spec)):
+                if old != current:
+                    raise TransitionSourceError(f"Audioquelle seit Vorausprüfung geändert: {path}")
+            stats["used"] += 1
+        stats["requested"] += 1
+        fill(job)
+        while not job.future.done():
             _check_cancel(cancel_check)
-            if time.monotonic() >= expires:
-                raise TimeoutError("Zeitlimit beim Rendern des Übergangs erreicht")
-        return future.result()
+            check_timeout(job)
+            poll()
+            if not render.on_wait or not render.on_wait():
+                wait((job.future,), timeout=.1)
+        check_timeout(job)
+        response = job.future.result()
+        if job.sources is not None:
+            os.replace(job.destination, destination)
+            if isinstance(response, dict):
+                response = dict(response, path=destination)
+        return response
 
+    render.workers = width
+    render.upcoming = iter(())
+    render.on_wait = None
+    render.poll = poll
     try:
         yield render
     finally:
         if executor is not None:
+            processes = list((getattr(executor, "_processes", None) or {}).values())
             TransitionRenderWorker._terminate_executor(executor)
+            for process in processes:
+                process.join(timeout=1.)
+            if folder is not None:
+                folder.cleanup()
+            logging.getLogger(__name__).debug(
+                "Tonprozesse %d, %d Aufträge, %d Vorausprüfungen verwendet, %d nicht abgerufen.",
+                width, stats["started"], stats["used"], stats["started"] - stats["requested"])
 
 
 def _latest_usable_exit(track, cancel_check):
@@ -171,6 +270,16 @@ def _skip_dead_deck_a_windows(render_clip):
     """
     from .transition_renderer import _source_state
     dead = set()
+    dead_starts = set()
+
+    def rejected(plan, first, second):
+        # Die Startzeit ist nur der billige Vorfilter. Ausschlaggebend bleiben
+        # die vollständige Referenzgeometrie und der aktuelle Dateizustand.
+        if (first.filePath, plan.mix_out_a) not in dead_starts:
+            return False
+        spec = TransitionClipSpec.from_plan(plan, first, second)
+        window = deck_a_window_key(spec)
+        return window is not None and (window, _source_state(spec.track_a_path)) in dead
 
     def render(spec, destination):
         window = deck_a_window_key(spec)
@@ -183,8 +292,10 @@ def _skip_dead_deck_a_windows(render_clip):
         except ReferenceDeckABeatSyncError:
             if key is not None and _source_state(spec.track_a_path) == source_state:
                 dead.add(key)
+                dead_starts.add((spec.track_a_path, spec.mix_out_sec))
             raise
 
+    render.rejected = rejected
     return render
 
 
@@ -904,7 +1015,7 @@ def pair_ceiling(pool, settings, tolerance, mode, best_score, excluded=(), cance
     return maximum
 
 
-def _verification_order(loss, reuse, count, incumbent_loss, failures):
+def _verification_order(loss, reuse, count, incumbent_loss, failures, *, contested=False):
     """Nach dem ersten Treffer den erwarteten Gewinn je offener Prüfung maximieren."""
     if incumbent_loss is None:
         penalty = 4 * (max(failures, default=0) // MAX_AUDIO_REJECTIONS_BEFORE_ROTATION)
@@ -912,7 +1023,8 @@ def _verification_order(loss, reuse, count, incumbent_loss, failures):
     # Ein Randtausch darf den Gewinn nicht um den Faktor der Setlänge
     # aufwerten. Nach den ersten zwei Versuchen an derselben Stelle wächst
     # der Aufwand schneller, damit auch andere vollständige Folgen drankommen.
-    effort = count - reuse + 4 + sum(
+    # Nach mehreren gescheiterten Nachweisen zählt der tatsächliche Restaufwand.
+    effort = max(1, count - reuse) + (0 if contested else 4) + sum(
         n + max(0, n - MAX_AUDIO_REJECTIONS_BEFORE_ROTATION)**2 for n in failures)
     return (loss - incumbent_loss) / effort, loss
 
@@ -984,11 +1096,13 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
     graph = [{} for _ in pool] if staged else None
     render_time = 0.
     render_count = 0
+    proof_time = 0.
     network_started = None
     verification_seconds = 0.
     exhausted_pairs = set()
     verified = {}
     proofs = {}
+    rejected_exits, rejected_entries = Counter(), Counter()
     latest_exit = {}
     rotation = (history or {}).get("last_exported", {})
     last_set = set((history or {}).get("last_set", ())) if fixed else set()
@@ -1010,6 +1124,8 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
     scheduled_states = {}
     winner = None
     compared = set()
+    earlier_drafts = set()
+    pending_drafts = []
     end_reason = "Suchraum ausgeschöpft"
     states_entered = 0
     budget = search_time_limit(length)
@@ -1017,6 +1133,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
     # Kurze Reserve für Nachweisprüfung und das Beenden des Renderprozesses.
     deadline -= min(.5, .001 * budget)
     external_cancel = cancel_check
+    poll_renders = None
     phase = "suchen"
 
     class SearchLimit(Exception):
@@ -1032,6 +1149,8 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
     def search_cancelled():
         if external_cancel is not None and external_cancel():
             return True
+        if poll_renders is not None and phase != "veröffentlichen":
+            poll_renders()
         if phase != "veröffentlichen" and time.monotonic() >= deadline:
             limit_reached(f"Gesamtzeitlimit der Übergangssuche erreicht. {best}/{length} Titel"
                           + (". Die Tonartregeln wurden nicht gelockert" if fixed and winner is None else ""))
@@ -1043,6 +1162,13 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
         entry = (*_entry_window(previous), pool[source].bpm)
         return last, entry, frozenset(visited), previous_repeat, matches_last, codes[source]
 
+    def update_options(a, b, candidates):
+        remaining = [c for c in candidates if verified.get((a, b, c.key), True) is True]
+        if remaining:
+            graph[a][b] = network_options(remaining, pool[a], pool[b])
+        else:
+            graph[a].pop(b, None)
+
     @lru_cache(maxsize=2048)
     def ranking(a, b):
         mixed_units = render_audio and pool[a].phrase_unit != pool[b].phrase_unit
@@ -1053,7 +1179,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
         )
         evaluated.add((a, b))
         if graph is not None and pairs[0][0] and hasattr(pairs[0][0][0], "score"):
-            graph[a][b] = network_options(pairs[0][0], pool[a], pool[b])
+            update_options(a, b, pairs[0][0])
         return pairs
 
     def rank(a, b):
@@ -1103,16 +1229,26 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             render_time += time.monotonic() - before
             render_count += 1
 
+    def local_plan(a, b, c):
+        rec = result([a, b], [c], include_dj_notes=False).recommendations[0]
+        plan = rec.plan
+        if plan is None or not rec.compatibility_score >= MIN_PASSEND_PERCENT:
+            return None
+        if isinstance(plan, TransitionPlan) and (
+                _source_end_b(plan, pool[a], pool[b]) is None
+                or staged and render_once.rejected(plan, pool[a], pool[b])):
+            return None
+        return plan
+
     def check(a, b, c):
         """Prüft einen Übergang einmal: True, False oder audio_rejected."""
+        nonlocal proof_time
         key = a,b,c.key
         if key not in verified:
-            recommendation = result([a,b],[c], include_dj_notes=False).recommendations[0]
-            plan = recommendation.plan
-            ok = plan is not None and recommendation.compatibility_score >= MIN_PASSEND_PERCENT
-            if ok and isinstance(plan, TransitionPlan):
-                ok = _source_end_b(plan, pool[a], pool[b]) is not None
+            plan = local_plan(a, b, c)
+            ok = plan is not None
             if ok and render_audio:
+                before = render_time
                 try:
                     audible, evidence = render_plan(plan, a, b)
                 except TransitionSourceError as error:
@@ -1120,8 +1256,15 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                         raise TransitionSourceError(_source_message(error, pool[a], pool[b])) from error
                     source_failure(a, b, error)
                 if audible:
+                    proof_time += render_time - before
                     proofs[key] = plan, evidence
+                    logging.getLogger(__name__).debug("Ton bestätigt, Paar %d->%d, Mixpunkt %s", a, b, c.key)
                 else:
+                    reason = str(evidence.get("rejection", ""))
+                    if reason.endswith("(Deck A)"):
+                        rejected_exits[a] += 1
+                    elif reason.endswith("(Deck B)"):
+                        rejected_entries[b] += 1
                     logging.getLogger(__name__).debug(
                         "Ton abgelehnt nach %.3f s, Paar %d->%d, Mixpunkt %s, Grund %s",
                         time.monotonic() - started, a, b, c.key,
@@ -1311,14 +1454,15 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 "%d Paare nach Ausschöpfen gesperrt.",
                 initial_seconds, elapsed - initial_seconds - verification_seconds, verification_seconds,
                 render_time, render_count, len(rejected), len(set(rejected)), len(exhausted_pairs))
+        list_count = len(compared | earlier_drafts) if earlier_drafts else len(compared)
         logging.getLogger(__name__).info(
             "%d ganze Listen verglichen, %d Paare bewertet, %.2f Sekunden, Ende: %s. "
             "%d Tonartverstöße, %d Titel ohne Tonart. %s",
-            len(compared), len(evaluated), elapsed, end_reason, faults, unknown, fit.reason)
+            list_count, len(evaluated), elapsed, end_reason, faults, unknown, fit.reason)
         if audio_diagnostics is not None:
             audio_diagnostics.extend(observations)
         if isinstance(final, PlaylistGenerationResult):
-            final = replace(final, lists_compared=len(compared), pairs_evaluated=len(evaluated),
+            final = replace(final, lists_compared=list_count, pairs_evaluated=len(evaluated),
                             search_seconds=elapsed, search_end_reason=end_reason,
                             key_violations=faults, unknown_keys=unknown,
                             strategy_met=fit.met, strategy_reason=fit.reason)
@@ -1491,17 +1635,36 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
         def cancel():
             _check_cancel(cancel_check)
 
-        def successors(a):
-            # Eine Runde pro Ausgangstitel, damit jede Ecke der Bibliothek zum Zug kommt.
+        sources = [i for i in range(len(pool)) if i not in excluded_sources and (max_known or not known[i])]
+        focus = network_focus(pool, sources, worlds, length)
+        inside = [i for i in sources if i in focus]
+        outside = [i for i in sources if i not in focus]
+
+        def groups(indices):
+            grouped = {}
+            for i in indices:
+                grouped.setdefault((worlds[i], codes[i], pool[i].bpm), []).append(i)
+            return grouped
+
+        inner_targets, outer_targets = groups(inside), groups(outside)
+        all_targets = groups(sources) if outside else inner_targets
+
+        def successors(a, targets):
             candidates = []
-            for b, track in enumerate(pool):
-                if (a == b or b in excluded_sources or (a, b) in excluded_pairs or (a, b) in evaluated
-                        or worlds[a] != worlds[b] or known[a] + known[b] > max_known
-                        or key_fault("", codes[a], codes[b], settings)
-                        or not direction_fits(pool[a], track, mode)):
+            for index, ((world, code, bpm), group) in enumerate(targets.items()):
+                if not index % 256:
+                    cancel()
+                # Diese drei Prüfungen sind für die gesamte Gruppe identisch.
+                if worlds[a] != world or key_fault("", codes[a], code, settings):
                     continue
-                diff = effective_bpm_diff(pool[a].bpm, track.bpm)[0]
-                if diff <= tolerance:
+                diff = effective_bpm_diff(pool[a].bpm, bpm)[0]
+                if not diff <= tolerance:
+                    continue
+                for b in group:
+                    track = pool[b]
+                    if (a == b or (a, b) in excluded_pairs or (a, b) in evaluated
+                            or known[a] + known[b] > max_known or not direction_fits(pool[a], track, mode)):
+                        continue
                     # Bei gleichem Tempo zuerst ähnliche Energie, Gleichstände
                     # pro Ausgangstitel deterministisch über den Bestand streuen.
                     spread = ((a + 1) * 1103515245 + (b + 1) * 2654435761) % 2147483647
@@ -1512,8 +1675,18 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                         # wirkliche Mitte entscheidet weiterhin der erste Titel.
                         x, y = pool[a].energy - center, track.energy - center
                         priority = (y >= 0 if x > 0 else y <= 0), diff, abs(x + y)
-                    candidates.append((use_count(a, b), priority, spread, preference(b), b))
-            return iter(b for *_, b in sorted(candidates))
+                    candidates.append((use_count(a, b), a in focus and b not in focus,
+                                       priority, spread, preference(b), b))
+            return [b for *_, b in sorted(candidates)]
+
+        def row(a):
+            # Bei belegten Übergängen muss die Wiederholungsregel vor der
+            # Gruppierung zählen. Sonst die übrigen Ziele erst bei Bedarf lesen.
+            if a in focus and outside and not identities:
+                yield from successors(a, inner_targets)
+                yield from successors(a, outer_targets)
+            else:
+                yield from successors(a, all_targets)
 
         def render_estimate(reserve=1.1):
             return max(.001, reserve * render_time / render_count) if render_count else 1.5
@@ -1532,35 +1705,68 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 raise StartVerification
 
         short_time = "Restzeit für einen weiteren Übergang zu knapp"
-        active = {}
-        for a in range(len(pool)):
-            cancel()
-            if time.monotonic() >= deadline - render_estimate():
-                end_reason = short_time
-                return
-            if a not in excluded_sources:
-                active[a] = successors(a)
+        # Vier Paare im dichten Teil, dann ein weiterer Ausgangstitel.
+        # Beide Warteschlangen bleiben über alle Ausbaurunden erhalten.
+        dense = deque((a, row(a)) for a in inside)
+        other = deque((a, row(a)) for a in outside)
         # Ein Teil der Restzeit bleibt für vollständige Renderprüfungen und Ersatzketten.
         start = time.monotonic()
         build_until = start + (deadline - start) * (.18 if early else .48)
-        blocked = set(excluded_pairs)
+        blocked = excluded_pairs | exhausted_pairs
         if excluded_sources:
             blocked.update((a, b) for a, edges in enumerate(graph) for b in edges
                            if a in excluded_sources or b in excluded_sources)
+        def replacement_pairs(anchor):
+            """Offene Anschlüsse zuerst dort schließen, wo ein Tausch das Minimum hebt."""
+            path = anchor.path
+            for trial in replacements(path, anchor.scores, pool, codes, settings, mode,
+                                      tolerance, known, max_known, cancel):
+                pos = next(i for i, (a, b) in enumerate(zip(path, trial)) if a != b)
+                if trial[pos] in excluded_sources:
+                    continue
+                part = trial[max(0, pos-1):pos+2]
+                links = tuple(zip(part, part[1:]))
+                if any(worlds[a] != worlds[b] or (a, b) in blocked or
+                       ((a, b) in evaluated and b not in graph[a]) for a, b in links):
+                    continue
+                for a, b in links:
+                    if (a, b) not in evaluated:
+                        yield a, b
+                    if b not in graph[a]:
+                        break
+
+        targets = iter(())
+        turn = 0
+        general = 0
+
+        def grow_one():
+            """Ein Paar pro freiem Zeitschritt. Der übrige Bestand behält seine Reihenfolge."""
+            nonlocal turn, general
+            while dense or other:
+                cancel()
+                turn += 1
+                if winner is not None and turn % 3 == 1:
+                    pair = next(targets, None)
+                    if pair is not None:
+                        rank(*pair)
+                        return True
+                general += 1
+                queue = other if other and (not dense or general % 5 == 0) else dense
+                a, choices = queue.popleft()
+                b = next(choices, None)
+                if b is not None:
+                    queue.append((a, choices))
+                    if (a, b) not in evaluated:
+                        rank(a, b)
+                        return True
+            return False
+
         def grow(until):
             # Den Rest vor der Tonreserve zwischen Paarbewertung und Listenbau teilen.
             now = time.monotonic()
             until = min(until, now + .9 * (growth_limit() - now))
-            while active and time.monotonic() < until:
-                for a in tuple(active):
-                    cancel()
-                    if time.monotonic() >= until:
-                        return
-                    b = next(active[a], None)
-                    if b is None:
-                        del active[a]
-                    else:
-                        rank(a, b)
+            while (dense or other) and time.monotonic() < until:
+                grow_one()
 
         def estimate(path, offers, *, repair=False, proposed_edges=()):
             if repair:
@@ -1608,8 +1814,42 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             for pos in positions:
                 alternatives = graph[path[pos-1]] if pos else seeds
                 for b in alternatives:
+                    if pos+1 < length and path[pos+1] not in graph[b]:
+                        continue
                     if b not in path and old - known[path[pos]] + known[b] <= max_known:
                         estimate((*path[:pos], b, *path[pos+1:]), offers, repair=repair)
+
+        def reconnect(path, failure, offers, *, improving=False):
+            """Zwei benachbarte Titel um die Fehlstelle aus dem Netz neu verbinden."""
+            old = sum(known[i] for i in path)
+
+            def alternatives(pos):
+                retained = old - known[path[pos]] - known[path[pos+1]]
+                for left in graph[path[pos-1]] if pos else seeds:
+                    cancel()
+                    if left in path:
+                        continue
+                    for right in graph[left]:
+                        if right in path or retained + known[left] + known[right] > max_known:
+                            continue
+                        if pos+2 < length and path[pos+2] not in graph[right]:
+                            continue
+                        trial = (*path[:pos], left, right, *path[pos+2:])
+                        if trial not in compared:
+                            yield trial
+
+            for pos in range(max(0, failure-1), min(length-1, failure+2)):
+                trials = alternatives(pos)
+                if improving:
+                    # Je Position nur die stärksten lokalen Anschlüsse komplett
+                    # durchrechnen. Vor der ersten Sicherung alle ausprobieren.
+                    def strength(trial):
+                        segment = trial[max(0, pos-1):pos+3]
+                        scores = [graph[a][b][0].score for a, b in zip(segment, segment[1:])]
+                        return min(scores), sum(scores)
+                    trials = nlargest(length, trials, key=strength)
+                for trial in trials:
+                    estimate(trial, offers, repair=True)
 
         def restore_peak(path, edges, allowed, failures):
             """Bei geändertem Timing zuerst die betroffene Blende auf der Set-Uhr ersetzen."""
@@ -1638,13 +1878,38 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 plans[i] = old_plan
             return edges
 
-        def verify_best(offers):
+        def verify_best(offers, *, until=None):
             before = winner.merit if winner else None
+            anchor = None
             positive = {(a, b) for (a, b, _), ok in verified.items() if ok is True}
             failures = Counter((a, b) for (a, b, _), ok in verified.items() if ok is not True)
             attempted, confirmed_paths, repaired = set(), set(), set()
             stats = Counter()
             logger = logging.getLogger(__name__)
+            width = getattr(render_clip, "workers", 1)
+
+            def upcoming(rest, alternatives):
+                # Nur die aktuelle Kette steht fest. Für die nächsten Angebote
+                # höchstens den ersten offenen Anschluss vorziehen.
+                for (a, b), edge in rest:
+                    if (a, b, edge.key) not in verified:
+                        plan = local_plan(a, b, edge)
+                        if plan is not None:
+                            yield TransitionClipSpec.from_plan(plan, pool[a], pool[b])
+                for other in alternatives[:1]:
+                    # Nach einem Tausch sind höchstens zwei Anschlüsse offen.
+                    # Eine fremde Kette erst nach ihrer Auswahl starten.
+                    if sum(pair not in positive for pair in zip(other, other[1:])) > 2:
+                        continue
+                    for a, b in zip(other, other[1:]):
+                        if (a, b) in positive:
+                            continue
+                        edge = next((c for c in rank(a, b) if (a, b, c.key) not in verified), None)
+                        if edge is not None:
+                            plan = local_plan(a, b, edge)
+                            if plan is not None:
+                                yield TransitionClipSpec.from_plan(plan, pool[a], pool[b])
+                        break
 
             # Die Startliste ist bereits verglichen. Eine andere Blende kann
             # trotzdem das Ziel erreichen, selbst wenn es nur diese Folge gibt.
@@ -1679,14 +1944,40 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 # des Siegers anfangs höchstens die halbe Prüfzeit gutgeschrieben
                 # bekommen. Begonnene Reparaturen nutzen dann den vollen Vorteil.
                 credit = min(reuse, len(pairs)//2) if start_full and incumbent is not None else reuse
-                priority_key = _verification_order(loss, credit, len(pairs), incumbent, retry)
-                return len(pairs) - reuse > available, order, merit[:-1], saved, missed, priority_key, path
+                priority_key = _verification_order(loss, credit, len(pairs), incumbent, retry,
+                                                   contested=contested)
+                # Eine negative Deckmessung betrifft nur ein Fenster. Andere
+                # Anschlüsse derselben Seite bleiben möglich, kommen aber später.
+                risk = winner is not None and any(
+                    (a in bad_exits or b in bad_entries or (a, b) in bad_pairs)
+                    and (a, b) not in positive for a, b in pairs)
+                return len(pairs) - reuse > available, order, merit[:-1], saved, missed, risk, priority_key, path
 
+            if winner is not None and hasattr(render_clip, "on_wait"):
+                render_clip.on_wait = grow_one
             try:
-                while offers:
+                while offers or winner is not anchor:
                     cancel()
-                    if early and ((winner and winner.fit.met) or time.monotonic() >= started + budget * .5):
+                    if until is not None and time.monotonic() >= until:
                         break
+                    if early and winner and winner.fit.met:
+                        break
+                    if winner is not anchor:
+                        # Zwei unabhängige Tausche müssen sich addieren können.
+                        # Die alten Entwürfe enthalten noch den vorigen Sieger.
+                        anchor = winner
+                        if anchor.merit != before:
+                            substitute(anchor.path, range(length), offers, repair=True)
+                        if length >= 4 and deadline - time.monotonic() > 3 * render_estimate():
+                            weakest = min(range(length-1), key=anchor.scores.__getitem__)
+                            reconnect(anchor.path, weakest, offers, improving=True)
+                    if early and time.monotonic() >= started + budget * .5:
+                        # Nach der Halbzeit einen belegten Anfang weiterführen.
+                        # Für die vollständige Suche zwei Durchgänge zum bislang
+                        # gemessenen Aufwand je positivem Nachweis freihalten.
+                        per_proof = max(1.5, proof_time / max(1, len(proofs)))
+                        if winner or not positive or deadline - time.monotonic() <= 2 * (length-1) * per_proof:
+                            break
                     offers[:] = [o for o in offers if (winner is None or o[0] < winner.merit) and
                                  not any(p in blocked for p in zip(o[1], o[1][1:]))]
                     if not offers:
@@ -1694,7 +1985,12 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     remaining = deadline - time.monotonic()
                     available = remaining / render_estimate()
                     start_full = not attempted and remaining >= (length - 1) * render_estimate(1.25)
-                    index = min(range(len(offers)), key=lambda i: priority(offers[i]))
+                    contested = stats["audio"] >= MAX_AUDIO_REJECTIONS_BEFORE_ROTATION
+                    bad_exits, bad_entries, bad_pairs = (
+                        {key for key, n in counts.items() if n >= MAX_AUDIO_REJECTIONS_BEFORE_ROTATION}
+                        for counts in (rejected_exits, rejected_entries, failures))
+                    index, *following = nsmallest(min(width, 2), range(len(offers)), key=lambda i: priority(offers[i]))
+                    alternatives = [offers[k][1] for k in following]
                     if winner and priority(offers[index])[0]:
                         break
                     merit, path, cost, matches = offers.pop(index)
@@ -1730,12 +2026,23 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                             if verified.get(key) is True:
                                 stats["reuse"] += 1
                                 continue
-                            if check(a, b, edge) is True:
+                            if width > 1:
+                                previews = upcoming(zip(pairs[i+1:], edges[i+1:]), alternatives)
+                                # Nach einer Ablehnung kann selbst der nächste
+                                # Mixpunkt den Anschluss noch verschieben.
+                                render_clip.upcoming = islice(previews, 1) if failures[a, b] else previews
+                            try:
+                                passed = check(a, b, edge) is True
+                            finally:
+                                if width > 1:
+                                    render_clip.upcoming = iter(())
+                            if passed:
                                 positive.add((a, b))
                                 continue
                             failures[a, b] += 1
                             stats["audio" if verified[key] is audio_rejected else "local"] += 1
-                            if not any(allowed(i, c) for c in rank(a, b)):
+                            update_options(a, b, rank(a, b))
+                            if b not in graph[a]:
                                 blocked.add((a, b))
                                 exhausted_pairs.add((a, b))
                             elif failures[a, b] % MAX_AUDIO_REJECTIONS_BEFORE_ROTATION:
@@ -1745,6 +2052,8 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                             if (path, i) not in repaired:
                                 repaired.add((path, i))
                                 substitute(path, (i, i+1), offers, repair=True)
+                                if early and not winner:
+                                    reconnect(path, i, offers)
                             break
                         else:
                             complete = confirm(path, edges)
@@ -1759,6 +2068,8 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                         if (a, b) in blocked or not failures[a, b] % MAX_AUDIO_REJECTIONS_BEFORE_ROTATION:
                             break
             finally:
+                if hasattr(render_clip, "on_wait"):
+                    render_clip.on_wait = None
                 logger.debug(
                     "Tonstufe nach %.3f s: %d Listen begonnen, %d bestätigt, %d positive Nachweise "
                     "wiederverwendet, %d Tonablehnungen, %d lokale Ablehnungen, %d Planabweichungen, "
@@ -1766,6 +2077,41 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     time.monotonic() - started, len(attempted), len(confirmed_paths), stats["reuse"],
                     stats["audio"], stats["local"], stats["context"], stats["timing"], len(repaired), stats["peak"])
             return winner is not None and (before is None or winner.merit < before)
+
+        def improve_during_growth(until, offers):
+            """Kurze Ausbau- und Tonabschnitte, bevor der Strahl das größere Netz durchsucht."""
+            nonlocal targets, verification_seconds
+            local = []
+            rate = 0.
+            share = .5
+            while (dense or other) and time.monotonic() < min(until, growth_limit()):
+                begin = time.monotonic()
+                finish = min(until, growth_limit(), begin + min(.03 * budget, max(4., 8 * render_estimate())))
+                previous = winner
+                targets = replacement_pairs(previous)
+                grow(begin + (finish - begin) * (1 - share))
+                if not (dense or other):
+                    break
+                if time.monotonic() >= finish:
+                    continue
+                substitute(previous.path, range(length), local, repair=True)
+                checking = time.monotonic()
+                try:
+                    verify_best(local, until=finish)
+                finally:
+                    verification_seconds += time.monotonic() - checking
+                now = time.monotonic()
+                gain = previous.merit[-1][-1] - winner.merit[-1][-1]
+                current = gain / max(.001, now - begin)
+                if current > 0 and current >= rate:
+                    share = min(.85, share + .15)
+                else:
+                    share = max(.25, share - .15)
+                rate = current
+                logging.getLogger(__name__).debug(
+                    "Ausbau nach %.3f s, %d Paare, Gewinn %.4f in %.3f s, nächster Tonanteil %.2f",
+                    now - started, len(evaluated), gain, now - begin, share)
+            offers.extend(local)
 
         def propose(offers):
             missed = {}
@@ -1821,14 +2167,22 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             end_reason = (short_time if time.monotonic() >= deadline - render_estimate()
                           else "Keine weitere passende Verbesserung durch einzelnen Austausch")
 
-        grow(build_until)
         offers = []
+        if not pending_drafts:
+            if early:
+                grow(build_until)
+            else:
+                improve_during_growth(build_until, offers)
         while True:
             draft_started = time.monotonic()
             draft_limit = min(growth_limit(), started + budget * .35) if early else growth_limit()
             try:
+                while pending_drafts:
+                    path = pending_drafts.pop()
+                    if not excluded_sources.intersection(path):
+                        estimate(path, offers)
                 propose(offers)
-                if early and active and not any(not row[0][-1][1] for row in offers):
+                if early and (dense or other) and not any(not row[0][-1][1] for row in offers):
                     grow(min(draft_limit, time.monotonic() + .05 * budget))
                     propose(offers)
             except StartVerification:
@@ -1850,21 +2204,23 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 if winner is None:
                     # Zu dünnes Netz oder keine bestätigte Kette. Die bisherige
                     # vollständige Suche darf diese Folgen mit weiteren Punkten prüfen.
+                    earlier_drafts.update(compared)
+                    pending_drafts.extend(path for _, path, *_ in sorted(offers, reverse=True))
                     compared.clear()
                     return
                 early = False
                 if now < growth_limit():
-                    grow(now + (deadline - now) * .48)
+                    improve_during_growth(now + (deadline - now) * .48, offers)
                     continue
             if now >= growth_limit():
                 finish_neighbours()
                 return
-            if not active and len(blocked) == prior and not improved:
+            if not (dense or other) and len(blocked) == prior and not improved:
                 end_reason = "Alle zulässigen Paare bewertet, keine bessere geprüfte Liste im Paarnetz"
                 return
             # Nach einem negativen Tonnachweis zuerst mit den übrigen Kanten
             # neu kombinieren, bevor weitere Paarbewertungen Zeit verbrauchen.
-            if active and (len(blocked) == prior or improved):
+            if (dense or other) and (len(blocked) == prior or improved):
                 grow(now + max(.25, (deadline - now) * .28))
 
     def search():
@@ -1876,7 +2232,8 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
         if start_track is not None:
             seeds = [i for i in seeds if pool[i] is start_track][:1]
         if (staged and winner is None and network_started is None and len(pool) >= 30
-                and (mode == "Energy Wave" or timed_peak)):
+                and (mode == "Energy Wave" or timed_peak
+                     or (mode == "Harmonic Flow" and len(pool) > NETWORK_TRACKS_PER_POSITION * length))):
             network_search(seeds)
             if winner is not None:
                 return
@@ -1980,6 +2337,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
 
     _check_cancel(cancel_check)
     with TemporaryDirectory(prefix="hpg-verified-") as directory, _render_session(render_audio, cancel_check) as render_clip:
+        poll_renders = getattr(render_clip, "poll", None)
         render_once = _skip_dead_deck_a_windows(render_clip)
         clip = Path(directory)/"transition.wav"
         from .playlist_results import OrderProgress

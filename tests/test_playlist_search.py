@@ -260,6 +260,179 @@ def test_network_finds_best_late_chain_before_spending_budget_on_audio(monkeypat
     assert result.lists_compared >= 16
 
 
+@pytest.mark.parametrize("bpm, nearby", [(140., 140.02), (138., 137.999), (139.49, 139.51)])
+def test_network_focus_counts_nearby_tempos_across_rounding_boundaries(bpm, nearby):
+    from hpg_core.playlist_search import network_focus
+
+    # Gleiche Rasterpräzision. Das nahe Tempo gehört vor die entfernte
+    # Zweiergruppe und vor denselben BPM-Wert in einer anderen Musikwelt.
+    tempos = [125., 125., bpm, nearby] + [bpm] * 19
+    tracks = [_track(str(i), tempo) for i, tempo in enumerate(tempos)]
+    worlds = ["A", "A", "B"] + ["A"] * 20
+    assert network_focus(tracks, range(len(tracks)), worlds, 2) == set(range(3, 23))
+
+
+def test_network_focus_is_independent_of_grid_error_and_library_order():
+    from types import SimpleNamespace
+
+    from hpg_core.playlist_search import network_focus
+
+    tracks = [SimpleNamespace(track_id=f"track-{i}", bpm=140.) for i in range(600)]
+    for i, track in enumerate(tracks):
+        track.beatgrid_max_phase_error_ms = .2 if i < 300 else 4.
+
+    def selected(items):
+        indices = network_focus(items, range(len(items)), ["A"] * len(items), 30)
+        return {items[i].track_id for i in indices}
+
+    chosen = selected(tracks)
+    assert len(chosen) == 300
+    assert 120 <= sum(t.track_id in chosen for t in tracks[:300]) <= 180
+    assert selected(tracks[::-1]) == chosen
+    for track in tracks:
+        track.beatgrid_max_phase_error_ms = 0.
+    assert selected(tracks) == chosen
+
+
+@pytest.mark.parametrize("mode", ["Context Flow", "Harmonic Flow"])
+def test_large_library_keeps_a_connected_first_network_and_explores_other_tracks(monkeypatch, mode):
+    from types import SimpleNamespace
+
+    # Vier miteinander mischbare Titel in der Mitte zweier Tempogruppen.
+    # Nur sie haben beide Gruppen als Nachbarn. Die Paarzeit reicht für gut
+    # eine Runde über alle Ausgangstitel.
+    names = [chr(0x4e00+i) for i in range(1200)]
+    scores = {a+b: .91 for a, b in zip(names, names[1:])}
+    tracks = pool(monkeypatch, scores, ["8A", "9A"] * 600)
+    for i, track in enumerate(tracks.values()):
+        track.energy = 90 if i < 300 else 60 + i % 4
+        track.bpm = 140. if i >= 1196 else (139.6 if i % 2 else 140.4)
+    clock = [0.]
+    ranked = []
+    rank = verified._rank_fixed_boundaries
+
+    def timed(items, *args, **kwargs):
+        clock[0] += .009
+        ranked.append(tuple(t.ordinal for t in items))
+        return rank(items, *args, **kwargs)
+
+    class FirstNetwork(Exception):
+        pass
+
+    def examine(graph, *args, **kwargs):
+        assert all(i+1 in graph[i] for i in range(1196, 1199))
+        assert any(300 <= a < 1196 for a, _ in ranked)
+        raise FirstNetwork
+
+    monkeypatch.setattr(verified, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(verified, "_rank_fixed_boundaries", timed)
+    monkeypatch.setattr(verified, "beam_orders", examine)
+    monkeypatch.setattr(verified, "_render_session", lambda *_: nullcontext())
+    monkeypatch.setattr(verified, "_render_with_evidence", lambda *_: pytest.fail("Ton vor Netzaufbau"))
+    with pytest.raises(FirstNetwork):
+        _generate(tracks, names[:4], previous_songs=(), mode=mode, render_audio=True)
+
+
+@pytest.mark.parametrize("at_half_time, changes", [(True, 1), (False, 2), (True, 2)])
+def test_early_network_reconnects_confirmed_prefix_instead_of_falling_back(monkeypatch, at_half_time, changes):
+    from types import SimpleNamespace
+
+    # Ein einfacher Tausch direkt nach Ablauf der halben Zeit oder eine
+    # neue Kombination aus zwei Titeln retten den bestätigten Anfang.
+    names = [chr(0x4e00+i) for i in range(62)]
+    weak, strong = tuple(range(6)), tuple(range(6, 12))
+    repaired = strong[:-changes] + (12, 13)[-changes:]
+    scores = {names[a]+names[b]: rate for path, rate in (
+        (weak, .74), (strong, .96), (repaired[-changes-1:], .91), (tuple(range(14, 62)), .71))
+        for a,b in zip(path, path[1:])}
+    scores[names[12]+names[13]] = .91
+    tracks = pool(monkeypatch, scores, ["8A", "9A"] * 31)
+    heard, clock = [], [0.]
+    def render(r, p, plan, a, b):
+        pair = names.index(a.fileName), names.index(b.fileName)
+        heard.append(pair)
+        clock[0] += 1.
+        if pair == (11-changes, 12-changes):
+            if at_half_time:
+                clock[0] = verified.search_time_limit(6) / 2 + .01
+            return False, {}
+        return True, {}
+    monkeypatch.setattr(verified, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(verified, "_render_session", lambda *_: nullcontext())
+    monkeypatch.setattr(verified, "_render_with_evidence", render)
+    monkeypatch.setattr(verified, "beam_orders", lambda *args, **kw: iter([strong]))
+    result = _generate(tracks, names[:6], previous_songs=(), render_audio=True)
+    assert _points(result)[0] == "".join(names[i] for i in repaired)
+    expected = list(zip(repaired, repaired[1:]))
+    expected.insert(5-changes, (11-changes, 12-changes))
+    assert heard == expected
+
+
+def test_unconfirmed_early_draft_still_counts_after_fallback(monkeypatch):
+    names = [chr(0x4e00+i) for i in range(30)]
+    scores = {a+b: .9 for a,b in zip(names[::2], names[1::2])}
+    tracks = pool(monkeypatch, scores, ["8A", "9A"] * 15)
+    for i, track in enumerate(tracks.values()):
+        track.energy = 60 + i % 2
+    monkeypatch.setattr(verified, "_render_session", lambda *_: nullcontext())
+    first_draft = iter([(0, 1)])
+    monkeypatch.setattr(verified, "beam_orders", lambda *_a, **_k: first_draft)
+    monkeypatch.setattr(verified, "_render_with_evidence",
+                        lambda r, p, plan, a, b: (a.fileName != names[0], {}))
+    result = _generate(tracks, names[:2], previous_songs=(), mode="Energy Wave", render_audio=True)
+    assert result.tracks[0].fileName != names[0]
+    assert result.lists_compared >= 2
+
+
+def test_fallback_keeps_unchecked_network_offers(monkeypatch):
+    from types import SimpleNamespace
+
+    names = [chr(0x4e00+i) for i in range(62)]
+    tracks = pool(monkeypatch, {a+b: .96 if 6 <= i < 11 else .74
+                               for i, (a, b) in enumerate(zip(names, names[1:]))}, ["8A", "9A"] * 31)
+    clock, heard = [0.], []
+    def first_beam(*args, **kwargs):
+        if not heard:
+            yield tuple(range(6, 12))
+            clock[0] = 61.
+            args[-1]()
+    def render(r, p, plan, a, b):
+        clock[0] += 1.
+        heard.append(a.fileName)
+        return True, {}
+    monkeypatch.setattr(verified, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(verified, "_render_session", lambda *_: nullcontext())
+    monkeypatch.setattr(verified, "_render_with_evidence", render)
+    monkeypatch.setattr(verified, "beam_orders", first_beam)
+    result = _generate(tracks, names[:6], previous_songs=(), render_audio=True)
+    assert heard[0] == names[0]
+    assert _points(result)[0] == "".join(names[6:12])
+
+
+def test_early_deck_a_hint_requires_same_window_and_unchanged_source(monkeypatch):
+    from types import SimpleNamespace
+    from hpg_core import transition_renderer
+    from tests.test_dead_deck_a_windows import _spec
+
+    source = [1]
+    monkeypatch.setattr(transition_renderer, "_source_state", lambda path: (path, source[0]))
+    monkeypatch.setattr(verified.TransitionClipSpec, "from_plan", lambda plan, a, b: _spec(
+        track_b_path=b.filePath, crossfade_sec=plan.overlap))
+    def fail(spec, dest):
+        raise verified.ReferenceDeckABeatSyncError("A")
+    render = verified._skip_dead_deck_a_windows(fail)
+    with pytest.raises(verified.ReferenceDeckABeatSyncError):
+        render(_spec(), "clip")
+    a, b = SimpleNamespace(filePath="a.wav"), SimpleNamespace(filePath="other.wav")
+    plan = SimpleNamespace(mix_out_a=300., overlap=27.)
+    assert render.rejected(plan, a, b)
+    plan.overlap = 14.
+    assert not render.rejected(plan, a, b)
+    plan.overlap = 27.
+    source[0] += 1
+    assert not render.rejected(plan, a, b)
+
+
 def test_failed_top_network_pair_is_not_rendered_again_in_other_lists(monkeypatch):
     tracks = pool(monkeypatch, {"ab": .71, "bc": .71, "de": .99, "ef": .99,
                                 "eg": .98, "hi": .96, "ij": .96},
@@ -772,6 +945,127 @@ def test_fresh_full_improvement_precedes_polishing_a_weak_winner(monkeypatch, le
     assert heard[length-2] == (names[length-2], names[length-1])
     assert heard[length-1] == (names[length], names[length+1])
     assert _points(result)[0] == "".join(names[i] for i in strong)
+
+
+def test_winner_gets_weak_end_repaired_during_network_growth(monkeypatch):
+    from types import SimpleNamespace
+
+    names = [chr(0x4e00+i) for i in range(70)]
+    initial = tuple(range(6))
+    table = {names[i]+names[i+1]: .75 if i == 4 else .90 for i in range(5)}
+    table[names[4]+names[6]] = .94
+    table.update({name+name: .70 for name in names[7:]})
+    tracks = pool(monkeypatch, table, ["8A", "9A"] * 35)
+    tracks[names[6]].camelotCode = "9A"
+    for i, name in enumerate(names):
+        tracks[name].energy = 50 if i < 6 else 100 if i == 6 else 60
+    clock, ranked, heard, phases = [0.], [], [], []
+    session = SimpleNamespace(workers=1, on_wait=None)
+    rank = verified._rank_fixed_boundaries
+
+    def timed(items, *args, **kwargs):
+        ranked.append((clock[0], tuple(t.ordinal for t in items)))
+        clock[0] += .04
+        return rank(items, *args, **kwargs)
+
+    def beam(*args, **kw):
+        phases.append(clock[0])
+        yield initial
+
+    def render(r, p, plan, a, b):
+        end = clock[0] + 1.
+        if session.on_wait:
+            while clock[0] < end and session.on_wait():
+                pass
+        clock[0] = max(clock[0], end)
+        heard.append((clock[0], b.fileName))
+        return True, {}
+
+    monkeypatch.setattr(verified, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(verified, "_rank_fixed_boundaries", timed)
+    monkeypatch.setattr(verified, "beam_orders", beam)
+    monkeypatch.setattr(verified, "_render_session", lambda *_: nullcontext(session))
+    monkeypatch.setattr(verified, "_render_with_evidence", render)
+    result = _generate(tracks, names[:6], previous_songs=(), render_audio=True)
+    first = heard[4][0]
+    assert first < next(t for t, pair in ranked if pair == (4, 6)) < first + 5
+    assert _points(result)[0] == "".join(names[:5]+[names[6]])
+    assert heard[5][0] < phases[1]
+    assert any(heard[5][0] - 1 <= t < heard[5][0] and pair[0] > 6 for t, pair in ranked)
+
+
+def test_replace_both_sides_of_weakest_confirmed_pair_without_single_swap(monkeypatch):
+    tracks = pool(monkeypatch, {"ab": .90, "bc": .77, "cd": .90,
+                                "ae": .89, "ef": .99, "fd": .92},
+                  ["8A", "9A", "8A", "9A", "9A", "8A"])
+    heard = []
+    def render(r, p, plan, a, b):
+        heard.append(a.fileName + b.fileName)
+        return True, {}
+
+    monkeypatch.setattr(verified, "_render_session", lambda *_: nullcontext())
+    monkeypatch.setattr(verified, "_render_with_evidence", render)
+    monkeypatch.setattr(verified, "beam_orders", lambda *args, **kw: iter(()))
+    result = _generate(tracks, "abcd", previous_songs=(), render_audio=True)
+    assert heard[:3] == ["ab", "bc", "cd"]
+    assert _points(result)[0] == "aefd"
+
+
+@pytest.mark.parametrize("side", ["A", "B"])
+def test_bad_deck_across_pairs_yields_to_successive_winner_repairs(monkeypatch, side):
+    from types import SimpleNamespace
+
+    initial = (0, 1, 2, 3, 4, 5)
+    strong = (6, 7, 8, 9, 10, 11)
+    other = (6, 7, 12, 9, 10, 11) if side == "A" else (6, 12, 8, 9, 10, 11)
+    names = [chr(0x4e00 + i) for i in range(30)]
+    table = {}
+    for path, scores in [(other, [.98]*5), (strong, [.99]*5),
+                         (initial, [.90, .77, .90, .78, .90]),
+                         ((1, 13, 3), [.91, .91]), ((3, 14, 5), [.90, .90])]:
+        for (a, b), score in zip(zip(path, path[1:]), scores):
+            table[names[a] + names[b]] = [(200., 30., score)]
+    for path in (strong, other):
+        key = names[path[1]] + names[path[2]]
+        table[key] = [(200. + j, 30. + j, table[key][0][2]) for j in range(16)]
+    for name in names[15:]:
+        table[name + name] = []
+    tracks = _pool(monkeypatch, table)
+    monkeypatch.setattr(pair_candidates, "_phrase_points_usable", lambda t: True)
+    for path in (initial, strong, other, (0, 1, 13, 3, 14, 5)):
+        for i, idx in enumerate(path):
+            tracks[names[idx]].energy = (60, 65, 55, 70, 50, 75)[i]
+            tracks[names[idx]].camelotCode = "9A" if i % 2 else "8A"
+
+    clock, heard, delayed = [0.], [], {}
+    def beam(graph, *args, **kwargs):
+        if not heard:
+            for a, b in ((1, 13), (3, 14)):
+                delayed[a, b] = graph[a].pop(b)
+            yield initial
+        else:
+            for (a, b), edges in delayed.items():
+                graph[a][b] = edges
+            clock[0] = max(clock[0], 108.)
+            yield strong
+            yield other
+
+    def render(r, p, plan, a, b):
+        pair = names.index(a.fileName), names.index(b.fileName)
+        heard.append(pair)
+        clock[0] += 1.
+        if pair in ((7, 8), other[1:3]):
+            return False, {"rejection": f"Referenz-Kickphase ab 0.000 s nicht messbar (Deck {side})"}
+        return True, {}
+
+    monkeypatch.setattr(verified, "beam_orders", beam)
+    monkeypatch.setattr(verified, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(verified, "_render_session", lambda *_: nullcontext())
+    monkeypatch.setattr(verified, "_render_with_evidence", render)
+    result = _generate(tracks, names[:6], previous_songs=(), mode="Energy Wave", render_audio=True)
+    assert _points(result)[0] == "".join(names[i] for i in (0, 1, 13, 3, 14, 5))
+    assert heard[5:8] == [(6, 7), (7, 8), (7, 8)]
+    assert heard[8:12] == [(1, 13), (13, 3), (3, 14), (14, 5)]
 
 
 def test_repeated_rejections_at_one_transition_release_other_full_lists():

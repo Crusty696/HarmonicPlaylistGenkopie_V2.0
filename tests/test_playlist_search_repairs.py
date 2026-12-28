@@ -137,3 +137,197 @@ def test_zero_length_empty_pool_preserves_bpm_counts_without_rendering(monkeypat
     result = _generate(tracks, "", render_audio=True)
     assert not result.tracks
     assert result.graph_stats.invalid_bpm_excluded == len(tracks)
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_render_session_overlaps_only_requested_lookahead(monkeypatch, tmp_path, workers):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from hpg_core import app_workers
+    from hpg_core.transition_spec import TransitionClipSpec
+
+    monkeypatch.setattr(verified, "ProcessPoolExecutor", ThreadPoolExecutor)
+    files = [tmp_path / f"{i}.wav" for i in range(5)]
+    for file in files:
+        file.touch()
+    specs = [TransitionClipSpec(str(a), str(b), i+1., 1., 2.) for i, (a, b) in enumerate(zip(files, files[1:]))]
+    rendezvous = Barrier(workers, timeout=3.)
+    started = []
+
+    def worker(args):
+        spec, path, diagnostics = args
+        assert diagnostics
+        started.append((spec.mix_out_sec, path))
+        rendezvous.wait()
+        if spec.mix_out_sec == 2:
+            raise verified.TransitionRejectedError("Referenz-Kickphase (Deck B)")
+        from pathlib import Path
+        Path(path).write_bytes(bytes([int(spec.mix_out_sec)]))
+        return {"path": path, "diagnostics": {"value": spec.mix_out_sec}}
+
+    monkeypatch.setattr(app_workers, "_render_clip_subprocess_wrapper", worker)
+    target = tmp_path / "test.wav"
+    with verified._render_session(True, None, workers=workers) as render:
+        for i, spec in enumerate(specs):
+            render.upcoming = iter(specs[i+1:])
+            if i == 1:
+                with pytest.raises(verified.TransitionRejectedError, match="Deck B"):
+                    render(spec, str(target))
+            else:
+                assert render(spec, str(target))["diagnostics"]["value"] == i+1
+                assert target.read_bytes() == bytes([i+1])
+    assert len(started) == 4
+    assert set(tmp_path.iterdir()) == {*files, target}
+
+
+@pytest.mark.parametrize("error", ["cancel", "timeout", "crash", "missing"])
+def test_render_session_releases_every_slot_on_error(monkeypatch, tmp_path, error):
+    from concurrent.futures import Future
+    from concurrent.futures.process import BrokenProcessPool
+    from types import SimpleNamespace
+    from hpg_core.transition_spec import TransitionClipSpec
+
+    file = tmp_path / "source.wav"
+    if error != "missing":
+        file.touch()
+    specs = [TransitionClipSpec(str(file), str(file), i+1., 0., 2.) for i in range(4)]
+    events, clock = [], [0.]
+
+    class Pool:
+        def __init__(self, max_workers):
+            assert max_workers == 4
+        def submit(self, worker, args):
+            events.append("submit")
+            future = Future()
+            if error == "crash":
+                future.set_exception(BrokenProcessPool("abgestürzt"))
+            return future
+        def shutdown(self, **kwargs):
+            events.append("shutdown")
+
+    def cancel():
+        if error == "timeout" and events:
+            clock[0] += 61.
+        return error == "cancel" and bool(events)
+
+    monkeypatch.setattr(verified, "ProcessPoolExecutor", Pool)
+    monkeypatch.setattr(verified, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    expected = dict(cancel=InterruptedError, timeout=TimeoutError, crash=BrokenProcessPool,
+                    missing=verified.TransitionSourceError)
+    with pytest.raises(expected[error]):
+        with verified._render_session(True, cancel, workers=4) as render:
+            render.upcoming = iter(specs[1:])
+            render(specs[0], str(tmp_path/"test.wav"))
+    assert events[-1] == "shutdown"
+    assert events.count("submit") <= 4
+    if error == "missing":
+        assert events == ["shutdown"]
+    assert list(tmp_path.iterdir()) == ([file] if file.exists() else [])
+
+
+def test_network_prepares_only_open_edges_in_plan_order(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    tracks = pool(monkeypatch, {"ab": .78, "bc": .79, "cd": .80, "ef": .92, "fg": .92, "gh": .92,
+                                "ij": .89, "jk": .89, "kl": .89}, ["8A", "9A"] * 6)
+    session = SimpleNamespace(workers=4, upcoming=iter(()))
+    monkeypatch.setattr(verified, "_render_session", lambda *_: nullcontext(session))
+    monkeypatch.setattr(verified, "beam_orders", lambda *a, **kw: iter([(4, 5, 6, 7), (8, 9, 10, 11)]))
+    visits = {}
+
+    def render(r, p, plan, first, second):
+        visits[first.fileName] = [s.track_a_path for s in session.upcoming]
+        return True, {}
+
+    monkeypatch.setattr(verified, "_render_with_evidence", render)
+    result = _generate(tracks, "abcd", render_audio=True, previous_songs=())
+    assert [t.fileName for t in result.tracks] == list("efgh")
+    assert visits["e"] == [tracks[k].filePath for k in "fg"]
+    assert visits["f"] == [tracks["g"].filePath]
+    assert not visits["g"]
+
+
+@pytest.mark.parametrize("state", ["queued", "running", "finished"])
+def test_overdue_prefetch_only_times_out_when_requested(monkeypatch, tmp_path, state):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    from hpg_core.transition_spec import TransitionClipSpec
+
+    source = tmp_path / "source.wav"
+    source.touch()
+    first, slow, other = [TransitionClipSpec(str(source), str(source), i, 0., 2.) for i in (1., 2., 3.)]
+    clock = [0.]
+    delayed = Future()
+
+    class Pool:
+        def __init__(self, max_workers):
+            assert max_workers == 2
+
+        def submit(self, worker, args):
+            if args[0] == slow:
+                return delayed
+            done = Future()
+            done.set_result(args[0])
+            return done
+
+        def shutdown(self, **kwargs):
+            delayed.cancel()
+
+    monkeypatch.setattr(verified, "ProcessPoolExecutor", Pool)
+    monkeypatch.setattr(verified, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    target = str(tmp_path / "out.wav")
+    with verified._render_session(True, None, workers=2) as render:
+        render.upcoming = iter([slow])
+        assert render(first, target) == first
+        if state != "queued":
+            assert delayed.set_running_or_notify_cancel()
+        clock[0] = 60.1
+        if state == "finished":
+            delayed.set_result(slow)
+        assert render(other, target) == other
+        assert delayed.cancelled() == (state == "queued")
+        with pytest.raises(TimeoutError, match="Zeitlimit"):
+            render(slow, target)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_prefetch_validates_both_sources_and_limits_the_horizon(monkeypatch, tmp_path, side):
+    from concurrent.futures import Future
+    from pathlib import Path
+    from hpg_core.transition_spec import TransitionClipSpec
+
+    files = [tmp_path / str(i) for i in range(7)]
+    for file in files:
+        file.touch()
+    specs = [TransitionClipSpec(str(a), str(b), i+1., 1., 2.) for i, (a, b) in enumerate(zip(files, files[1:]))]
+    started = []
+
+    class Pool:
+        def __init__(self, max_workers):
+            assert max_workers == 2
+        def submit(self, worker, args):
+            spec, destination, _ = args
+            started.append(spec)
+            Path(destination).touch()
+            done = Future()
+            done.set_result(None)
+            return done
+        def shutdown(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(verified.os, "cpu_count", lambda: 4)
+    monkeypatch.setattr(verified, "ProcessPoolExecutor", Pool)
+    with verified._render_session(True, None) as render:
+        render.upcoming = iter(specs[1:])
+        render(specs[0], str(tmp_path / "test.wav"))
+        assert started == specs[:2]
+        render.upcoming = iter(specs[1:])
+        render(specs[0], str(tmp_path / "test.wav"))
+        assert started == [specs[0], specs[1], specs[0]]
+        files[1 + side].write_bytes(b"changed")
+        with pytest.raises(verified.TransitionSourceError, match="Quelle|quelle") as exc:
+            render(specs[1], str(tmp_path / "test.wav"))
+        from types import SimpleNamespace
+        tracks = [SimpleNamespace(filePath=str(file)) for file in files[1:3]]
+        assert verified._source_index(exc.value, *tracks) == side
