@@ -29,7 +29,7 @@ SQLAlchemy==2.0.51 # Direkt importiert in rekordbox_importer.py (joinedload)
 pyrekordbox==0.4.4 # Optional zur Laufzeit: Rekordbox-Datenbank-Import
 
 # Signal-Processing
-scipy==1.13.1      # Required for transition_renderer
+scipy==1.18.1      # Required for transition_renderer
 pedalboard==0.9.24 # Transition-Effekte & Dynamik
 pyloudnorm==0.2.0  # EBU R128 / ITU-R BS.1770 Loudness (LUFS)
 
