@@ -13,6 +13,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import queue
 import secrets
 import socket
 import struct
@@ -453,6 +454,18 @@ class CueClient:
             result = self._path_job('deep_features', dict(parameters, cpu_fallback=True), timeout_s=remaining)
         return result
 
+    def _connect(self, deadline):
+        sock = socket.socket()
+        try:
+            connect_timeout = min(2.0, max(0.05, deadline - time.monotonic()))
+            sock.settimeout(connect_timeout)
+            sock.connect(self.address)
+            sock.settimeout(.05)
+            return sock
+        except Exception:
+            sock.close()
+            raise
+
     def _path_job(self, job, parameters, *, timeout_s):
         """Pfadauftrag am begrenzten Broker, eigener Einmalprozess ohne PCM-Wire."""
         if self.error:
@@ -471,9 +484,7 @@ class CueClient:
         request = uuid.uuid4().hex
         try:
             _check(deadline, None)
-            with socket.socket() as sock:
-                sock.settimeout(.05)
-                sock.connect(self.address)
+            with self._connect(deadline) as sock:
                 _send(sock, _json(dict(token=self.token, generation=self.generation,
                     request=request, deadline=deadline)), min(deadline, time.monotonic()+2), None)
                 if _receive(sock, MAX_HEADER, deadline, None) != b'READY':
@@ -504,9 +515,7 @@ class CueClient:
         request = uuid.uuid4().hex
         try:
             _check(deadline, None)
-            with socket.socket() as sock:
-                sock.settimeout(.05)
-                sock.connect(self.address)
+            with self._connect(deadline) as sock:
                 _send(sock, _json(dict(token=self.token, generation=self.generation, request=request,
                                        deadline=deadline)), min(deadline, time.monotonic()+2), None)
                 if _receive(sock, MAX_HEADER, deadline, None) != b'READY':
@@ -535,9 +544,7 @@ class CueClient:
         request = uuid.uuid4().hex
         try:
             _check(deadline, None)
-            with socket.socket() as sock:
-                sock.settimeout(.05)
-                sock.connect(self.address)
+            with self._connect(deadline) as sock:
                 _send(sock, _json(dict(token=self.token, generation=self.generation, request=request,
                                        deadline=deadline)), min(deadline, time.monotonic()+2), None)
                 if _receive(sock, MAX_HEADER, deadline, None) != b'READY':
@@ -570,8 +577,9 @@ class CueServiceOwner:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._generations = {}
-        self._thread = self._listener = None
+        self._thread = self._listener = self._acceptor = None
         self._threads = []
+        self._queue = queue.Queue()
         self._lanes = [None] * max_workers
         self._active = [None] * max_workers
         self._error = None
@@ -601,13 +609,17 @@ class CueServiceOwner:
                 try:
                     listener = socket.socket()
                     listener.bind(('127.0.0.1', 0))
-                    listener.listen(4)
+                    listener.listen(64)
                     listener.settimeout(.05)
                     self._listener = listener
+                    self._acceptor = threading.Thread(
+                        target=self._accept_loop, daemon=True,
+                        name='hpg-cue-acceptor')
                     self._threads = [threading.Thread(
                         target=self._serve, args=(index,), daemon=True,
                         name=f'hpg-cue-broker-{index}') for index in range(self.max_workers)]
                     self._thread = self._threads[0]
+                    self._acceptor.start()
                     for thread in self._threads:
                         thread.start()
                     logger.info('Cue-Service: %d parallele Modellprozesse maximal', self.max_workers)
@@ -615,7 +627,7 @@ class CueServiceOwner:
                     if listener is not None:
                         listener.close()
                     self._error = f'service_bind_error:{type(error).__name__}'
-            return CueClient(self._listener.getsockname() if self._listener else None,
+            return CueClient(self._listener.getsockname() if self._listener and self._error is None else None,
                              self._token, generation, self.config, self._error)
 
     def cancel_generation(self, generation):
@@ -625,13 +637,63 @@ class CueServiceOwner:
             if event:
                 event.set()
 
+    def _accept_loop(self):
+        consecutive_errors = 0
+        try:
+            while not self._stop.is_set():
+                listener = self._listener
+                if listener is None or listener.fileno() == -1:
+                    break
+                try:
+                    sock, _ = listener.accept()
+                except socket.timeout:
+                    consecutive_errors = 0
+                    continue
+                except OSError as error:
+                    if self._stop.is_set() or listener.fileno() == -1:
+                        break
+                    consecutive_errors += 1
+                    if consecutive_errors >= 20:
+                        with self._lock:
+                            if self._error is None:
+                                self._error = f'service_accept_error:{type(error).__name__}'
+                        self._stop.set()
+                        logger.error('Cue-Annahme dauerhaft fehlgeschlagen: %s', type(error).__name__)
+                        break
+                    self._stop.wait(0.05)
+                    continue
+                consecutive_errors = 0
+                if self._stop.is_set():
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    break
+                self._queue.put(sock)
+        finally:
+            listener = self._listener
+            if listener is not None:
+                try:
+                    listener.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    listener.close()
+                except OSError:
+                    pass
+            self._drain_queue_sockets()
+
     def _serve(self, index):
         while not self._stop.is_set():
             try:
-                sock, _ = self._listener.accept()
-            except socket.timeout:
+                sock = self._queue.get(timeout=.05)
+            except queue.Empty:
                 continue
-            except OSError:
+            if self._stop.is_set():
+                try:
+                    sock.close()
+                except OSError:
+                    pass
                 break
             with sock:
                 with self._lock:
@@ -718,11 +780,26 @@ class CueServiceOwner:
                     with self._lock:
                         self._active[index] = None
 
+    def _drain_queue_sockets(self):
+        drained = []
+        while True:
+            try:
+                drained.append(self._queue.get_nowait())
+            except queue.Empty:
+                break
+        for sock in drained:
+            if sock:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                sock.close()
+
     def close(self):
         with self._lock:
             self._closed = True
             self._stop.set()
-            sockets = (*self._active, self._listener)
+            sockets = list(self._active) + [self._listener]
         for sock in sockets:
             if sock:
                 try:
@@ -731,9 +808,14 @@ class CueServiceOwner:
                     pass
                 sock.close()
         end = time.monotonic() + 3.5
-        for thread in self._threads:
+        if self._acceptor is not None:
+            self._acceptor.join(max(0., end - time.monotonic()))
+        else:
+            self._drain_queue_sockets()
+        for thread in list(self._threads):
             thread.join(max(0., end - time.monotonic()))
-        if any(thread.is_alive() for thread in self._threads):
+        all_threads = ([self._acceptor] if self._acceptor is not None else []) + list(self._threads)
+        if any(thread.is_alive() for thread in all_threads):
             self._error = 'service_cleanup_unconfirmed'
             _terminal_failure.set()
             logger.error('Cue-Broker-Ende unbestätigt; Owner bleibt geschlossen')

@@ -19,7 +19,7 @@ def _track(folder, name, bpm, genre="Psytrance"):
     path = folder / f"{name}.wav"
     path.touch()
     e_minor = name in ("P1", "P2")
-    track = make_track(filePath=str(path), fileName=path.name, title=name, bpm=bpm,
+    track = make_track(filePath=str(path), fileName=path.name, title=name, artist=f"DJ {name}", bpm=bpm,
                        keyNote="E" if e_minor else "A", camelotCode="9A" if e_minor else "8A",
                        genre=genre, detected_genre=genre, analysis_mode="librosa_full_or_tail",
                        bar_position_status="audio_estimate", beatgrid_max_phase_error_ms=1.)

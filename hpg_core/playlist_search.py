@@ -11,7 +11,7 @@ from statistics import fmean
 
 from .genres import resolve_track_genre
 from .models import CAMELOT_MAP, camelot_relation_score, effective_bpm_diff, get_camelot_components
-from .playlist_selection import direction_fits
+from .playlist_selection import direction_fits, track_artists
 from .playlist_strategies import context_bonus, peak_time_target
 from .dj_brain import get_genre_compatibility
 
@@ -148,6 +148,17 @@ def key_stats(tracks, context):
     faults = sum(key_fault(prev, a, b, context)
                  for prev, a, b in zip(["", *codes], codes, codes[1:]))
     return faults, codes.count("")
+
+
+def artist_limit(artists, predecessor=frozenset()):
+    """Jeder andere Titel schafft höchstens eine weitere Lücke für denselben Künstler."""
+    counts = Counter(name for names in artists for name in names)
+    limit, count = len(artists), 0
+    for name, occurrences in counts.items():
+        possible = 2 * (len(artists) - occurrences) + (name not in predecessor)
+        if possible < limit:
+            limit, count = possible, occurrences
+    return limit, count
 
 
 def minimum_run_faults(codes, length):
@@ -338,6 +349,8 @@ def beam_orders(graph, pool, seeds, length, codes, known, max_known, mode, setti
         width = 192 if length <= 30 else 96
     settings = strategy_settings(pool, mode, settings)
 
+    artists = [track_artists(t) for t in pool]
+
     def expand(states, depth):
         # Alle noch erreichbaren Einstiege bleiben für den nächsten Ausstieg verfügbar.
         for path, old, repeats, total, minimum, elapsed, penalty, misses, incoming in states:
@@ -347,6 +360,7 @@ def beam_orders(graph, pool, seeds, length, codes, known, max_known, mode, setti
             wish = target_cost(path, pool, mode, settings, length, elapsed, typical_duration)
             for b, options in graph[a].items():
                 if (b in path or (a, b) in blocked or old + known[b] > max_known
+                        or not artists[a].isdisjoint(artists[b])
                         or (depth > 1 and codes[b] and codes[path[-2]] == codes[a] == codes[b])):
                     continue
                 possible = options if not incoming else tuple(
@@ -412,8 +426,11 @@ def beam_orders(graph, pool, seeds, length, codes, known, max_known, mode, setti
             return
 
 
-def replacements(path, scores, pool, codes, context, mode, tolerance, known, max_known, cancel):
+def replacements(path, scores, pool, codes, context, mode, tolerance, known, max_known, cancel,
+                 *, artists=None, predecessor=frozenset()):
     """Ändert zuerst die schwächsten Übergänge. Alle Positionen und Titel bleiben erreichbar."""
+    if artists is None:
+        artists = [track_artists(t) for t in pool]
     used = set(path)
     old = sum(known[i] for i in path)
     positions = sorted(range(len(path)), key=lambda i: min(scores[max(0, i-1):i+1], default=100))
@@ -422,6 +439,10 @@ def replacements(path, scores, pool, codes, context, mode, tolerance, known, max
         for i in range(len(pool)):
             cancel()
             if i in used or old - known[path[pos]] + known[i] > max_known:
+                continue
+            left = artists[path[pos-1]] if pos else predecessor
+            if not artists[i].isdisjoint(left) or (
+                    pos+1 < len(path) and not artists[i].isdisjoint(artists[path[pos+1]])):
                 continue
             trial = (*path[:pos], i, *path[pos+1:])
             neighbors = trial[max(0, pos-1):pos+2]

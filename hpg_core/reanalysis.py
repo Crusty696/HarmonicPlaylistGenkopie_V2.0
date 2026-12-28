@@ -163,7 +163,7 @@ def _summary(track):
                 usable=reason is None, reason=reason, grid_source=track.beatgrid_source)
 
 
-def _replace(path, track, status, cancel):
+def _replace(path, track, status, cancel, previous=None):
     if track is None:
         if status.startswith("[TIMEOUT]"):
             raise TimeoutError()
@@ -180,6 +180,9 @@ def _replace(path, track, status, cancel):
                 track.rekordbox_signature, analysis.read_collection_metadata(path))):
         raise ValueError("Die Datei oder ihre Analysedaten haben sich geändert.")
     after = _summary(track)
+    if previous and previous["usable"] and not after["usable"]:
+        # Davids Entscheidung: Ein nutzbarer Titel wird durch Neurechnen nie gesperrt.
+        raise ValueError(f"Die neue wäre gesperrt ({after['reason']}).")
     if not caching.cache_track(key, track, replace_cancel=cancel):
         raise ValueError("Die neue Analyse konnte nicht sicher gespeichert werden.")
     return after
@@ -227,7 +230,7 @@ def reanalyze(paths, *, cancel, progress=None, use_rekordbox: bool) -> tuple[Rea
         if not failure and not cancel.is_set():
             try:
                 check_source(path, track)
-                after = _replace(path, track, status, cancel)
+                after = _replace(path, track, status, cancel, before.get(path))
             except TimeoutError:
                 failure = "Die Zeit für diesen Titel ist abgelaufen."
             except ValueError as error:

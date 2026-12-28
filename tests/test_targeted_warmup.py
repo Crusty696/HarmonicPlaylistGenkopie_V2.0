@@ -11,7 +11,7 @@ def test_warmup_recovers_at_57_by_reordering_required_tracks(monkeypatch, tmp_pa
     # Nur 57 und 58 teilen ein Tempo. Beide müssen in die Liste.
     tracks = [
         make_track(filePath=str(tmp_path / f"{i}.wav"), fileName=f"{i}.wav",
-                   title=f"Song {i}", artist="DJ", genre="Psytrance", detected_genre="Psytrance",
+                   title=f"Song {i}", artist=f"DJ {i}", genre="Psytrance", detected_genre="Psytrance",
                    bpm=135 + (57 if i == 58 else i) / 10)
         for i in range(1, 63)
     ]

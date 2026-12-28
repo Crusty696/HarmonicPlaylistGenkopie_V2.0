@@ -964,8 +964,9 @@ class PlaylistGenerationWorker(QThread):
                     not direction_fits(a, b, self.mode) for a, b in zip(preferred, preferred[1:])
                 )
                 settings = {**(self.advanced_params or {}), **context}
+                from .playlist_selection import artist_issues
                 faults, unknown = key_stats(preferred, settings)
-                if (wrong_direction or faults or (self.verify_audio and preferred)
+                if (wrong_direction or faults or (self.verify_audio and preferred) or artist_issues(preferred)
                         or (not self.verify_audio and (repeats or not transitions_fit(result)))):
                     progress.update(())
                     result = generate_verified_set(

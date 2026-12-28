@@ -21,6 +21,7 @@ from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
 from typing import List, Callable, Optional
 from .models import Track
 from . import config
+from . import logging_config
 
 logger = logging.getLogger(__name__)
 
@@ -53,18 +54,24 @@ def _create_executor(max_workers: int, cue_owner=None, *, use_rekordbox=True) ->
     stat = root.lstat()
     identity = (stat.st_dev, stat.st_ino)
     cue_client = cue_owner.register_generation() if cue_owner else None
+    log_bridge = logging_config.WorkerLogBridge()
+    log_bridge.start()
     try:
         executor = ProcessPoolExecutor(
-            max_workers=max_workers, initializer=_worker_init, initargs=(str(root), cue_client, use_rekordbox)
+            max_workers=max_workers,
+            initializer=_worker_init,
+            initargs=(str(root), cue_client, use_rekordbox, log_bridge.queue),
         )
     except BaseException:
         # Der Executor-Konstruktor startet noch keine Worker; Submit tut dies erst.
+        log_bridge.stop()
         _remove_owned_cache(root, identity)
         raise
     executor._hpg_cue_owner = cue_owner
     executor._hpg_cue_generation = cue_client.generation if cue_client else None
     executor._hpg_cache_root = root
     executor._hpg_cache_identity = identity
+    executor._hpg_log_bridge = log_bridge
     return executor
 
 
@@ -102,6 +109,10 @@ def _shutdown_executor(executor: ProcessPoolExecutor) -> None:
                     _cleanup_warning("Child-Status nicht lesbar: %s", error)
             else:
                 ended = False
+        log_bridge = getattr(executor, "_hpg_log_bridge", None)
+        if log_bridge is not None:
+            executor._hpg_log_bridge = None
+            log_bridge.stop()
         root = getattr(executor, "_hpg_cache_root", None)
         if root is not None:
             if ended:
@@ -221,13 +232,15 @@ def _lower_own_priority() -> None:
         kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x4000)  # BELOW_NORMAL
 
 
-def _worker_init(cache_root: str, cue_client=None, use_rekordbox=True) -> None:
+def _worker_init(cache_root: str, cue_client=None, use_rekordbox=True, log_queue=None) -> None:
     """AUDIT-FIX P-01 (2026-07-24): Prozess-Initializer — waermt die
     Rekordbox-Importer-Singleton (kompletter master.db-Scan) EINMAL pro
     Worker-Prozess statt bei jedem ersten analyze_track-Aufruf. Zusammen mit
     groesseren Batches (weniger Pool-Neustarts) spart das bei grossen
     Rekordbox-Libraries einen Grossteil der Anlaufzeit."""
     _lower_own_priority()
+    if log_queue is not None:
+        logging_config.configure_worker_logging(log_queue)
     cache = tempfile.mkdtemp(
         prefix=f"worker-{os.getpid()}-{uuid.uuid4().hex}-", dir=cache_root
     )
@@ -258,15 +271,16 @@ def _analyze_track_wrapper(file_path: str, deadline: float | None = None,
     Returns:
         Track object or None if analysis failed
     """
-    try:
-        from .analysis import analyze_track
-        with cue_service.request_deadline(deadline):
-            if not use_rekordbox:
-                return analyze_track(file_path, cache_policy=cache_policy, use_rekordbox=False)
-            return analyze_track(file_path, cache_policy=cache_policy)
-    except Exception as e:
-        logger.error(f"Worker fehlgeschlagen fuer {os.path.basename(file_path)}: {e}")
-        return None
+    with logging_config.track_log_context(file_path):
+        try:
+            from .analysis import analyze_track
+            with cue_service.request_deadline(deadline):
+                if not use_rekordbox:
+                    return analyze_track(file_path, cache_policy=cache_policy, use_rekordbox=False)
+                return analyze_track(file_path, cache_policy=cache_policy)
+        except Exception as e:
+            logger.error(f"Worker fehlgeschlagen fuer {os.path.basename(file_path)}: {e}")
+            return None
 
 
 class ParallelAnalyzer:

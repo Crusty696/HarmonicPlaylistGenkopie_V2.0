@@ -352,3 +352,345 @@ def test_generation_accepts_more_than_max_candidates_requests(monkeypatch):
         rejected = worker_request(client)
         assert rejected[0]['status'] == 'unavailable'
         assert rejected[0]['reason'].startswith('service_error')
+
+
+@pytest.mark.parametrize('count', [12, 24])
+def test_concurrent_12_and_24_requests_all_served_without_connect_timeout(monkeypatch, count):
+    """Teil A + Nachbesserung 2 Punkt 4: 12 und 24 gleichzeitige Anfragen (score, score_beats 44.1 kHz, _path_job) mit Kennung je Auftrag."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    active = [0]
+    peak = [0]
+    lock = threading.Lock()
+
+    class SlowLane:
+        pid = None
+
+        def __init__(self, module, *args, **kwargs):
+            self.module = module
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+        def call(self, payload, **kwargs):
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            try:
+                time.sleep(0.08)
+                if self.module == 'hpg_core.ai_models.deep_feature_worker':
+                    req = cs._load(payload)
+                    return cs._json({'status': 'ok', 'tag': req['tag']})
+                header, _ = cs._decode_job(payload)
+                idx = int(header['window_start_s'])
+                if header.get('job') == 'beat':
+                    return cs._json(cs._beat_failure_window(
+                        header['window_start_s'], 1.0, 'missing_model', f'beat_probe_{idx}'
+                    ))
+                return cs._json(cs._diagnostics(header['candidates'], f'cue_probe_{idx}'))
+            finally:
+                with lock:
+                    active[0] -= 1
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cs, 'OwnedModelProcess', SlowLane)
+    audio_22k = np.zeros(44100, np.float32)
+    audio_44k = np.zeros(44100, np.float32)
+    barrier = threading.Barrier(count)
+
+    with cs.CueServiceOwner(max_workers=2) as owner:
+        client = owner.register_generation()
+
+        def run_one(idx):
+            barrier.wait(timeout=5.0)
+            with cs.request_deadline(time.monotonic() + 20.0):
+                kind = idx % 3
+                if kind == 0:
+                    res = client.score(
+                        audio_22k, 22050, [dict(start_s=float(idx) + 1., kind=1, mood=1)],
+                        window_start_s=float(idx), track_duration_s=float(idx + 3), verified_grid=True,
+                    )
+                    return ('score', idx, res[0]['reason'])
+                if kind == 1:
+                    res = client.score_beats(
+                        audio_44k, 44100, window_start_s=float(idx), track_duration_s=float(idx + 2),
+                    )
+                    inner = [(item['status'], item['reason']) for item in res['results']]
+                    return ('beats', idx, (res['status'], inner))
+                res = client._path_job('deep_features', {'tag': f'path_probe_{idx}'}, timeout_s=10.0)
+                return ('path', idx, res)
+
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            outcomes = list(pool.map(run_one, range(count)))
+
+    assert peak[0] <= 2
+    assert len(outcomes) == count
+    for kind, idx, val in outcomes:
+        if kind == 'score':
+            assert val == f'cue_probe_{idx}', outcomes
+        elif kind == 'beats':
+            status, inner = val
+            assert status == 'evaluated', outcomes
+            assert inner == [('missing_model', f'beat_probe_{idx}'), ('missing_model', f'beat_probe_{idx}')], outcomes
+        else:
+            assert val == {'status': 'ok', 'tag': f'path_probe_{idx}'}, outcomes
+
+
+def test_dead_client_in_queue_and_owner_close_never_hang(monkeypatch):
+    """Teil A: Toter Client in Warteschlange blockiert nicht; Owner-Close entsperrt Wartende sofort."""
+    import socket
+    from concurrent.futures import ThreadPoolExecutor
+
+    release = threading.Event()
+    entered = threading.Event()
+
+    class BlockingLane:
+        pid = None
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def call(self, payload, *, cancel_event=None, **kwargs):
+            entered.set()
+            end = time.monotonic() + 5.0
+            while not release.is_set() and time.monotonic() < end:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError('cancelled')
+                release.wait(timeout=0.02)
+            header, _ = cs.decode_audio(payload)
+            return cs._json(cs._diagnostics(header['candidates'], 'alive_ok'))
+
+        def close(self):
+            release.set()
+
+    monkeypatch.setattr(cs, 'OwnedModelProcess', BlockingLane)
+    audio = np.zeros(44100, np.float32)
+
+    with cs.CueServiceOwner(max_workers=1) as owner:
+        client = owner.register_generation()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            first = pool.submit(
+                lambda: client.score(
+                    audio, 22050, [dict(start_s=1., kind=1, mood=1)],
+                    window_start_s=0., track_duration_s=2., verified_grid=True,
+                )
+            )
+            assert entered.wait(timeout=5.0)
+
+            # Toter Client verbindet und trennt sofort in der Warteschlange
+            dead = socket.socket()
+            dead.connect(client.address)
+            dead.close()
+
+            # Nachfolger warten in der Queue
+            after = [
+                pool.submit(
+                    lambda: client.score(
+                        audio, 22050, [dict(start_s=1., kind=1, mood=1)],
+                        window_start_s=0., track_duration_s=2., verified_grid=True,
+                    )
+                )
+                for _ in range(3)
+            ]
+            release.set()
+            assert first.result(timeout=5.0)[0]['reason'] == 'alive_ok'
+            for fut in after:
+                assert fut.result(timeout=5.0)[0]['reason'] == 'alive_ok'
+
+    # Owner-Close waehrend wartendem Client: sofortiges Ende (< 2 s)
+    entered.clear()
+    release.clear()
+    owner2 = cs.CueServiceOwner(max_workers=1)
+    client2 = owner2.register_generation()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(
+            lambda: client2.score(
+                audio, 22050, [dict(start_s=1., kind=1, mood=1)],
+                window_start_s=0., track_duration_s=2., verified_grid=True,
+            )
+        )
+        assert entered.wait(timeout=5.0)
+        f2 = pool.submit(
+            lambda: client2.score(
+                audio, 22050, [dict(start_s=1., kind=1, mood=1)],
+                window_start_s=0., track_duration_s=2., verified_grid=True,
+            )
+        )
+        time.sleep(0.05)
+        t0 = time.monotonic()
+        owner2.close()
+        res2 = f2.result(timeout=3.0)
+        assert (time.monotonic() - t0) < 2.5
+        assert res2[0]['status'] == 'unavailable'
+        f1.result(timeout=3.0)
+
+
+
+def test_close_drains_socket_enqueued_between_stop_and_acceptor_join():
+    """Nachbesserung Punkt 1 + 3: Socket, den der Acceptor waehrend close() einreiht, wird im Acceptor-finally geschlossen."""
+    with cs.CueServiceOwner(max_workers=1) as owner:
+        client = owner.register_generation()
+        orig_put = owner._queue.put
+        entered_put = threading.Event()
+        release_put = threading.Event()
+
+        def delayed_put(item, *args, **kwargs):
+            entered_put.set()
+            release_put.wait(timeout=2.0)
+            return orig_put(item, *args, **kwargs)
+
+        owner._queue.put = delayed_put
+
+        raw_client = socket.create_connection(client.address, timeout=2.0)
+        try:
+            assert entered_put.wait(timeout=2.0), "Acceptor hat delayed_put nicht erreicht"
+            closer = threading.Thread(target=owner.close)
+            closer.start()
+            # Warte bis close() _stop gesetzt hat, dann erst in _queue.put einreihen
+            deadline = time.monotonic() + 2.0
+            while not owner._stop.is_set() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            release_put.set()
+            closer.join(timeout=3.0)
+            assert not closer.is_alive()
+            raw_client.settimeout(0.5)
+            try:
+                data = raw_client.recv(16)
+                assert data == b"", f"Erwartet EOF nach close(), erhalten: {data!r}"
+            except ConnectionResetError:
+                pass
+            assert owner._queue.empty()
+        finally:
+            release_put.set()
+            raw_client.close()
+
+
+
+def test_acceptor_survives_transient_oserror_and_fails_visibly_on_persistent_error(monkeypatch):
+    """Nachbesserung 2 Punkt 2: Einmaliger accept-OSError laesst Owner weiterlaufen; 20 in Folge schliessen ihn sichtbar."""
+    class FastLane:
+        pid = None
+        def __init__(self, *args, **kwargs):
+            pass
+        def call(self, payload, **kwargs):
+            header, _ = cs._decode_job(payload)
+            return cs._json(cs._diagnostics(header['candidates'], 'accept_ok'))
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cs, 'OwnedModelProcess', FastLane)
+    audio = np.zeros(44100, np.float32)
+
+    # (a) Einmaliger voruebergehender ConnectionAbortedError
+    with cs.CueServiceOwner(max_workers=1) as owner:
+        client = owner.register_generation()
+        real_listener = owner._listener
+        failed_once = [False]
+        fail_done = threading.Event()
+
+        class _FlakyListener:
+            def accept(self):
+                if not failed_once[0]:
+                    failed_once[0] = True
+                    fail_done.set()
+                    raise ConnectionAbortedError("transient")
+                return real_listener.accept()
+            def __getattr__(self, name):
+                return getattr(real_listener, name)
+
+        owner._listener = _FlakyListener()
+        assert fail_done.wait(timeout=2.0)
+        with cs.request_deadline(time.monotonic() + 5.0):
+            res = client.score(
+                audio, 22050, [dict(start_s=1., kind=1, mood=1)],
+                window_start_s=0., track_duration_s=2., verified_grid=True,
+            )
+        assert res[0]['reason'] == 'accept_ok'
+        assert owner._acceptor.is_alive()
+
+    # (b) Dauerhafter accept-Fehler macht Owner sichtbar unbrauchbar
+    with cs.CueServiceOwner(max_workers=1) as owner:
+        client = owner.register_generation()
+        real_listener = owner._listener
+
+        class _AlwaysFailListener:
+            def accept(self):
+                raise OSError("persistent accept failure")
+            def __getattr__(self, name):
+                return getattr(real_listener, name)
+
+        owner._listener = _AlwaysFailListener()
+        owner._acceptor.join(timeout=3.0)
+        assert not owner._acceptor.is_alive(), "Acceptor muss nach dauerhaftem Fehler enden"
+        assert owner._error and owner._error.startswith('service_accept_error:')
+        assert owner._stop.is_set()
+        assert real_listener.fileno() == -1
+        # Der nächste Analysepool startet trotzdem und bekommt den Fehler sofort genannt.
+        later = owner.register_generation()
+        assert later.address is None and later.error == owner._error
+
+
+def test_terminal_model_error_unblocks_waiting_clients_before_deadline(monkeypatch):
+    """Nachbesserung 2 Punkt 3: ModelProcessCleanupError schliesst Listener und wartende Sockets sofort."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered = threading.Event()
+    trigger_crash = threading.Event()
+
+    class CrashingLane:
+        pid = None
+        def __init__(self, *args, **kwargs):
+            pass
+        def call(self, payload, **kwargs):
+            entered.set()
+            trigger_crash.wait(timeout=3.0)
+            raise cs.ModelProcessCleanupError("simulated cleanup failure")
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cs, 'OwnedModelProcess', CrashingLane)
+    audio = np.zeros(44100, np.float32)
+
+    try:
+        with cs.CueServiceOwner(max_workers=1) as owner:
+            client = owner.register_generation()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(
+                    lambda: client.score(
+                        audio, 22050, [dict(start_s=1., kind=1, mood=1)],
+                        window_start_s=0., track_duration_s=2., verified_grid=True,
+                    )
+                )
+                assert entered.wait(timeout=2.0)
+
+                # Zweiter Client wartet in der Queue mit langer Frist (10 s)
+                started = time.monotonic()
+                def waiting_request():
+                    with cs.request_deadline(time.monotonic() + 10.0):
+                        return client.score(
+                            audio, 22050, [dict(start_s=1., kind=1, mood=1)],
+                            window_start_s=0., track_duration_s=2., verified_grid=True,
+                        )
+                f2 = pool.submit(waiting_request)
+                # Kurz warten bis Client 2 in der Queue liegt
+                deadline = time.monotonic() + 2.0
+                while owner._queue.empty() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert not owner._queue.empty(), "Client 2 nicht in Queue angekommen"
+
+                trigger_crash.set()
+                res2 = f2.result(timeout=2.0)
+                elapsed = time.monotonic() - started
+                f1.result(timeout=2.0)
+
+            assert elapsed < 2.0, f"Wartender Client hing bis zur Frist: {elapsed:.2f}s"
+            assert res2[0]['reason'].startswith('service_error:')
+            assert owner._queue.empty()
+    finally:
+        cs._terminal_failure.clear()

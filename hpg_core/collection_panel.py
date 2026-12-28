@@ -372,7 +372,8 @@ class CollectionDialog(QDialog):
                 self,
                 "Rekordbox nicht lesbar",
                 f"Rekordbox ist gerade gesperrt oder nicht lesbar. Es wird ohne Rekordbox-Daten "
-                f"neu gerechnet; das Ergebnis kann schlechter sein.\n\n"
+                f"neu gerechnet; das Ergebnis kann schlechter sein. Würde ein nutzbarer Titel "
+                f"dadurch gesperrt, bleibt seine alte Analyse.\n\n"
                 f"Trotzdem {label} neu analysieren? Nicht gewählte Titel bleiben unverändert.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,

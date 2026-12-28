@@ -20,7 +20,7 @@ def library(tmp_path, monkeypatch):
         path.write_bytes(b"synthetic source")
         # Beim Einfügen bleiben beide Anschlüsse und die Folge X–B–Y zulässig.
         e_minor = name in ("C", "X")
-        tracks[name] = make_track(filePath=str(path), fileName=name, title=name, bpm=bpm,
+        tracks[name] = make_track(filePath=str(path), fileName=name, title=name, artist=f"DJ {name}", bpm=bpm,
                                   keyNote="E" if e_minor else "A", camelotCode="9A" if e_minor else "8A")
     return tracks
 

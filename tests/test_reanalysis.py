@@ -266,6 +266,26 @@ def test_replace_is_durable_across_all_readers(library, api, monkeypatch):
     assert {t.filePath: t.bpm for t in load_replacement_library(SimpleNamespace(tracks=[_track(b)]))}[a] == 133.
 
 
+@pytest.mark.parametrize("old_blocked,new_blocked,status", [
+    (False, True, "kept"), (True, True, "replaced"), (True, False, "replaced"), (False, False, "replaced")])
+def test_usable_title_is_never_replaced_by_a_blocked_one(library, api, monkeypatch, old_blocked, new_blocked, status):
+    path = library.paths[1]
+    monkeypatch.setattr(api, "track_usability_reason",
+                        lambda track: "Takt nicht sicher erkannt" if (
+                            old_blocked if track.bpm == 128. else new_blocked) else None)
+    before = _rows()
+    _simulate(api, monkeypatch, lambda path, rb_ok: (_finish(_track(path, bpm=133.)), "ok"))
+    result, = api.reanalyze([path], use_rekordbox=False, cancel=Event())
+    assert result.status == status and result.before["usable"] is (not old_blocked)
+    if status == "kept":
+        assert _rows() == before and result.after is None
+        assert result.message == ("Alte Analyse behalten. Die neue wäre gesperrt (Takt nicht sicher erkannt).")
+        with closing(sqlite3.connect(caching.CACHE_FILE)) as db:
+            assert db.execute("SELECT count(*) FROM cache_history").fetchone() == (0,)
+    else:
+        assert result.after["usable"] is (not new_blocked) and _rows() != before
+
+
 @pytest.mark.parametrize("failure", ["degraded", "timeout", "foreign", "changed", "producer", "readback", "cancel"])
 def test_no_false_success_or_partial_write(library, api, monkeypatch, failure):
     a, b, _ = library.paths

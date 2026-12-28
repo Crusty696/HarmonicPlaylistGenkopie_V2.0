@@ -11,10 +11,14 @@ Einmalig beim App-Start:
     setup_logging("DEBUG")   # Volle Debug-Ausgabe
 """
 
+from contextlib import contextmanager
 import logging
 import logging.handlers
+import multiprocessing as mp
 import os
+import queue
 import sys
+import threading
 from pathlib import Path
 
 # === Konfiguration ===
@@ -182,3 +186,153 @@ def get_debug_logger(name):
       logger = get_debug_logger(__name__)
   """
   return logging.getLogger(name)
+
+
+# === Worker-Logging-Bruecke (Analyseprozesse -> Hauptprozess -> hpg.log) ===
+_track_log_state = threading.local()
+_track_log_lock = threading.Lock()
+_process_track_name = None
+
+
+@contextmanager
+def track_log_context(file_path):
+  """Bindet den aktuellen Dateinamen (nie den vollen Pfad) an Warnungen/Fehler dieses Workers."""
+  global _process_track_name
+  previous_thread = getattr(_track_log_state, "track_name", None)
+  name = os.path.basename(os.fspath(file_path)) if file_path else None
+  resolved = name or None
+  _track_log_state.track_name = resolved
+  with _track_log_lock:
+    previous_process = _process_track_name
+    _process_track_name = resolved
+  try:
+    yield
+  finally:
+    _track_log_state.track_name = previous_thread
+    with _track_log_lock:
+      _process_track_name = previous_process
+
+
+class _WorkerQueueHandler(logging.handlers.QueueHandler):
+  """Sendet nur WARNING+ aus Analyseprozessen an den Hauptprozess; nie blockierend."""
+
+  def __init__(self, log_queue):
+    super().__init__(log_queue)
+    self.setLevel(logging.WARNING)
+
+  def prepare(self, record):
+    # Nachricht und Traceback vor dem Picklen im Worker aufloesen.
+    msg = record.getMessage()
+    if record.exc_info and not record.exc_text:
+      record.exc_text = logging.Formatter().formatException(record.exc_info)
+    track_name = getattr(_track_log_state, "track_name", None)
+    if not track_name:
+      with _track_log_lock:
+        track_name = _process_track_name
+    if track_name and f"[{track_name}]" not in msg:
+      msg = f"[{track_name}] {msg}"
+    prepared = logging.LogRecord(
+      name=record.name,
+      level=record.levelno,
+      pathname=record.pathname,
+      lineno=record.lineno,
+      msg=msg,
+      args=None,
+      exc_info=None,
+      func=record.funcName,
+      sinfo=record.stack_info,
+    )
+    prepared.created = record.created
+    prepared.msecs = record.msecs
+    prepared.relativeCreated = record.relativeCreated
+    prepared.exc_text = record.exc_text
+    return prepared
+
+  def enqueue(self, record):
+    try:
+      self.queue.put_nowait(record)
+    except Exception:
+      pass
+
+
+def configure_worker_logging(log_queue):
+  """Konfiguriert das Logging eines Analyse-Worker-Prozesses (nur WARNING+ ueber Queue)."""
+  root = logging.getLogger()
+  for handler in root.handlers[:]:
+    root.removeHandler(handler)
+    try:
+      handler.close()
+    except Exception:
+      pass
+  root.setLevel(logging.WARNING)
+  root.addHandler(_WorkerQueueHandler(log_queue))
+
+
+class WorkerLogBridge:
+  """Empfaengt WARNING+-Records eines Worker-Pools und schreibt sie im Hauptprozess in hpg.log."""
+
+  def __init__(self):
+    self.queue = mp.Queue()
+    self._stop_event = threading.Event()
+    self._thread = None
+
+  def start(self):
+    if self._thread is not None:
+      return
+    self._thread = threading.Thread(
+      target=self._run, daemon=True, name="hpg-worker-log-bridge"
+    )
+    self._thread.start()
+
+  @staticmethod
+  def _dispatch(record):
+    if not isinstance(record, logging.LogRecord) or record.levelno < logging.WARNING:
+      return
+    root = logging.getLogger()
+    for handler in tuple(root.handlers):
+      try:
+        if record.levelno >= handler.level:
+          handler.handle(record)
+      except Exception:
+        pass
+
+  _MAX_CONSECUTIVE_DECODE_ERRORS = 20
+
+  def _run(self):
+    consecutive_errors = 0
+    while True:
+      try:
+        if self._stop_event.is_set():
+          record = self.queue.get_nowait()
+        else:
+          record = self.queue.get(timeout=0.05)
+      except queue.Empty:
+        if self._stop_event.is_set():
+          break
+        continue
+      except (OSError, EOFError):
+        break
+      except Exception:
+        consecutive_errors += 1
+        if consecutive_errors >= self._MAX_CONSECUTIVE_DECODE_ERRORS:
+          break
+        continue
+      consecutive_errors = 0
+      self._dispatch(record)
+
+  def stop(self):
+    self._stop_event.set()
+    thread = self._thread
+    if thread is not None:
+      thread.join(timeout=2.0)
+      if thread.is_alive():
+        return
+      self._thread = None
+    try:
+      self.queue.close()
+    except Exception:
+      pass
+    try:
+      self.queue.cancel_join_thread()
+    except Exception:
+      pass
