@@ -19,7 +19,7 @@ def make_set(*tracks):
 
 @pytest.fixture
 def tracks():
-    result = {name: make_track(filePath=f"{name}.wav", fileName=name, title=name, artist=f"DJ {name}", bpm=bpm)
+    result = {name: make_track(filePath=f"{name}.wav", fileName=name, title=name, bpm=bpm)
               for name, bpm in [("A", 124), ("C", 126), ("B", 130), ("X", 128), ("Y", 130)]}
     # Der Anschluss A–C–X–B muss auch die Tonartregel erfüllen.
     result["C"].keyNote, result["C"].camelotCode = "E", "9A"
@@ -520,7 +520,7 @@ def test_verified_set_offers_other_mixpoints_and_uses_the_chosen_one(monkeypatch
 def test_repair_respects_removed_songs_copies_and_the_half_rule(tracks, action, before):
     from hpg_core.playlist_selection import song_key
     original = make_set(*(tracks[name] for name in before))
-    copy_of_b = make_track(filePath="B.aiff", fileName="B2", title="B", artist=tracks["B"].artist, bpm=128.)
+    copy_of_b = make_track(filePath="B.aiff", fileName="B2", title="B", bpm=128.)
     library = [*(tracks[name] for name in "ACB"), copy_of_b, tracks["X"]]
     for rules in ({"excluded": {song_key(tracks["X"])}},
                   {"previous": {song_key(tracks[name]) for name in "ACX"}}):

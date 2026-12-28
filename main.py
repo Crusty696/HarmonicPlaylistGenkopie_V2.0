@@ -7390,6 +7390,15 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 final_message += (
                     f" | Bekannte Übergänge: {repeats}, davon direkt aufeinanderfolgende Paare: {adjacent_repeats}."
                 )
+            before = getattr(source_worker, "previous_songs", None) if fixed else None
+            if before:
+                from hpg_core.playlist_selection import song_key
+                repeated = sum(song_key(track) in before for track in neues_result.tracks)
+                if repeated:
+                    rotation_warning += (
+                        f" {repeated} von {len(neues_result.tracks)} Titeln waren schon in der letzten Liste, "
+                        "in der Suchzeit fand sich keine Liste nur aus neuen."
+                    )
             if collection_confirmed:
                 unconfirmed = self._unconfirmed_music(audio_evidence)
                 final_message += self._unconfirmed_music_note(unconfirmed)
@@ -8372,7 +8381,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         return self._playlist_history_file().with_name("playlist_last_songs.json")
 
     def _remember_songs(self, tracks, replacing=None, *, locked_previous=None) -> None:
-        """Merkt die aktuelle Liste, damit die nächste mindestens zur Hälfte neu wird.
+        """Merkt die aktuelle Liste, damit die nächste neue Titel bekommt.
 
         Nach einem Austausch (``replacing``) zählen auch die entfernten Titel weiter
         als bekannt. Ein geladenes Set ist keine zuletzt erzeugte Liste.

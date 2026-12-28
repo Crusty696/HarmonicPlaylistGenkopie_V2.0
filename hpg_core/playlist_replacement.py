@@ -24,8 +24,8 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
                       transition_history=None):
     """Search fixed slots jointly. Return a proposal and its source-bound proof.
 
-    ``previous`` sind die Songs der Liste davor: Auch nach dem Austausch bleibt
-    mindestens die Hälfte neu. Unbenutzte Paarungen kommen zuerst.
+    ``previous`` sind die Songs der Liste davor. Sie kommen nur zurück, wenn es zu
+    wenig neue Titel gibt. Unbenutzte Paarungen kommen zuerst.
     """
     n = len(base.tracks)
     slots = frozenset(positions)
@@ -65,10 +65,7 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
     history = transition_history or {}
     changed = {i for i in range(n-1) if i in slots or i+1 in slots}
     context = base.scoring_context_dict()
-    from .playlist_selection import artist_issues, track_artists
     retained_issues = key_issues(base.tracks, context)
-    retained_artists = artist_issues(base.tracks)
-    artists = {item.ordinal: track_artists(item.track) for item in (*base.occurrences, *extras)}
     choices = base.candidate_choice_snapshot_dict()
     ranks, checked = {}, {}
     unavailable = set()
@@ -124,8 +121,6 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
                 continue
             if pos:
                 before = path[-2].track if pos > 1 else None
-                if pos-1 in changed and not artists[path[-1].ordinal].isdisjoint(artists[item.ordinal]):
-                    continue
                 issue = key_issue(before, path[-1].track, track, context)
                 if issue is not None and issue not in retained_issues:
                     continue
@@ -245,13 +240,15 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
     with TemporaryDirectory(prefix="hpg-replace-") as folder, verified._render_session(True, stop) as renderer:
         render = verified._skip_dead_deck_a_windows(renderer)
         clip = Path(folder)/"transition.wav"
-        result = search()
+        # Erst nur neue Titel, dann je einen weiteren aus der letzten Liste zulassen.
+        fewest = max(0, len(slots) - (len(extras) - len(known)))
+        for max_known in range(fewest, min(len(known), max_known) + 1):
+            result = search()
+            if result is not None:
+                break
     if result is None:
         raise ValueError("Kein passender Austausch mit sicheren Anschlüssen und passender Tonart gefunden. "
-                         "Gleicher Künstler direkt hintereinander ist nicht erlaubt. "
                          "Das bisherige Set bleibt erhalten.")
-    if artist_issues(result.tracks) - retained_artists:
-        raise ValueError("Gleicher Künstler direkt hintereinander. Das bisherige Set bleibt erhalten.")
     if key_issues(result.tracks, context) - retained_issues:
         raise ValueError("Der Austausch würde einen neuen Tonartfehler erzeugen. Das bisherige Set bleibt erhalten.")
     faults, unknown = key_stats(result.tracks, context)

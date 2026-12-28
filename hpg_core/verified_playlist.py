@@ -3,7 +3,7 @@ from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import replace
-from functools import lru_cache
+from functools import lru_cache, wraps
 from heapq import nlargest, nsmallest
 from itertools import islice
 from pathlib import Path
@@ -30,12 +30,11 @@ from .playlist import (
 from .playlist_results import PlaylistGenerationResult, TrackOccurrence, TransitionPlan
 from .playlist_selection import (
     _eligible_unique, check_new_songs, check_song_list, direction_fits, required_new,
-    artist_issues, song_key, song_pool, track_artists, transition_history_key,
+    song_key, song_pool, transition_history_key,
 )
 from .playlist_search import (
     NETWORK_TRACKS_PER_POSITION, SearchWinner, beam_orders, key_code, key_fault, key_issue, key_issues, key_stats,
-    artist_limit, list_quality, minimum_run_faults,
-    network_focus, network_options, replacements, strategy_fit, strategy_settings, target_cost,
+    list_merit, list_quality, minimum_run_faults, network_options, replacements, strategy_fit, strategy_settings, target_cost,
 )
 from .theme import MIN_PASSEND_PERCENT
 from .transition_renderer import (
@@ -802,8 +801,6 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
         # liegen und wird dann von der lokalen Paarprüfung nicht erfasst.
         if mixed := mixed_worlds(proposal.tracks):
             raise ValueError(mixed_message(mixed))
-        if action != "reorder" and artist_issues(proposal.tracks) - artist_issues(base.tracks):
-            raise ValueError("Gleicher Künstler direkt hintereinander. Das bisherige Set bleibt erhalten.")
         if action != "reorder" and key_issues(proposal.tracks, context) - key_issues(base.tracks, context):
             raise ValueError("Der Vorschlag würde einen neuen Tonartfehler erzeugen.")
         if verify_audio:
@@ -916,14 +913,10 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
                         calculate_compatibility(item, following, base.bpm_tolerance, **context))
             uses = sum((transition_history or {}).get(transition_history_key(a, b), 0)
                        for a, b in ((anchor, item), (item, following)))
-            return uses, -score, item.track_id
-
-        neighbours = track_artists(anchor) | track_artists(following)
+            return song_key(item) in previous, uses, -score, item.track_id
 
         def bridge_fits(track):
             _check_cancel(cancel_check)
-            if not neighbours.isdisjoint(track_artists(track)):
-                return False
             if not direction_fits(anchor, track, base.mode) or not direction_fits(track, following, base.mode):
                 return False
             # Auch ein neuer Dreierlauf, der erst beim zweiten Folgetitel endet, zählt.
@@ -960,8 +953,7 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
                     continue
                 if proposed is not None:
                     return finish(proposed)
-        raise ValueError("Keinen passenden zusätzlichen Track für beide Übergänge mit passender Tonart gefunden. "
-                         "Gleicher Künstler direkt hintereinander ist nicht erlaubt.")
+        raise ValueError("Keinen passenden zusätzlichen Track für beide Übergänge mit passender Tonart gefunden.")
 
     preferred = tuple(item.track for item in (*prefix[-1:], *suffix))
     incoming = base.boundaries[index - 1].selected if index else None
@@ -972,7 +964,6 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
         start_track=prefix[-1].track, incoming_candidate=incoming, transition_history=transition_history,
         previous_songs=previous if action == "replace" else None,
         prefix_songs=songs[:index], prefix_tracks=base.tracks[:index], keep_all=action == "reorder",
-        retained_artists=artist_issues(base.tracks[:index+1]) | artist_issues(preferred[1:]),
         incoming_bpm=prefix[-2].track.bpm if incoming is not None else None,
         audio_diagnostics=diagnostics,
     )
@@ -1008,7 +999,6 @@ def _entry_window(candidate):
 def pair_ceiling(pool, settings, tolerance, mode, best_score, excluded=(), cancel_check=None):
     """Höchste lokale Paarnote. Für große Bestände nur separat zur Messung verwenden."""
     codes = [key_code(track) for track in pool]
-    artists = [track_artists(t) for t in pool]
     worlds = [genre_world(track) for track in pool]
     maximum = 0
     for a, first in enumerate(pool):
@@ -1017,7 +1007,6 @@ def pair_ceiling(pool, settings, tolerance, mode, best_score, excluded=(), cance
         for b, second in enumerate(pool):
             _check_cancel(cancel_check)
             if (a == b or b in excluded or worlds[a] != worlds[b]
-                    or not artists[a].isdisjoint(artists[b])
                     or key_fault("", codes[a], codes[b], settings)
                     or effective_bpm_diff(first.bpm, second.bpm)[0] > tolerance
                     or not direction_fits(first, second, mode)):
@@ -1040,16 +1029,32 @@ def _verification_order(loss, reuse, count, incumbent_loss, failures, *, contest
     return (loss - incumbent_loss) / effort, loss
 
 
+class _NewSongsDoNotFit(ValueError):
+    """Allein aus neuen Titeln entsteht keine Liste."""
+
+
+def _prefer_only_new(search):
+    """Erst nur neue Titel. Ohne Fund nach 60 % der Zeit dürfen möglichst wenige alte helfen."""
+    @wraps(search)
+    def run(*args, started=None, only_new=True, **options):
+        started = time.monotonic() if started is None else started
+        try:
+            return search(*args, started=started, only_new=only_new, **options)
+        except _NewSongsDoNotFit:
+            return search(*args, started=started, only_new=False, **options)
+    return run
+
+
+@_prefer_only_new
 def generate_verified_set(tracks, length, tolerance, context, choices, cancel_check, history=None, progress=None,
                           *, mode="Harmonic Flow", render_audio=True, preferred=(),
                           start_track=None, incoming_candidate=None, transition_history=None,
                           last_order=(), incoming_bpm=None, previous_songs=None, audio_diagnostics=None,
-                          prefix_songs=(), keep_all=False, advanced_params=None, started=None, prefix_tracks=(),
-                          retained_artists=frozenset()):
+                          prefix_songs=(), keep_all=False, advanced_params=None, started=None, prefix_tracks=(), only_new=True):
     """Sucht eine vollständig geprüfte Kette.
 
     ``previous_songs`` (song_key der letzten Liste, auch leer) kennzeichnet eine
-    neue Liste: jeder Song nur einmal, mindestens die Hälfte neu. Bei Reparaturen
+    neue Liste: jeder Song nur einmal, nur neue Titel, solange genug da sind. Bei Reparaturen
     zählt der feste Anfang mit. Länge 0 bedeutet wie im Worker „Alle“.
     Warm-Up und Cool-Down halten immer die Richtung.
     """
@@ -1086,10 +1091,6 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             rank_context.setdefault(key, settings[key])
     settings = strategy_settings(pool, mode, settings)
     codes = [key_code(t) for t in pool]
-    artists = [track_artists(t) for t in pool]
-    preceding = track_artists(predecessor)
-    if repairing and (id(predecessor), id(start_track)) in retained_artists:
-        preceding = frozenset()  # Der feste Anschluss vor der Reparatur bleibt unverändert.
     typical_duration = sum(max(1., t.duration) for t in pool) / max(1, len(pool))
     worlds = [genre_world(t) for t in pool]
     known = [bool(previous_songs) and song_key(track) in previous_songs for track in pool]
@@ -1097,26 +1098,13 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
     if previous_songs:
         total = length + len(prefix_songs)
         retained = sum(song in previous_songs for song in prefix_songs)
-        max_known = total - required_new(total) - retained
-        check_new_songs(total, len(prefix_songs) - retained + min(length, known.count(False)))
-    if fixed:
-        start_names = track_artists(start_track)
-        if not preceding.isdisjoint(start_names):
-            raise ValueError("Gleicher Künstler bei den 2 Titeln am festen Anschluss.")
-        # Auch ein gemeinsamer Auftritt kann sämtliche Anschlüsse sperren,
-        # obwohl kein einzelner Name im Bestand überwiegt.
-        before = start_names if repairing else preceding
-        needed = length - int(repairing)
-        usable = [names for i, names in enumerate(artists)
-                  if pool[i] is not start_track and (max_known or not known[i])]
-        if needed and before and not any(before.isdisjoint(names) for names in usable):
-            raise ValueError(f"0 von {len(usable)} Titeln passen zum festen Vorgänger. "
-                             "Gleicher Künstler direkt hintereinander ist nicht erlaubt.")
-        limit, count = artist_limit(usable, before)
-        if needed > limit and not retained_artists:
-            raise ValueError(f"Keine Liste mit {length} Titeln möglich. Ein Künstler kommt in "
-                             f"{count} von {len(usable)} verfügbaren Titeln vor. "
-                             f"Ohne direkte Wiederholung sind höchstens {limit} davon möglich.")
+        fresh = len(prefix_songs) - retained + min(length, known.count(False))
+        check_new_songs(total, fresh)
+        only_new = only_new and not repairing
+        max_known = total - required_new(total, fresh if only_new else 0) - retained
+        only_new = only_new and max_known < total - required_new(total) - retained
+    else:
+        only_new = False
     if fixed and not repairing and minimum_run_faults(codes, length):
         raise ValueError(f"Keine Liste mit {length} Titeln möglich. Höchstens zwei gleiche "
                          "Tonarten hintereinander sind erlaubt.")
@@ -1185,6 +1173,8 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             return True
         if poll_renders is not None and phase != "veröffentlichen":
             poll_renders()
+        if only_new and winner is None and time.monotonic() >= started + .6 * budget:
+            raise _NewSongsDoNotFit
         if phase != "veröffentlichen" and time.monotonic() >= deadline:
             limit_reached(f"Gesamtzeitlimit der Übergangssuche erreicht. {best}/{length} Titel"
                           + (". Die Tonartregeln wurden nicht gelockert" if fixed and winner is None else ""))
@@ -1198,7 +1188,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
 
     def update_options(a, b, candidates):
         remaining = [c for c in candidates if verified.get((a, b, c.key), True) is True]
-        if remaining and artists[a].isdisjoint(artists[b]):
+        if remaining:
             graph[a][b] = network_options(remaining, pool[a], pool[b])
         else:
             graph[a].pop(b, None)
@@ -1426,19 +1416,19 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             if confirmed is not None:
                 remember(path, cost, matches_last, confirmed)
 
-    def comparison(path, cost, matches_last, saved, fit, quality):
+    # Bei Reparaturen zählen nur zusätzlich hereingeholte alte Titel.
+    kept = {id(track) for track in preferred} if repairing else set()
+
+    def comparison(path, cost, matches_last, saved, fit, scores):
         same_members = bool(last_set and last_set == {pool[i].track_id for i in path})
-        # Bei gleicher Rotation und gleichen Wahlen hat ein erreichter
-        # Strategieverlauf Vorrang. Ohne Treffer bleibt der beste Entwurf verfügbar.
-        return cost[0], matches_last or same_members, *cost[1:], (-saved, not fit.met, -quality)
+        repeated = sum(known[i] and id(pool[i]) not in kept for i in path)
+        return cost[0] + repeated, matches_last or same_members, *cost[1:], list_merit(saved, scores, fit)
 
     def remember(path, cost, matches_last, confirmed):
         nonlocal winner, best
         final, observations = confirmed
         if render_audio:
             _assert_observation_count(final, observations)
-        if fixed and artist_issues(final.tracks, predecessor) - retained_artists:
-            raise ValueError("Gleicher Künstler direkt hintereinander in der fertigen Liste.")
         if repairing:
             if key_issues(final.tracks, settings, predecessor) - retained_issues:
                 raise ValueError("Keine passende Fortsetzung ohne neue Tonartfehler gefunden.")
@@ -1450,18 +1440,18 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
         fit = strategy_fit(final.tracks, mode, settings, [r.plan for r in final.recommendations], scores)
         # Tonartfehler und Wiederholungen minimieren, dann ganze Listen vergleichen.
         saved = final.path_stats.saved_honored if choices else 0
-        quality = list_quality(scores, fit)
-        merit = comparison(path, cost, matches_last, saved, fit, quality)
+        quality = list_quality(scores)
+        merit = comparison(path, cost, matches_last, saved, fit, scores)
         compared.add(path)
         if winner is None or merit < winner.merit:
             best = length
             winner = SearchWinner(merit, path, final, observations, scores, fit)
             logging.getLogger(__name__).debug(
-                "Listenvergleich nach %.3f s, %d Listen, %d Paare, Wert %.4f, Mittel %.2f, Minimum %d, "
+                "Listenvergleich nach %.3f s, %d Listen, %d Paare, Mittel %.2f, Minimum %d, "
                 "ab 85: %d, Verlauf %s, %s",
                 time.monotonic() - started, len(compared), len(evaluated), quality,
-                sum(scores) / max(1, len(scores)), min(scores, default=0), sum(s >= 85 for s in scores),
-                "getroffen" if fit.met else "verfehlt", fit.reason)
+                min(scores, default=0), sum(s >= 85 for s in scores),
+                {True: "getroffen", False: "verfehlt", None: "ohne Grenze"}[fit.met], fit.reason)
             if display:
                 display.update(final.tracks)
 
@@ -1550,14 +1540,11 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
         cutoff = earliest_viable_group(visited, length - len(visited))
 
         def fault(i):
-            same = not artists[a].isdisjoint(artists[i])
             if repairing:
-                if same and (id(pool[a]), id(pool[i])) not in retained_artists:
-                    return True
                 prev_track = pool[path[-2]] if len(path) > 1 else predecessor
                 issue = key_issue(prev_track, pool[a], pool[i], settings)
                 return issue is not None and issue not in retained_issues
-            return same + key_fault(before, codes[a], codes[i], settings)
+            return key_fault(before, codes[a], codes[i], settings)
 
         def ordered():
             eligible = []
@@ -1644,12 +1631,12 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     slice_start = time.monotonic()
 
     def try_variant(path):
-        if path in compared or excluded_sources.intersection(path) or not preceding.isdisjoint(artists[path[0]]):
+        if path in compared or excluded_sources.intersection(path):
             return
         cost = (0, 0, 0, 0)
         repeated = False
         for a, b in zip(path, path[1:]):
-            if (a, b) in excluded_pairs or worlds[a] != worlds[b] or not artists[a].isdisjoint(artists[b]):
+            if (a, b) in excluded_pairs or worlds[a] != worlds[b]:
                 return
             cost = branch_cost(cost, a, b, repeated, 0)
             repeated = use_count(a, b) > 0
@@ -1675,22 +1662,13 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             _check_cancel(cancel_check)
 
         sources = [i for i in range(len(pool)) if i not in excluded_sources and (max_known or not known[i])]
-        focus = network_focus(pool, sources, worlds, length)
-        inside = [i for i in sources if i in focus]
-        outside = [i for i in sources if i not in focus]
+        targets_by_group = {}
+        for i in sources:
+            targets_by_group.setdefault((worlds[i], codes[i], pool[i].bpm), []).append(i)
 
-        def groups(indices):
-            grouped = {}
-            for i in indices:
-                grouped.setdefault((worlds[i], codes[i], pool[i].bpm), []).append(i)
-            return grouped
-
-        inner_targets, outer_targets = groups(inside), groups(outside)
-        all_targets = groups(sources) if outside else inner_targets
-
-        def successors(a, targets):
+        def successors(a):
             candidates = []
-            for index, ((world, code, bpm), group) in enumerate(targets.items()):
+            for index, ((world, code, bpm), group) in enumerate(targets_by_group.items()):
                 if not index % 256:
                     cancel()
                 # Diese drei Prüfungen sind für die gesamte Gruppe identisch.
@@ -1702,7 +1680,6 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 for b in group:
                     track = pool[b]
                     if (a == b or (a, b) in excluded_pairs or (a, b) in evaluated
-                            or not artists[a].isdisjoint(artists[b])
                             or known[a] + known[b] > max_known or not direction_fits(pool[a], track, mode)):
                         continue
                     # Bei gleichem Tempo zuerst ähnliche Energie, Gleichstände
@@ -1715,18 +1692,9 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                         # wirkliche Mitte entscheidet weiterhin der erste Titel.
                         x, y = pool[a].energy - center, track.energy - center
                         priority = (y >= 0 if x > 0 else y <= 0), diff, abs(x + y)
-                    candidates.append((use_count(a, b), a in focus and b not in focus,
-                                       priority, spread, preference(b), b))
-            return [b for *_, b in sorted(candidates)]
-
-        def row(a):
-            # Bei belegten Übergängen muss die Wiederholungsregel vor der
-            # Gruppierung zählen. Sonst die übrigen Ziele erst bei Bedarf lesen.
-            if a in focus and outside and not identities:
-                yield from successors(a, inner_targets)
-                yield from successors(a, outer_targets)
-            else:
-                yield from successors(a, all_targets)
+                    candidates.append((use_count(a, b), priority, spread, preference(b), b))
+            for *_, b in sorted(candidates):
+                yield b
 
         def render_estimate(reserve=1.1):
             return max(.001, reserve * render_time / render_count) if render_count else 1.5
@@ -1745,10 +1713,8 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 raise StartVerification
 
         short_time = "Restzeit für einen weiteren Übergang zu knapp"
-        # Vier Paare im dichten Teil, dann ein weiterer Ausgangstitel.
-        # Beide Warteschlangen bleiben über alle Ausbaurunden erhalten.
-        dense = deque((a, row(a)) for a in inside)
-        other = deque((a, row(a)) for a in outside)
+        # Alle Ausgangstitel sind reihum gleich oft dran, unabhängig vom Tempo.
+        rows = deque((a, successors(a)) for a in sources)
         # Ein Teil der Restzeit bleibt für vollständige Renderprüfungen und Ersatzketten.
         start = time.monotonic()
         build_until = start + (deadline - start) * (.18 if early else .48)
@@ -1760,7 +1726,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             """Offene Anschlüsse zuerst dort schließen, wo ein Tausch das Minimum hebt."""
             path = anchor.path
             for trial in replacements(path, anchor.scores, pool, codes, settings, mode,
-                                      tolerance, known, max_known, cancel, artists=artists, predecessor=preceding):
+                                      tolerance, known, max_known, cancel):
                 pos = next(i for i, (a, b) in enumerate(zip(path, trial)) if a != b)
                 if trial[pos] in excluded_sources:
                     continue
@@ -1777,12 +1743,11 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
 
         targets = iter(())
         turn = 0
-        general = 0
 
         def grow_one():
             """Ein Paar pro freiem Zeitschritt. Der übrige Bestand behält seine Reihenfolge."""
-            nonlocal turn, general
-            while dense or other:
+            nonlocal turn
+            while rows:
                 cancel()
                 turn += 1
                 if winner is not None and turn % 3 == 1:
@@ -1790,12 +1755,10 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     if pair is not None:
                         rank(*pair)
                         return True
-                general += 1
-                queue = other if other and (not dense or general % 5 == 0) else dense
-                a, choices = queue.popleft()
+                a, choices = rows.popleft()
                 b = next(choices, None)
                 if b is not None:
-                    queue.append((a, choices))
+                    rows.append((a, choices))
                     if (a, b) not in evaluated:
                         rank(a, b)
                         return True
@@ -1805,7 +1768,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             # Den Rest vor der Tonreserve zwischen Paarbewertung und Listenbau teilen.
             now = time.monotonic()
             until = min(until, now + .9 * (growth_limit() - now))
-            while (dense or other) and time.monotonic() < until:
+            while rows and time.monotonic() < until:
                 grow_one()
 
         def estimate(path, offers, *, repair=False, proposed_edges=()):
@@ -1813,7 +1776,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 cancel()
             else:
                 check_draft_time()
-            if not preceding.isdisjoint(artists[path[0]]) or (path in compared and not proposed_edges):
+            if path in compared and not proposed_edges:
                 return
             cost, repeat = (0, 0, 0, 0), False
             plans = []
@@ -1842,7 +1805,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             tracks = [pool[i] for i in path]
             fit = strategy_fit(tracks, mode, settings, plans, scores)
             matches = bool(identities and tuple(identities[i] for i in path) == last_order)
-            merit = comparison(path, cost, matches, saved, fit, list_quality(scores, fit))
+            merit = comparison(path, cost, matches, saved, fit, scores)
             compared.add(path)
             if winner is None or merit < winner.merit:
                 offers.append((merit, path, cost, matches))
@@ -1970,12 +1933,12 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 # Nur die Reihenfolge der Arbeit ändert sich. Beim endgültigen
                 # Vergleich zählen weder Aufwand noch Zahl der Fehlversuche.
                 retry = (failures[p] for p in pairs if p in failures and p not in positive)
-                saved, missed, loss = merit[-1]
+                saved, missed, *_, loss = merit[-1]
                 # Vollständig belegte Ketten sofort sichern. Eine abgelehnte
                 # weitere Verbesserung dieser Kette muss anderen Listen Platz lassen.
                 order = 1 if reuse < len(pairs) else (2 if path in attempted else 0)
                 incumbent = None
-                if winner and winner.fit.met:
+                if winner and winner.fit.met is not False:
                     # Bei besserer Rotation oder mehr gespeicherten Wahlen fehlt
                     # ein gleichrangiger Vergleichswert. Dann zählt der volle Wert.
                     same_rank = merit[:-1] == winner.merit[:-1] and merit[-1][:2] == winner.merit[-1][:2]
@@ -2000,7 +1963,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     cancel()
                     if until is not None and time.monotonic() >= until:
                         break
-                    if early and winner and winner.fit.met:
+                    if early and winner and winner.fit.met is not False:
                         break
                     if winner is not anchor:
                         # Zwei unabhängige Tausche müssen sich addieren können.
@@ -2124,13 +2087,13 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             local = []
             rate = 0.
             share = .5
-            while (dense or other) and time.monotonic() < min(until, growth_limit()):
+            while rows and time.monotonic() < min(until, growth_limit()):
                 begin = time.monotonic()
                 finish = min(until, growth_limit(), begin + min(.03 * budget, max(4., 8 * render_estimate())))
                 previous = winner
                 targets = replacement_pairs(previous)
                 grow(begin + (finish - begin) * (1 - share))
-                if not (dense or other):
+                if not rows:
                     break
                 if time.monotonic() >= finish:
                     continue
@@ -2178,7 +2141,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 original = winner.path
                 offers = []
                 trials = replacements(original, winner.scores, pool, codes, settings, mode,
-                                      tolerance, known, max_known, cancel, artists=artists, predecessor=preceding)
+                                      tolerance, known, max_known, cancel)
                 for idx, trial in enumerate(trials):
                     if time.monotonic() >= deadline - render_estimate():
                         break
@@ -2222,7 +2185,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     if not excluded_sources.intersection(path):
                         estimate(path, offers)
                 propose(offers)
-                if early and (dense or other) and not any(not row[0][-1][1] for row in offers):
+                if early and rows and not any(not row[0][-1][1] for row in offers):
                     grow(min(draft_limit, time.monotonic() + .05 * budget))
                     propose(offers)
             except StartVerification:
@@ -2255,20 +2218,19 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             if now >= growth_limit():
                 finish_neighbours()
                 return
-            if not (dense or other) and len(blocked) == prior and not improved:
+            if not rows and len(blocked) == prior and not improved:
                 end_reason = "Alle zulässigen Paare bewertet, keine bessere geprüfte Liste im Paarnetz"
                 return
             # Nach einem negativen Tonnachweis zuerst mit den übrigen Kanten
             # neu kombinieren, bevor weitere Paarbewertungen Zeit verbrauchen.
-            if (dense or other) and (len(blocked) == prior or improved):
+            if rows and (len(blocked) == prior or improved):
                 grow(now + max(.25, (deadline - now) * .28))
 
     def search():
         nonlocal best, states_entered, end_reason
         cutoff = earliest_viable_group(frozenset(), length)
         seeds = sorted((i for i in range(len(pool)) if i not in excluded_sources
-                        and tempo_group.get(i, 0) >= cutoff and (max_known or not known[i])
-                        and (not fixed or preceding.isdisjoint(artists[i]))),
+                        and tempo_group.get(i, 0) >= cutoff and (max_known or not known[i])),
                        key=lambda i: (preference(i), rotation.get(pool[i].track_id, 0), abs(pool[i].bpm-126)))
         if start_track is not None:
             seeds = [i for i in seeds if pool[i] is start_track][:1]
@@ -2281,17 +2243,13 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
 
         def seed_frame(seed):
             visited = frozenset((seed,))
-            cost = (int(not preceding.isdisjoint(artists[seed])), 0, 0, 0)
+            cost = (0, 0, 0, 0)
             matches = bool(identities and len(last_order) == length and identities[seed] == last_order[0])
             return (seed,), (), visited, cost, matches, options(
                 (seed,), incoming_candidate, visited, cost, False, matches)
 
         minimum_faults = minimum_run_faults([codes[i] for i in range(len(pool))
                                             if i not in excluded_sources], length)
-        if not fixed:
-            limit, _ = artist_limit([names for i, names in enumerate(artists) if i not in excluded_sources],
-                                    preceding)
-            minimum_faults += max(0, length - limit)
         ceiling = None
         # Große Bestände zuerst aus unterschiedlichen Starttiteln erschließen.
         # Danach alle offenen Zweige ohne künstliche Treffer- oder Zustandsgrenze.
@@ -2325,7 +2283,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                             network_search(seeds)
                             return
                         if not fixed and winner.merit[:-1] == (minimum_faults, False, 0, 0, 0):
-                            end_reason = "Minimale Tonart- und Künstlerverstöße und keine Wiederholungen"
+                            end_reason = "Minimale Tonartverstöße und keine Wiederholungen"
                             return
                         if fixed and not repairing and not choices and len(compared) >= 2 and length > 3 and len(pool) <= 24:
                             if ceiling is None:
@@ -2342,8 +2300,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                                 if changed_path != original:
                                     changed_path = original
                                     trials = replacements(original, winner.scores, pool, codes, settings, mode,
-                                                          tolerance, known, max_known, lambda: _check_cancel(cancel_check),
-                                                          artists=artists, predecessor=preceding)
+                                                          tolerance, known, max_known, lambda: _check_cancel(cancel_check))
                                 for trial in islice(trials, 48):
                                     try_variant(trial)
                                 if winner.path == original:
@@ -2400,10 +2357,11 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                     end_reason = f"Weitere Prüfung abgebrochen. {error}"
                 if winner is not None:
                     return publish()
+                if only_new:
+                    raise _NewSongsDoNotFit
                 raise ValueError(f"Keine vollständig geprüfte Kette mit {length} Titeln gefunden. "
                                  f"Längste Kette: {best}. "
-                                 + ("Tonartwechsel müssen passen. Maximal zwei gleiche Tonarten in Folge. "
-                                    "Gleicher Künstler direkt hintereinander ist nicht erlaubt."
+                                 + ("Tonartwechsel müssen passen. Maximal zwei gleiche Tonarten in Folge."
                                     if fixed else ""))
             except RetrySearch:
                 # A pending frame or previous winner may still contain the failed source.
@@ -2418,7 +2376,9 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
                 available = len(pool) - len(excluded_sources)
                 if previous_songs:
                     remaining_new = sum(not old and i not in excluded_sources for i, old in enumerate(known))
-                    check_new_songs(total, len(prefix_songs) - retained + min(length, remaining_new))
+                    fresh = len(prefix_songs) - retained + min(length, remaining_new)
+                    check_new_songs(total, fresh)
+                    max_known = total - required_new(total, fresh if only_new else 0) - retained
                 if shrink_all:
                     length = available
                 if not length or available < length:

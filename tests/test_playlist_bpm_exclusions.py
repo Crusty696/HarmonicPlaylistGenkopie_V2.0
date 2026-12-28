@@ -1,4 +1,4 @@
-﻿"""BPM-Ausschluesse bleiben auch nach Vorauswahl und Verifikation sichtbar."""
+"""BPM-Ausschluesse bleiben auch nach Vorauswahl und Verifikation sichtbar."""
 from contextlib import nullcontext
 from unittest.mock import Mock
 
@@ -73,6 +73,22 @@ def test_unselected_and_duplicate_titles_are_not_bpm_errors(qtbot, monkeypatch):
     assert state == main.RunState.SUCCESS
     assert "ung\u00fcltiger BPM" not in message
     assert worker.invalid_bpm_excluded == 0
+
+
+@pytest.mark.parametrize("old, expected", [(0, True), (2, False)])
+def test_repeated_titles_of_the_last_list_are_reported(qtbot, monkeypatch, tmp_path, old, expected):
+    from hpg_core.playlist_selection import record_last_songs, song_key
+    from tests.test_reparatur_suche import _generate, _tracks
+
+    tracks = _tracks("abc")
+    result = _generate(tracks[:2], 2, render_audio=False)
+    monkeypatch.setenv("HPG_PLAYLIST_HISTORY_FILE", str(tmp_path / "history.json"))
+    record_last_songs(tmp_path / "playlist_last_songs.json", [tracks[old]])
+    worker, _ = _run(monkeypatch, tracks[:1], 0, False)
+    worker.selection_length = 2
+    worker.previous_songs = frozenset({song_key(tracks[old])})
+    _, message = _publish(qtbot, monkeypatch, worker, result)
+    assert ("1 von 2 Titeln waren schon in der letzten Liste" in message) is expected
 
 
 def test_impossible_full_set_names_the_blocked_track_before_ordering(monkeypatch):

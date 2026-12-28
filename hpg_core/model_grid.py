@@ -4,8 +4,9 @@ Fuer Tracks ohne Rekordbox-Raster. Die Fenster liegen an kickreichen Stellen
 quer ueber den Track; eine gemeinsame Gerade durch alle Beats liefert Tempo
 und Anker. Das Ergebnis ist ein Kandidat und wird erst nach der Kickpruefung
 am Audio uebernommen. Die Takt-Eins kommt aus den Abschnittswechseln des ganzen
-Lieds: Clubmusik wechselt ihre Abschnitte auf einer Eins. Die Modelle zaehlen
-dafuer nicht; sie lagen bei hoher Sicherheit oft zwei Schlaege daneben. Dieses Modul liest und schreibt keine Dateien.
+Lieds: Clubmusik wechselt ihre Abschnitte auf einer Eins. Ohne klare Aussage
+der Abschnitte zaehlen die Stimmen beider Modelle; sie koennen zwei Schlaege
+daneben liegen. Dieses Modul liest und schreibt keine Dateien.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ from .downbeat import (
 _MAX_FIT_ERROR_SECONDS = 0.010   # 95 % aller Modellbeats, ein Modellfeld
 _MAX_TEMPO_DRIFT = 0.005         # Gerade gegen Median der Fenstertempi
 _MIN_BEAT_WINDOWS = 2            # die Kickpruefung bestaetigt danach alle drei Fenster
+_MIN_DOWNBEAT_SHARE = 0.75        # Modellstimmen, wenn die Abschnitte nichts Klares sagen
 _SECTION_BANDS = ((30, 130), (130, 500), (500, 2500), (2500, 9000))
 _SECTION_BEATS = 8               # Vergleich zwei Takte davor gegen zwei Takte danach
 _SECTION_CHANGES = 64
@@ -46,7 +48,7 @@ def section_votes(audio, sr, period, offset):
     Je Schlaggrenze zaehlt, wie stark sich die Bandenergie dort sprunghaft
     aendert und danach zwei Takte lang anders bleibt. Steht vor jedem Wechsel
     ein lauter Fuellschlag, teilen sich zwei Schlaege die Stimmen; dann fehlt
-    der Vorsprung und der Titel bleibt ohne Raster.
+    der Vorsprung und die Abschnitte sagen nichts Klares.
     """
     first = -int(np.floor(offset / period))
     count = int((len(audio) / sr - (offset + first * period)) / period)
@@ -90,6 +92,27 @@ def section_downbeat(audio, sr, period, offset):
     return int(np.argmax(votes)), confidence
 
 
+def _model_downbeat(beat_windows, beats, numbers):
+    """``(Schlag mod 4, Sicherheit)`` aus den Stimmen beider Modelle in allen Fenstern."""
+    for window in beat_windows:
+        results = window.get("results") or []
+        if window.get("status") != "evaluated" or len(results) != 2 or any(
+                item.get("status") != "ok" or (item.get("decoder") or {}).get("status") != "ok"
+                or item["decoder"].get("ambiguous") for item in results):
+            return None
+    votes = np.zeros(4)
+    for number, beat in zip(numbers, beats):
+        if beat["position"] == 1:
+            votes[int(number) % 4] += 1
+    if votes.sum() <= 0:
+        return None
+    one = int(np.argmax(votes))
+    share = float(votes[one] / votes.sum())
+    if share < _MIN_DOWNBEAT_SHARE:
+        return None
+    return one, min(share, 0.99)
+
+
 def fit_model_grid(beat_windows, audio, sr) -> ModelGrid | None:
     """None, sobald Schlaege oder Takt-Eins unsicher sind oder das Tempo schwankt.
 
@@ -123,7 +146,8 @@ def fit_model_grid(beat_windows, audio, sr) -> ModelGrid | None:
     error = np.abs(times - (offset + numbers * period))
     if float(np.percentile(error, 95)) > _MAX_FIT_ERROR_SECONDS:
         return None
-    downbeat = section_downbeat(audio, sr, period, offset)
+    downbeat = (section_downbeat(audio, sr, period, offset)
+                or _model_downbeat(beat_windows, beats, numbers))
     if downbeat is None:
         return None
     one, confidence = downbeat

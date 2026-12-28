@@ -263,6 +263,9 @@ def format_search_summary(result: PlaylistGenerationResult | None) -> str:
             sentences.append(f"Strategieverlauf nicht eingehalten: {reason}.")
         else:
             sentences.append("Strategieverlauf nicht eingehalten.")
+    elif result.strategy_reason.strip():
+        # Ohne vorgegebene Grenze nur beschreiben, nicht urteilen.
+        sentences.append(f"Verlauf: {result.strategy_reason.strip().rstrip('.')}.")
 
     if result.key_violations == 1:
         sentences.append("1 Verstoß gegen die Tonartregel.")

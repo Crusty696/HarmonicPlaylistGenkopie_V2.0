@@ -26,7 +26,7 @@ def _track(folder, name, bpm, genre):
     source = folder / f"{name}.wav"
     source.write_bytes(name.encode("ascii"))
     e_minor = name in ("B", "D", "W", "Z", "X")
-    track = make_track(filePath=str(source), fileName=source.name, title=name, artist=f"DJ {name}",
+    track = make_track(filePath=str(source), fileName=source.name, title=name,
                        keyNote="E" if e_minor else "A", camelotCode="9A" if e_minor else "8A",
                        genre=genre, detected_genre=genre, bpm=bpm,
                        analysis_mode="librosa_full_or_tail", bar_position_status="audio_estimate",

@@ -1916,7 +1916,7 @@ def test_begrenzte_harmonic_playlist_waehlt_tracks_im_generation_worker(
   window = _window(qtbot, monkeypatch)
   from tests.fixtures.track_factories import make_track
   tracks = [
-    make_track(filePath=f"C:/{name}.wav", fileName=f"{name}.wav", title=name, artist=f"DJ {name}", bpm=128.0)
+    make_track(filePath=f"C:/{name}.wav", fileName=f"{name}.wav", title=name, bpm=128.0)
     for name in "abcd"
   ]
   window.analyzed_raw_tracks = tracks
@@ -5381,7 +5381,7 @@ def test_worker_two_consecutive_15_track_generations_keep_eight_new(tmp_path):
   from hpg_core.playlist_selection import empty_history, load_last_songs, record_last_songs, song_key
   from tests.fixtures.track_factories import make_track
   tracks = [make_track(filePath=str(tmp_path / f"track-{i}.wav"), fileName=f"track-{i}.wav",
-                       artist=f"DJ {i}", title=f"Titel {i}", bpm=128.0) for i in range(23)]
+                       artist="A", title=f"Titel {i}", bpm=128.0) for i in range(23)]
   # Unterschiedliche Ganztitel-Tonarten bei identischen lokalen Messfenstern.
   for track in tracks[1::2]:
     track.keyNote, track.camelotCode = "E", "9A"

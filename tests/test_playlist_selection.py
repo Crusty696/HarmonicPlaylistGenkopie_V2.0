@@ -197,8 +197,8 @@ def _song(name, *, artist="Artist", suffix="mp3", bpm=126.0, **extra):
                            artist=artist, title=name, bpm=bpm, **extra)
 
 
-@pytest.mark.parametrize("length, new", [(1, 1), (2, 1), (8, 4), (15, 8), (30, 15), (31, 16)])
-def test_half_of_every_new_list_is_new(length, new):
+@pytest.mark.parametrize("length, new", [(1, 1), (2, 2), (30, 30), (40, 40), (50, 40), (80, 40)])
+def test_next_list_is_all_new_while_there_are_enough_new_songs(length, new):
     pool = [_song(str(i)) for i in range(80)]
     previous = {song_key(track) for track in pool[:40]}
     for seed in range(5):
@@ -208,7 +208,7 @@ def test_half_of_every_new_list_is_new(length, new):
         assert len(songs - previous) >= new
 
 
-@pytest.mark.parametrize("before, after, new", [(30, 15, 8), (15, 30, 15), (15, 14, 7)])
+@pytest.mark.parametrize("before, after, new", [(30, 15, 15), (15, 30, 30), (15, 14, 14), (30, 40, 30)])
 def test_rule_counts_on_the_new_list_when_lengths_differ(before, after, new):
     pool = [_song(str(i)) for i in range(60)]
     first, _ = select_tracks(pool, before, rng=random.Random(1))

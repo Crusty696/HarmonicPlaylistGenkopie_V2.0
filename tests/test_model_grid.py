@@ -189,15 +189,19 @@ def test_other_audio_grids_get_their_downbeat_from_the_section_changes_too(metho
     _validate_anchor(decision, schema_version=8)
 
 
-def test_unclear_downbeat_keeps_the_track_locked():
+def test_unclear_sections_keep_the_estimated_downbeat():
     from hpg_core.analysis import _settle_audio_downbeat
 
-    anchor, confidence, _, _, diagnostic, _, decision, _ = _settle_audio_downbeat(
-        _estimated("neural_audio"), 140.0, *_song(0.4, beats_per_section=7))
+    estimated = _estimated("neural_audio")
+    assert _settle_audio_downbeat(estimated, 140.0, *_song(0.4, beats_per_section=7)) is estimated
 
-    assert (anchor, confidence) == (0.4, 0.0)
-    assert diagnostic["reason"] == "voteweak"  # nicht "ok": der Grund der Sperre
-    _validate_anchor(decision, schema_version=8)
+
+def test_unclear_sections_fall_back_to_agreeing_models():
+    windows = [_window(start, 140.0) for start in (40.0, 130.0, 220.0)]
+    grid = fit_model_grid(windows, *_song(0.4, beats_per_section=7))
+
+    assert grid is not None and grid.confidence >= .75
+    assert grid.anchor_s == pytest.approx(0.4, abs=.002)
 
 
 def test_rejected_and_model_grids_are_left_alone():

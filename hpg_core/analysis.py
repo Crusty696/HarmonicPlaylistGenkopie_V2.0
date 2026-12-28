@@ -2333,8 +2333,8 @@ def _settle_audio_downbeat(anchor_result, bpm, song, sr):
     """Prueft die geschaetzte Takt-Eins an den Abschnittswechseln des ganzen Lieds.
 
     Das Schlagraster bleibt. Eine klar andere Eins verschiebt den Anker um ganze
-    Schlaege; ohne klare Aussage faellt die Sicherheit auf null und der Titel
-    bleibt gesperrt. Rekordbox- und Modellraster kommen unveraendert zurueck.
+    Schlaege. Ohne klare Aussage gilt die geschaetzte Eins mit ihrer Sicherheit
+    weiter. Rekordbox- und Modellraster kommen unveraendert zurueck.
     """
     anchor, _, source, validation, diagnostic, details, decision, _ = anchor_result
     if (source != 'audio' or validation.status != 'verified'
@@ -2343,11 +2343,13 @@ def _settle_audio_downbeat(anchor_result, bpm, song, sr):
     from .model_grid import section_downbeat
     period = 60.0 / bpm
     downbeat = section_downbeat(song, sr, period, anchor)
+    if downbeat is None:
+        return anchor_result
     neural = dict(decision['neural'])
     if neural['reason'] == 'adopted':
         neural['reason'] = 'baseline_preferred'
-    beat, confidence = downbeat or (0, 0.0)
-    diagnostic = {**diagnostic, 'reason': 'voteweak' if downbeat is None else 'ok', 'stage': 'result'}
+    beat, confidence = downbeat
+    diagnostic = {**diagnostic, 'reason': 'ok', 'stage': 'result'}
     anchor = float((anchor + beat * period) % (4 * period)) if beat else anchor
     decision = {**decision, 'method': 'dsp', 'anchor_s': anchor, 'confidence': confidence, 'neural': neural}
     return anchor, confidence, source, validation, diagnostic, details, decision, None

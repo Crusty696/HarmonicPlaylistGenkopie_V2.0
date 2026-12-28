@@ -17,7 +17,7 @@ def _run(tmp_path, monkeypatch, *, early=False, invalid=False, late=1,
         path = tmp_path / f"{name}.wav"
         if present:
             path.touch()
-        return make_track(filePath=str(path), fileName=path.name, title=name, artist=f"DJ {name}", bpm=bpm)
+        return make_track(filePath=str(path), fileName=path.name, title=name, bpm=bpm)
 
     tracks = [track(name) for name in ("Alpha", "Bravo", "Charlie", "Delta")]
     if length:

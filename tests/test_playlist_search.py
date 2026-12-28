@@ -1,11 +1,12 @@
 """Ganze Listen vergleichen, einschließlich der letzten Camelot-Grenze."""
+from collections import Counter
 from contextlib import nullcontext
 
 import pytest
 
 from hpg_core import pair_candidates, verified_playlist as verified
 from hpg_core.playlist import STRATEGIES
-from hpg_core.playlist_selection import select_tracks
+from hpg_core.playlist_selection import select_tracks, song_key
 from tests.test_paket1_rotation import _generate, _points, _pool
 from tests.test_playlist_generation_result import _track
 
@@ -28,10 +29,10 @@ def test_later_seed_beats_first_complete_list(monkeypatch):
     assert result.search_seconds >= 0 and result.search_end_reason
 
 
-def test_bottleneck_beats_slightly_higher_mean(monkeypatch):
+def test_list_score_is_the_plain_mean_of_its_transitions(monkeypatch):
     tracks = pool(monkeypatch, {"ab": 1., "bc": .70, "de": .84, "ef": .84},
                   ["8A", "9A", "8A"] * 2)
-    assert _points(_generate(tracks, "abc", previous_songs=()))[0] == "def"
+    assert _points(_generate(tracks, "def", previous_songs=()))[0] == "abc"
 
 
 def test_quality_optimizes_whole_mix_chain_without_rotation(monkeypatch):
@@ -50,14 +51,103 @@ def test_optimize_jointly_when_best_first_mix_blocks_next_exit(monkeypatch):
     assert _points(_generate(tracks, "abc"))[1] == [(200., 60.), (145., 30.)]
 
 
-def test_strategy_can_change_the_winning_list(monkeypatch):
-    tracks = pool(monkeypatch, {"ab": .9, "bc": .9, "de": .89, "ef": .89},
+@pytest.mark.parametrize("score,winner", [(.90, "def"), (.89, "abc")])
+def test_strategy_decides_only_between_equal_scores(monkeypatch, score, winner):
+    tracks = pool(monkeypatch, {"ab": .9, "bc": .9, "de": score, "ef": score},
                   ["8A", "9A", "8A"] * 2)
     for track, energy in zip(tracks.values(), [80, 55, 20, 30, 60, 85]):
         track.energy = energy
     result = _generate(tracks, "abc", previous_songs=(), mode="Context Flow",
                        advanced_params={"energy_direction": "Build Up"})
-    assert _points(result)[0] == "def" and result.strategy_met
+    assert _points(result)[0] == winner and result.strategy_met is None
+
+
+def test_same_artist_may_follow_directly(monkeypatch):
+    tracks = pool(monkeypatch, {"ab": .95, "ac": .80}, ["8A", "9A", "9A"])
+    tracks["a"].artist = tracks["b"].artist = "Same Artist"
+    assert _points(_generate(tracks, "ab", previous_songs=()))[0] == "ab"
+
+
+@pytest.mark.parametrize("render_audio", [False, True])
+def test_next_list_takes_only_new_songs_even_with_lower_scores(monkeypatch, render_audio):
+    tracks = pool(monkeypatch, {"ab": .99, "bc": .99, "cd": .99, "de": .75, "ef": .75}, ["8A", "9A"] * 3)
+    monkeypatch.setattr(verified, "_render_session", lambda *_: nullcontext())
+    monkeypatch.setattr(verified, "_render_with_evidence", lambda *_: (True, {}))
+    previous = {song_key(tracks[name]) for name in "abc"}
+    result = _generate(tracks, "abc", previous_songs=previous, render_audio=render_audio)
+    assert _points(result)[0] == "def"
+
+
+def test_next_list_reuses_up_to_half_when_the_new_songs_do_not_fit_together(monkeypatch):
+    # D, E, F und G sind neu, zwischen ihnen gibt es aber keine Kette aus vier Titeln.
+    tracks = pool(monkeypatch, {"ad": .9, "de": .9, "eb": .9, "fg": .9, "ab": .99, "bc": .99},
+                  ["8A", "9A"] * 3 + ["8A"])
+    previous = {song_key(tracks[name]) for name in "abc"}
+    result = _generate(tracks, "abcd", previous_songs=previous)
+    assert _points(result)[0] == "debc"
+
+
+@pytest.mark.parametrize("render_audio", [False, True])
+@pytest.mark.parametrize("old,elapsed", [("abe", 0.), ("ab", .61)])
+def test_fallback_takes_as_few_old_songs_as_possible(monkeypatch, render_audio, old, elapsed):
+    import time
+
+    tracks = pool(monkeypatch, {"ab": .99, "bc": .99, "cd": .99, "de": .80, "ef": .80, "fg": .75},
+                  ["8A", "9A"] * 3 + ["8A"])
+    monkeypatch.setattr(verified, "_render_session", lambda *_: nullcontext())
+    monkeypatch.setattr(verified, "_render_with_evidence", lambda *_: (True, {}))
+    started = time.monotonic() - elapsed * verified.search_time_limit(4)
+    result = _generate(tracks, "abcd", previous_songs={song_key(tracks[n]) for n in old},
+                       render_audio=render_audio, started=started, only_new=True)
+    assert _points(result)[0] == "cdef"
+
+
+def test_insert_uses_an_old_song_only_when_no_new_one_fits(monkeypatch):
+    tracks = pool(monkeypatch, {"ab": .80, "ae": .80, "eb": .80, "ad": .99, "db": .99},
+                  ["8A", "9A", "2B", "8A"])
+    base = _generate({n: tracks[n] for n in "ab"}, "ab")
+    previous = {song_key(tracks["e"])}
+    result = verified.propose_transition_repair(base, 0, "insert", list(tracks.values()), previous=previous)
+    assert _points(result)[0] == "aeb"
+    tracks["d"].camelotCode = "8A"
+    result = verified.propose_transition_repair(base, 0, "insert", list(tracks.values()), previous=previous)
+    assert _points(result)[0] == "adb"
+
+
+@pytest.mark.parametrize("key,expected", [("2B", "abe"), ("8A", "abd")])
+def test_exchange_uses_an_old_song_only_when_no_new_one_fits(monkeypatch, tmp_path, key, expected):
+    from hpg_core.playlist_replacement import replace_positions
+
+    tracks = pool(monkeypatch, {"ab": .90, "bc": .90, "bd": .80, "be": .85},
+                  ["8A", "9A", "8A", key, "8A"])
+    for name, track in tracks.items():
+        track.filePath = str(tmp_path / f"{name}.wav")
+        (tmp_path / f"{name}.wav").write_bytes(b"x")
+    base = _generate({n: tracks[n] for n in "abc"}, "abc")
+    monkeypatch.setattr(verified, "_render_session", lambda *_: nullcontext(object()))
+    monkeypatch.setattr(verified, "_render_with_evidence",
+                        lambda *_: (True, {"source_proof_status": "source_and_pcm_bound"}))
+    monkeypatch.setattr(verified, "_assert_current_observations", lambda *_: None)
+    result, *_ = replace_positions(base, {2}, list(tracks.values()), previous={song_key(tracks["e"])})
+    assert _points(result)[0] == expected
+
+
+@pytest.mark.parametrize("options", [{"target_energy": 55}, {"energy_direction": "Build Up"}])
+def test_unknown_playing_time_matters_only_for_a_peak(options):
+    from hpg_core.playlist_search import strategy_fit
+
+    tracks = [_track("a"), _track("b")]
+    tracks[0].duration = 0.
+    assert strategy_fit(tracks, "Context Flow", options).met is None
+    assert strategy_fit(tracks, "Context Flow", {}).met is False
+
+
+@pytest.mark.parametrize("mode", ["Harmonic Flow", "Energy Wave", "Consistent"])
+def test_no_success_is_claimed_without_a_given_limit(mode):
+    from hpg_core.playlist_search import strategy_fit
+
+    assert strategy_fit([_track("a")], mode, {}).met is None
+    assert strategy_fit([_track("a"), _track("b")], "Harmonic Flow", {}).met is None
 
 
 def test_impossible_key_distribution_fails_before_rendering(monkeypatch):
@@ -192,15 +282,15 @@ def test_peak_uses_elapsed_time_and_real_mix_points(monkeypatch, peak, met):
     assert "70" in result.strategy_reason
 
 
-@pytest.mark.parametrize("mode,options,energies,met", [
-    ("Energy Wave", {}, [50, 60, 40, 80, 20], True),
-    ("Energy Wave", {}, [10, 20, 30, 40, 50], False),
-    ("Context Flow", {"energy_direction": "Build Up"}, [20, 40, 60], True),
-    ("Context Flow", {"energy_direction": "Cool Down"}, [20, 40, 60], False),
-    ("Context Flow", {"target_energy": 50}, [50, 50, 50], True),
-    ("Genre Flow", {}, [50, 50, 50], False),
+@pytest.mark.parametrize("mode,options,energies,reason", [
+    ("Energy Wave", {}, [50, 60, 40, 80, 20], "4 von 4"),
+    ("Energy Wave", {}, [10, 20, 30, 40, 50], "2 von 4"),
+    ("Context Flow", {"energy_direction": "Build Up"}, [20, 40, 60], "0 Gegenbewegungen"),
+    ("Context Flow", {"energy_direction": "Cool Down"}, [20, 40, 60], "2 Gegenbewegungen"),
+    ("Context Flow", {"target_energy": 50}, [50, 50, 50], "0.0 Punkte"),
+    ("Genre Flow", {}, [50, 50, 50], "3 Blöcke"),
 ])
-def test_strategy_measured_on_final_sequence(monkeypatch, mode, options, energies, met):
+def test_strategy_without_a_given_limit_is_described_not_judged(monkeypatch, mode, options, energies, reason):
     names = "abcde"[:len(energies)]
     tracks = pool(monkeypatch, {a+b: .91 for a, b in zip(names, names[1:])},
                   (["8A", "9A"] * 3)[:len(names)])
@@ -209,7 +299,7 @@ def test_strategy_measured_on_final_sequence(monkeypatch, mode, options, energie
     if mode == "Genre Flow":
         tracks["b"].detected_genre = "Progressive Psytrance"
     result = _generate(tracks, names, mode=mode, previous_songs=(), advanced_params=options)
-    assert result.strategy_met is met and result.strategy_reason
+    assert result.strategy_met is None and reason in result.strategy_reason
 
 
 def test_after_first_verified_list_budget_preserves_winner_and_cancel_wins(monkeypatch):
@@ -260,47 +350,11 @@ def test_network_finds_best_late_chain_before_spending_budget_on_audio(monkeypat
     assert result.lists_compared >= 16
 
 
-@pytest.mark.parametrize("bpm, nearby", [(140., 140.02), (138., 137.999), (139.49, 139.51)])
-def test_network_focus_counts_nearby_tempos_across_rounding_boundaries(bpm, nearby):
-    from hpg_core.playlist_search import network_focus
-
-    # Gleiche Rasterpräzision. Das nahe Tempo gehört vor die entfernte
-    # Zweiergruppe und vor denselben BPM-Wert in einer anderen Musikwelt.
-    tempos = [125., 125., bpm, nearby] + [bpm] * 19
-    tracks = [_track(str(i), tempo) for i, tempo in enumerate(tempos)]
-    worlds = ["A", "A", "B"] + ["A"] * 20
-    assert network_focus(tracks, range(len(tracks)), worlds, 2) == set(range(3, 23))
-
-
-def test_network_focus_is_independent_of_grid_error_and_library_order():
-    from types import SimpleNamespace
-
-    from hpg_core.playlist_search import network_focus
-
-    tracks = [SimpleNamespace(track_id=f"track-{i}", bpm=140.) for i in range(600)]
-    for i, track in enumerate(tracks):
-        track.beatgrid_max_phase_error_ms = .2 if i < 300 else 4.
-
-    def selected(items):
-        indices = network_focus(items, range(len(items)), ["A"] * len(items), 30)
-        return {items[i].track_id for i in indices}
-
-    chosen = selected(tracks)
-    assert len(chosen) == 300
-    assert 120 <= sum(t.track_id in chosen for t in tracks[:300]) <= 180
-    assert selected(tracks[::-1]) == chosen
-    for track in tracks:
-        track.beatgrid_max_phase_error_ms = 0.
-    assert selected(tracks) == chosen
-
-
 @pytest.mark.parametrize("mode", ["Context Flow", "Harmonic Flow"])
-def test_large_library_keeps_a_connected_first_network_and_explores_other_tracks(monkeypatch, mode):
+def test_large_library_gives_every_track_the_same_chance(monkeypatch, mode):
     from types import SimpleNamespace
 
-    # Vier miteinander mischbare Titel in der Mitte zweier Tempogruppen.
-    # Nur sie haben beide Gruppen als Nachbarn. Die Paarzeit reicht für gut
-    # eine Runde über alle Ausgangstitel.
+    # Kein Titel wird wegen seines Tempos oder seiner Nachbarn bevorzugt.
     names = [chr(0x4e00+i) for i in range(1200)]
     scores = {a+b: .91 for a, b in zip(names, names[1:])}
     tracks = pool(monkeypatch, scores, ["8A", "9A"] * 600)
@@ -320,8 +374,9 @@ def test_large_library_keeps_a_connected_first_network_and_explores_other_tracks
         pass
 
     def examine(graph, *args, **kwargs):
-        assert all(i+1 in graph[i] for i in range(1196, 1199))
-        assert any(300 <= a < 1196 for a, _ in ranked)
+        sources = Counter(a for a, _ in ranked)
+        assert len(sources) >= 1199
+        assert max(sources.values()) - min(sources.values()) <= 1
         raise FirstNetwork
 
     monkeypatch.setattr(verified, "time", SimpleNamespace(monotonic=lambda: clock[0]))
@@ -531,7 +586,7 @@ def test_network_repairs_failed_wave_before_spending_budget_on_one_pair(monkeypa
     monkeypatch.setattr(verified, "_render_with_evidence", render)
     result = _generate(tracks, "abcd", mode="Energy Wave", previous_songs=(),
                        render_audio=True, audio_diagnostics=evidence)
-    assert _points(result)[0] == "efgi" and result.strategy_met
+    assert _points(result)[0] == "efgi"
     assert heard.count("ef") == heard.count("fg") == 1
     assert [e["edge"] for e in evidence] == ["ef", "fg", "gi"]
 
@@ -626,7 +681,7 @@ def test_direction_changes_context_curve_and_fixed_energy_overrides_it():
         t.energy = energy
     def fit(direction, target=None):
         return strategy_fit(tracks, "Context Flow", {"energy_direction": direction, "target_energy": target})
-    assert fit("Build Up").met and not fit("Cool Down").met
+    assert fit("Build Up").met is None and fit("Build Up").value > fit("Cool Down").value
     assert fit("Build Up", 50) == fit("Cool Down", 50)
     assert fit("Build Up", 50) != fit("Build Up", 80)
     before = fit("Build Up").value
@@ -635,7 +690,7 @@ def test_direction_changes_context_curve_and_fixed_energy_overrides_it():
 
 
 def test_maintain_uses_library_mean_instead_of_first_track_or_selected_mean(monkeypatch):
-    tracks = pool(monkeypatch, {"ab": .99, "cd": .85, "ef": .71}, ["8A", "9A"] * 3)
+    tracks = pool(monkeypatch, {"ab": .85, "cd": .85, "ef": .85}, ["8A", "9A"] * 3)
     for track, energy in zip(tracks.values(), [30, 30, 60, 60, 90, 90]):
         track.energy = energy
     monkeypatch.setattr(verified, "_render_session", lambda *_: nullcontext())
@@ -733,7 +788,7 @@ def test_first_audible_strategy_hit_precedes_half_budget(monkeypatch, mode):
         return True, {}
     monkeypatch.setattr(verified, "_render_with_evidence", render)
     result = _generate(tracks, wrong, previous_songs=(), mode=mode, render_audio=True)
-    assert result.strategy_met and _points(result)[0] == "".join(right)
+    assert result.strategy_met is not False and _points(result)[0] == "".join(right)
     assert proof and proof[0] <= 300.
 
 
@@ -763,21 +818,21 @@ def test_after_first_hit_better_list_precedes_smaller_changes_with_cached_audio(
         yield from ([initial] if not heard else [neighbour, better])
     monkeypatch.setattr(verified, "beam_orders", beam)
     result = _generate(tracks, names[:4], previous_songs=(), mode="Energy Wave", render_audio=True)
-    assert result.strategy_met
     assert _points(result)[0] == "".join(names[i] for i in better)
     assert len(heard) == 6
 
 
-def test_network_keeps_complete_energy_wave_ahead_of_higher_scores(monkeypatch):
-    tracks = pool(monkeypatch, {"ab": .98, "bc": .98, "cd": .98,
-                                "ef": .79, "fg": .79, "gh": .79},
+@pytest.mark.parametrize("score,winner", [(.90, "efgh"), (.79, "abcd")])
+def test_energy_wave_decides_only_between_equal_scores(monkeypatch, score, winner):
+    tracks = pool(monkeypatch, {"ab": .90, "bc": .90, "cd": .90,
+                                "ef": score, "fg": score, "gh": score},
                   ["8A", "9A"] * 4)
     for name, energy in zip("abcdefgh", (60, 60, 55, 78, 60, 65, 52, 80)):
         tracks[name].energy = energy
     monkeypatch.setattr(verified, "_render_session", lambda *_: nullcontext())
     monkeypatch.setattr(verified, "_render_with_evidence", lambda *_: (True, {}))
     result = _generate(tracks, "abcd", previous_songs=(), mode="Energy Wave", render_audio=True)
-    assert _points(result)[0] == "efgh" and result.strategy_met
+    assert _points(result)[0] == winner
 
 
 def test_beam_protects_a_wave_when_a_louder_invalid_prefix_competes():
@@ -787,7 +842,7 @@ def test_beam_protects_a_wave_when_a_louder_invalid_prefix_competes():
     for track, energy in zip(tracks, (60, 59, 65, 47, 85)):
         track.energy = energy
     high = (NetworkOption(200., 30., 16., "direct", .99, False),)
-    valid = (NetworkOption(200., 30., 16., "direct", .78, False),)
+    valid = (NetworkOption(200., 30., 16., "direct", .99, False),)
     graph = [{1: high, 2: valid}, {3: high}, {3: valid}, {4: valid}, {}]
     paths = beam_orders(graph, tracks, [0], 4, [""]*5, [False]*5, 4, "Energy Wave", {},
                         300., set(), lambda *_: 0, lambda: None, width=1)

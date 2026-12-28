@@ -172,8 +172,9 @@ LIBROSA_FAST_PATH_DURATION = 360  # Sekunden (fuer Rekordbox-Pfad)
 LIBROSA_MAX_DURATION = 600  # Sekunden (fuer volle Analyse, Safety-Net)
 # Energie, Klang und Groove messen das ganze Lied (Davids Auftrag 27.12.2026).
 # Beide Analysepfade benutzen dasselbe Fenster, sonst vergleicht das Scoring
-# verschieden lange Ausschnitte (D8). 30 Minuten begrenzen nur den Speicher
-# bei Mixen; laengere Dateien messen ihre ersten 30 Minuten.
+# verschieden lange Ausschnitte (D8). 30 Minuten sind eine reine Speichergrenze:
+# eine Stunde am Stueck braeuchte hochgerechnet ueber 13 GB und mehr als das
+# Zeitlimit je Titel. Laengere Dateien messen ihre ersten 30 Minuten.
 FEATURE_WINDOW_DURATION = 1800
 # Separates Endfenster verhindert, dass Outro/Mix-Out aus einem reinen
 # Track-Anfang extrapoliert werden. Die Zeitachse markiert eventuelle Luecken.

@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
-from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -55,35 +54,6 @@ def _track_id(track: object) -> str:
     return value
 
 
-_ARTIST_SEPARATOR = re.compile(r"[,;&/]|\b(?:feat|ft|vs)\b\.?|(?<=\s)x(?=\s)")
-_ANONYMOUS = {"", "unknown", "unknownartist", "various", "variousartist", "variousartists", "va", "unbekannt"}
-
-
-@lru_cache(maxsize=16384)
-def _artist_names(raw: str) -> frozenset[str]:
-    # X-NoiZe und Channel X bleiben ganz. Nur ein X zwischen Leerzeichen verbindet Namen.
-    # Sub 6/Sub6, T.S.P./TSP und Two_Suspects_/Two Suspects sind je derselbe Künstler.
-    text = normalize("NFC", raw).casefold().replace("_", " ")
-    names = ("".join(re.findall(r"\w+", part)) for part in _ARTIST_SEPARATOR.split(text))
-    return frozenset(name for name in names if name not in _ANONYMOUS)
-
-
-def track_artists(track: object) -> frozenset[str]:
-    return _artist_names(str(getattr(track, "artist", "") or ""))
-
-
-def artist_issues(tracks, before=None):
-    """Nur dieselben zwei unveränderten Titel dürfen einen Altfehler behalten."""
-    issues = set()
-    previous = track_artists(before)
-    for track in tracks:
-        current = track_artists(track)
-        if not previous.isdisjoint(current):
-            issues.add((id(before), id(track)))
-        previous, before = current, track
-    return issues
-
-
 def song_key(track: object) -> str:
     """Derselbe Song in jeder Datei: Interpret und Titel, sonst der Dateipfad.
 
@@ -102,9 +72,13 @@ def song_key(track: object) -> str:
     return " - ".join(names)
 
 
-def required_new(length: int) -> int:
-    """Mindestens die Hälfte der neuen Liste (Vorgabe von David, 2026-12-24)."""
-    return (length + 1) // 2
+def required_new(length: int, available: int = 0) -> int:
+    """Eine Folgeliste bekommt nur neue Titel (Vorgabe von David, 2026-12-28).
+
+    Reichen die ``available`` neuen Titel nicht für alle Plätze, kommen alle
+    hinein, mindestens aber die Hälfte der Liste (Vorgabe vom 2026-12-24).
+    """
+    return max((length + 1) // 2, min(length, available))
 
 
 def check_new_songs(length: int, new: int) -> None:
@@ -321,7 +295,7 @@ def record_last_songs(path: str | os.PathLike[str], tracks: Sequence[object], *,
     """Merkt die Songs der aktuellen Liste; ``keep`` zählt weiter als bekannt.
 
     ``before`` sind die Songs der Liste davor. Der Austausch einzelner Titel
-    braucht sie, damit die Hälfte der Liste neu bleibt.
+    braucht sie, damit keine Titel von dort zurückkommen.
     """
     target = Path(path)
     songs = dict.fromkeys((*(song_key(track) for track in tracks), *keep))
@@ -408,8 +382,8 @@ def select_tracks(
 ) -> tuple[list[object], SelectionReport]:
     """Waehlt ohne Zuruecklegen; die existierende Strategie sortiert danach.
 
-    ``previous`` sind die Songs der letzten Liste (song_key). Höchstens die
-    Hälfte der neuen Liste darf daraus stammen.
+    ``previous`` sind die Songs der letzten Liste (song_key). Sie kommen nur
+    dran, wenn es zu wenig neue Titel gibt.
     """
     requested = validate_playlist_length(requested)
     if requested is None:
@@ -423,7 +397,7 @@ def select_tracks(
     known = [song_key(track) in previous for track in eligible]
     if any(known):
         check_new_songs(limit, known.count(False))
-    old_left = limit - required_new(limit) if any(known) else limit
+    old_left = limit - required_new(limit, known.count(False)) if any(known) else limit
     if limit >= len(eligible):
         selected = list(eligible)
         avoided = False
@@ -433,7 +407,7 @@ def select_tracks(
         weights = _weights(identities, checked_history)
         remaining = list(zip(eligible, weights, known))
         selected = []
-        # Die Hälfte-Regel schließt eine gleiche Auswahl bereits aus.
+        # Die Regel für neue Titel schließt eine gleiche Auswahl bereits aus.
         last_set = set() if previous else set(checked_history["last_set"])
         avoided = False
         while remaining and len(selected) < limit:

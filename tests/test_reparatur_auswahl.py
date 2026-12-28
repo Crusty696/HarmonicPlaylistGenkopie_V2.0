@@ -15,7 +15,7 @@ from tests.test_reparatur_suche import _tracks, _generate
 
 
 def titles(*bpms):
-    tracks = [make_track(filePath=f"{i}.wav", title=str(i), artist=f"DJ {i}", fileName=str(i), bpm=bpm)
+    tracks = [make_track(filePath=f"{i}.wav", title=str(i), fileName=str(i), bpm=bpm)
               for i, bpm in enumerate(bpms)]
     for track in tracks[1::2]:
         track.keyNote, track.camelotCode = "E", "9A"
@@ -41,7 +41,6 @@ def test_direction_insert(mode, sign):
 
 def test_unknown_universe():
     a, b = titles(126, 126)
-    b.artist = a.artist
     a.title = b.title = "Unknown Universe"
     assert song_key(a) == song_key(b)
 

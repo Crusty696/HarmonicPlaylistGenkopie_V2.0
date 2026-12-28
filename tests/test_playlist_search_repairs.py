@@ -66,15 +66,15 @@ def test_anchored_repair_compares_later_better_suffix(monkeypatch):
     assert result.tracks == (a, b, e)
 
 
-def test_higher_sum_cannot_displace_better_minimum_for_same_order(monkeypatch):
+def test_higher_mean_wins_for_same_order(monkeypatch):
     tracks = _pool(monkeypatch, {
         "ab": [(200., 150., .86), (200., 30., .78)],
         "bc": [(120., 30., .95), (260., 30., .86)]})
     result = _generate(tracks, "abc")
-    assert [r.compatibility_score for r in result.recommendations] == [86, 86]
+    assert [r.compatibility_score for r in result.recommendations] == [78, 95]
 
 
-def test_preserve_better_minimum_also_after_another_order_was_found(monkeypatch):
+def test_higher_mean_wins_also_after_another_order_was_found(monkeypatch):
     tracks = _pool(monkeypatch, {
         "ab": [(200., 40., .85)], "bc": [(200., 40., .85)],
         "de": [(200., 150., .86), (200., 30., .78)],
@@ -82,7 +82,7 @@ def test_preserve_better_minimum_also_after_another_order_was_found(monkeypatch)
     monkeypatch.setattr("hpg_core.pair_candidates._phrase_points_usable", lambda _: True)
     tracks["b"].camelotCode = tracks["e"].camelotCode = "9A"
     result = _generate(tracks, "abc", previous_songs=())
-    assert [r.compatibility_score for r in result.recommendations] == [86, 86]
+    assert [r.compatibility_score for r in result.recommendations] == [78, 95]
 
 
 def test_old_fault_in_retained_suffix_does_not_block_repair(monkeypatch):
