@@ -50,14 +50,14 @@ def cue_cache(in_rekordbox, monkeypatch):
 
 @pytest.mark.parametrize("policy", ["only", "reuse"])
 @pytest.mark.parametrize("name", ["CUE(AUTO)", ""], ids=["auto", "leer"])
-def test_moved_cue_rejects_stale_sqlite_hit(cue_cache, policy, name):
+def test_moved_cue_keeps_saved_time(cue_cache, policy, name):
     cue = {"name": name, "position": 1.0}
     read, analyses = cue_cache([cue], policy)
     cue["position"] = 1.5
     result = read()
-    assert result is None, result.cue_points
-    if policy == "only":
-        assert not analyses
+    assert result.cue_points[0]["t"] == 1.0
+    assert result.cue_points[0]["name"] == name
+    assert not analyses
 
 
 @pytest.mark.parametrize("policy", ["only", "reuse"])
@@ -79,16 +79,16 @@ def test_cosmetic_cue_change_keeps_sqlite_hit(cue_cache, policy, change):
 
 
 @pytest.mark.parametrize("policy", ["only", "reuse"])
-def test_shift_compares_both_cues_in_corrected_time(cue_cache, policy):
+def test_shift_preserves_saved_corrected_time(cue_cache, policy):
     cue = {"name": "CUE(AUTO)", "position": 1.0}
     read, analyses = cue_cache([cue], policy, offset_ms=25.0)
     # Die neue Rohzeit entspricht der alten korrigierten Zeit. Nach erneuter
     # Rasterkorrektur liegt der aktuelle Cue bei 1,050 s.
     cue["position"] = 1.025
     result = read()
-    assert result is None, result.cue_points
-    if policy == "only":
-        assert not analyses
+    assert result.cue_points[0]["t"] == 1.025
+    assert result.cue_points[0]["name"] == "CUE(AUTO)"
+    assert not analyses
 
 
 @pytest.mark.parametrize("policy", ["only", "reuse"])
@@ -103,14 +103,15 @@ def test_equivalent_duplicate_keeps_hit(cue_cache, policy):
 
 
 @pytest.mark.parametrize("policy", ["only", "reuse"])
-def test_provenance_change_at_same_time_rejects_hit(cue_cache, policy):
+def test_provenance_change_keeps_saved_cues(cue_cache, policy):
     cue = {"name": "CUE(AUTO)", "position": 1.0}
     read, analyses = cue_cache([cue], policy)
+    name = cue["name"]
     cue["name"] = ""
     result = read()
-    assert result is None, result.cue_points
-    if policy == "only":
-        assert not analyses
+    assert result.cue_points[0]["t"] == 1.0
+    assert result.cue_points[0]["name"] == name
+    assert not analyses
 
 
 def test_fresh_uses_current_imported_cue(cue_cache, monkeypatch):

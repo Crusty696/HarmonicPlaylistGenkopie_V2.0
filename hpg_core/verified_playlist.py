@@ -65,10 +65,11 @@ class RejectedSelection(ValueError):
 def _render_session(enabled, cancel_check, *, workers=None):
     """Nur vorrechnen. Der Aufrufer übernimmt Ergebnisse in seiner eigenen Reihenfolge."""
     from .app_workers import TransitionRenderWorker, _render_clip_subprocess_wrapper
+    from .parallel_analyzer import _lower_own_priority
     from .transition_renderer import _source_state
     capacity = max(1, (os.cpu_count() or 1) // 2) if workers is None else workers
     width = min(4, max(1, capacity)) if enabled else 1
-    executor = ProcessPoolExecutor(max_workers=width) if enabled else None
+    executor = ProcessPoolExecutor(max_workers=width, initializer=_lower_own_priority) if enabled else None
     pending = []
     next_timeout = float("inf")
     folder = None

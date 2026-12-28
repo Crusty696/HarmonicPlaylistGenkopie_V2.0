@@ -7,7 +7,7 @@ from tests.test_consulting_cues import cue_cache  # noqa: F401
 
 
 @pytest.mark.parametrize("policy", ["only", "reuse"])
-def test_transient_missing_record_cannot_confirm_stale_auto_cue(
+def test_transient_missing_record_keeps_saved_auto_cue(
     cue_cache, in_rekordbox, monkeypatch, policy
 ):
     cue = {"name": "CUE(AUTO)", "position": 1.0}
@@ -31,6 +31,5 @@ def test_transient_missing_record_cannot_confirm_stale_auto_cue(
     monkeypatch.setattr(importer, "get_track_data", transient_lookup)
     result = read()
     assert importer.is_available() and lookups[0] is None
-    assert result is None, (len(lookups), result.cue_points)
-    if policy == "only":
-        assert not analyses
+    assert result.analysis_origin == "cache" and result.cue_points[0]["t"] == 1.0
+    assert not analyses

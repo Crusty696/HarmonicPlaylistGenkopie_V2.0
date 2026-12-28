@@ -6,12 +6,14 @@ from PyQt6 import sip
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel,
-    QListWidget, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QListWidget, QMessageBox, QPushButton, QSpinBox, QTableWidget,
+    QTableWidgetItem, QVBoxLayout,
 )
 
 from . import caching
 from .collection_jobs import (
     CollectionIndexWorker, CollectionRekordboxWorker, CollectionMappingStateWorker,
+    CollectionRekordboxCheckWorker, CollectionReanalysisWorker,
     cancel_worker, mapping_index_binding,
 )
 
@@ -22,8 +24,10 @@ _STATUS_LABELS = {"new": "Neu", "unchanged": "Unverändert",
 
 class CollectionDialog(QDialog):
     training_requested = pyqtSignal(object)
+    reanalysis_completed = pyqtSignal(object)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, busy_reason_provider=None,
+                 has_open_playlist_provider=None, reanalysis_api=None):
         super().__init__(parent)
         self.worker = None
         self.index = None
@@ -34,6 +38,9 @@ class CollectionDialog(QDialog):
         self._mapping_version = 0
         self._updating_roots = False
         self._pending_exit = None
+        self._busy_reason_provider = busy_reason_provider
+        self._has_open_playlist_provider = has_open_playlist_provider
+        self._reanalysis_api = reanalysis_api
         self.setWindowTitle("Sammlungsinventar")
         self.resize(900, 600)
         layout = QVBoxLayout(self)
@@ -62,6 +69,23 @@ class CollectionDialog(QDialog):
                        self.mapping_button, self.save_mapping_button, self.load_mapping_button, self.cancel_button):
             controls.addWidget(button)
         layout.addLayout(controls)
+        reanalysis_row = QHBoxLayout()
+        self.rb_sync_button = QPushButton("Mit Rekordbox abgleichen")
+        self.rb_sync_button.setEnabled(False)
+        self.rb_sync_button.setToolTip(
+            "Prüft gespeicherte Titel auf Änderungen in Rekordbox. "
+            "Du wählst danach aus, welche Titel neu analysiert werden."
+        )
+        self.reanalyze_button = QPushButton("Neu analysieren")
+        self.reanalyze_button.setEnabled(False)
+        self.reanalyze_button.setToolTip(
+            "Analysiert die in der Tabelle markierten Titel neu, auch ohne Rekordbox. "
+            "Nicht markierte Titel bleiben unverändert."
+        )
+        reanalysis_row.addWidget(self.rb_sync_button)
+        reanalysis_row.addWidget(self.reanalyze_button)
+        reanalysis_row.addStretch()
+        layout.addLayout(reanalysis_row)
         training = QHBoxLayout()
         self.track_count_box = QSpinBox()
         self.track_count_box.setRange(2, 1000)
@@ -94,6 +118,8 @@ class CollectionDialog(QDialog):
             "Phrasen", "Quellsignatur", "Detailstatus",
         ])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setColumnWidth(0, 500)
         layout.addWidget(self.table)
         self.status_label = QLabel("Inventar noch nicht geprüft. Keine Aussage über Analysequalität.")
@@ -114,6 +140,10 @@ class CollectionDialog(QDialog):
         self.load_mapping_button.clicked.connect(self._load_mapping)
         self.cancel_button.clicked.connect(self._cancel_scan)
         self.training_button.clicked.connect(self._request_training)
+        self.rb_sync_button.clicked.connect(self._start_rb_sync)
+        self.reanalyze_button.clicked.connect(self._start_selected_reanalysis)
+        self.table.itemSelectionChanged.connect(self._update_reanalysis_buttons)
+        self._update_reanalysis_buttons()
         model = self.roots_list.model()
         for signal in (model.rowsInserted, model.rowsRemoved, model.rowsMoved, model.dataChanged, model.modelReset):
             signal.connect(self._on_roots_changed)
@@ -203,6 +233,7 @@ class CollectionDialog(QDialog):
         self.save_mapping_button.setEnabled(False)
         self.load_mapping_button.setEnabled(self.worker is None and self._mapping_ready())
         self.training_button.setEnabled(self.worker is None and self._mapping_ready())
+        self._update_reanalysis_buttons()
 
     def _request_training(self):
         if self.worker is not None or not self._mapping_ready():
@@ -229,6 +260,401 @@ class CollectionDialog(QDialog):
         self.save_mapping_button.setEnabled(not busy and self._fresh_mapping_ready())
         self.load_mapping_button.setEnabled(not busy and self._mapping_ready())
         self.training_button.setEnabled(not busy and self._mapping_ready())
+        self._update_reanalysis_buttons()
+
+    def configure_app_hooks(self, *, busy_reason_provider=None,
+                            has_open_playlist_provider=None, reanalysis_api=None):
+        """Verbindet Hauptfenster-Pruefungen und optionale Schnittstellen-Attrappe."""
+        if busy_reason_provider is not None:
+            self._busy_reason_provider = busy_reason_provider
+        if has_open_playlist_provider is not None:
+            self._has_open_playlist_provider = has_open_playlist_provider
+        if reanalysis_api is not None:
+            self._reanalysis_api = reanalysis_api
+
+    def _get_reanalysis_api(self):
+        if self._reanalysis_api is not None:
+            return self._reanalysis_api
+        from . import reanalysis
+        return reanalysis
+
+    def _selected_table_paths(self) -> list[str]:
+        seen = set()
+        paths = []
+        selection = self.table.selectionModel()
+        if selection is None:
+            return paths
+        for model_index in sorted(selection.selectedRows(), key=lambda idx: idx.row()):
+            item = self.table.item(model_index.row(), 0)
+            path = item.text().strip() if item is not None else ""
+            if path and path not in seen:
+                seen.add(path)
+                paths.append(path)
+        return paths
+
+    def _update_reanalysis_buttons(self):
+        idle = self.worker is None
+        has_entries = bool(self._mapping_ready() and self.index is not None and self.index.entries)
+        has_selection = bool(self._selected_table_paths())
+        self.rb_sync_button.setEnabled(idle and has_entries)
+        if not idle:
+            self.rb_sync_button.setToolTip("Bitte warten, bis der laufende Vorgang beendet ist.")
+        elif not has_entries:
+            self.rb_sync_button.setToolTip(
+                "Zuerst Inventar prüfen oder laden, danach kannst du gespeicherte Titel mit Rekordbox abgleichen."
+            )
+        else:
+            self.rb_sync_button.setToolTip(
+                "Prüft gespeicherte Titel auf Änderungen in Rekordbox. "
+                "Du wählst danach aus, welche Titel neu analysiert werden."
+            )
+        self.reanalyze_button.setEnabled(idle and has_selection)
+        if not idle:
+            self.reanalyze_button.setToolTip("Bitte warten, bis der laufende Vorgang beendet ist.")
+        elif not has_selection:
+            self.reanalyze_button.setToolTip(
+                "Zuerst Titel in der Tabelle markieren, um sie neu zu analysieren."
+            )
+        else:
+            self.reanalyze_button.setToolTip(
+                "Analysiert die in der Tabelle markierten Titel neu, auch ohne Rekordbox. "
+                "Nicht markierte Titel bleiben unverändert."
+            )
+
+    def _dialog_alive_after_modal(self, was_visible: bool) -> bool:
+        if sip.isdeleted(self) or self._pending_exit is not None:
+            return False
+        if was_visible and not self.isVisible():
+            return False
+        return True
+
+    def _check_app_busy_reason(self) -> str | None:
+        if callable(self._busy_reason_provider):
+            reason = self._busy_reason_provider()
+            if reason:
+                self.status_label.setText(str(reason))
+                QMessageBox.information(self, "Vorgang läuft bereits", str(reason))
+                return str(reason)
+        return None
+
+    def _has_open_playlist(self) -> bool:
+        return bool(callable(self._has_open_playlist_provider) and self._has_open_playlist_provider())
+
+    def _start_rb_sync(self):
+        if self.worker is not None or not self._mapping_ready() or not self.index.entries:
+            return
+        if self._check_app_busy_reason():
+            return
+        paths = tuple(entry.path for entry in self.index.entries if entry.status != "missing")
+        if not paths:
+            self.status_label.setText("Keine vorhandenen Titel im Inventar zum Abgleichen.")
+            return
+        api = self._get_reanalysis_api()
+        worker = CollectionRekordboxCheckWorker(paths, check_fn=api.find_rekordbox_changes)
+        self._launch_worker(worker, f"Rekordbox-Abgleich: 0 von {len(paths)} …")
+
+    def _start_selected_reanalysis(self):
+        if self.worker is not None:
+            return
+        if self._check_app_busy_reason():
+            return
+        paths = self._selected_table_paths()
+        if not paths:
+            self.status_label.setText("Bitte zuerst mindestens einen Titel in der Tabelle markieren.")
+            return
+        api = self._get_reanalysis_api()
+        count = len(paths)
+        label = "1 markierten Titel" if count == 1 else f"{count} markierte Titel"
+        was_visible = self.isVisible()
+        use_rekordbox = bool(api.rekordbox_readable())
+        if not use_rekordbox:
+            answer = QMessageBox.warning(
+                self,
+                "Rekordbox nicht lesbar",
+                f"Rekordbox ist gerade gesperrt oder nicht lesbar. Es wird ohne Rekordbox-Daten "
+                f"neu gerechnet; das Ergebnis kann schlechter sein.\n\n"
+                f"Trotzdem {label} neu analysieren? Nicht gewählte Titel bleiben unverändert.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes or not self._dialog_alive_after_modal(was_visible):
+                return
+        else:
+            answer = QMessageBox.question(
+                self,
+                "Neu analysieren",
+                f"Möchtest du {label} wirklich neu analysieren?\n"
+                f"Nicht gewählte Titel bleiben unverändert.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes or not self._dialog_alive_after_modal(was_visible):
+                return
+        self._start_reanalysis(paths, use_rekordbox=use_rekordbox)
+
+    def _start_reanalysis(self, paths, *, use_rekordbox: bool):
+        if self.worker is not None or not paths:
+            return
+        if self._check_app_busy_reason():
+            return
+        api = self._get_reanalysis_api()
+        worker = CollectionReanalysisWorker(
+            paths, reanalyze_fn=api.reanalyze, use_rekordbox=use_rekordbox
+        )
+        self._launch_worker(worker, f"Neuanalyse: 0 von {len(paths)} …")
+
+    def _build_rb_changes_dialog(self, check):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Änderungen in Rekordbox")
+        dlg.resize(780, 460)
+        layout = QVBoxLayout(dlg)
+        info_text = (
+            f"{len(check.changes)} geänderte Titel gefunden "
+            f"({check.unchanged} unverändert, {check.not_analyzed} noch nicht analysiert). "
+            "Wähle die Titel aus, die neu analysiert werden sollen."
+        )
+        if check.errors:
+            sample = ", ".join(check.errors[:3])
+            more = " …" if len(check.errors) > 3 else ""
+            info_text += (
+                f"\nHinweis: {len(check.errors)} Titel konnten nicht verglichen werden "
+                f"({sample}{more})."
+            )
+        info = QLabel(info_text)
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        table = QTableWidget(len(check.changes), 3, dlg)
+        table.setHorizontalHeaderLabels(["Auswahl", "Titel", "Änderung in Rekordbox"])
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setColumnWidth(0, 75)
+        table.setColumnWidth(1, 380)
+        table.setColumnWidth(2, 270)
+        for row, change in enumerate(check.changes):
+            chk = QTableWidgetItem("")
+            chk.setData(Qt.ItemDataRole.UserRole, change.path)
+            if change.selectable:
+                chk.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable)
+                chk.setCheckState(Qt.CheckState.Unchecked)
+            else:
+                chk.setFlags(Qt.ItemFlag.ItemIsSelectable)
+                chk.setCheckState(Qt.CheckState.Unchecked)
+                chk.setToolTip("Nicht auswählbar (z. B. in Rekordbox gelöscht).")
+            title_item = QTableWidgetItem(change.title or os.path.basename(change.path))
+            title_item.setToolTip(change.path)
+            reasons_text = ", ".join(change.reasons) if change.reasons else "Rekordbox-Daten geändert"
+            reason_item = QTableWidgetItem(reasons_text)
+            reason_item.setToolTip(reasons_text)
+            if not change.selectable:
+                title_item.setFlags(Qt.ItemFlag.ItemIsSelectable)
+                reason_item.setFlags(Qt.ItemFlag.ItemIsSelectable)
+            table.setItem(row, 0, chk)
+            table.setItem(row, 1, title_item)
+            table.setItem(row, 2, reason_item)
+        layout.addWidget(table)
+
+        def selected_paths():
+            chosen = []
+            for r in range(table.rowCount()):
+                item = table.item(r, 0)
+                if item is not None and bool(item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                    if item.checkState() == Qt.CheckState.Checked:
+                        chosen.append(item.data(Qt.ItemDataRole.UserRole))
+            return chosen
+
+        btn_row = QHBoxLayout()
+        all_btn = QPushButton("Alle wählbaren")
+        none_btn = QPushButton("Keine")
+        ok_btn = QPushButton("Ausgewählte neu analysieren")
+        ok_btn.setEnabled(False)
+        cancel_btn = QPushButton("Abbrechen")
+
+        def sync_ok_button(*_args):
+            count = len(selected_paths())
+            ok_btn.setEnabled(count > 0)
+            ok_btn.setText(
+                f"Ausgewählte neu analysieren ({count})" if count > 0 else "Ausgewählte neu analysieren"
+            )
+
+        def set_all(state):
+            table.blockSignals(True)
+            try:
+                for r in range(table.rowCount()):
+                    item = table.item(r, 0)
+                    if item is not None and bool(item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                        item.setCheckState(state)
+            finally:
+                table.blockSignals(False)
+            sync_ok_button()
+
+        table.itemChanged.connect(sync_ok_button)
+        all_btn.clicked.connect(lambda: set_all(Qt.CheckState.Checked))
+        none_btn.clicked.connect(lambda: set_all(Qt.CheckState.Unchecked))
+        ok_btn.clicked.connect(dlg.accept)
+        cancel_btn.clicked.connect(dlg.reject)
+        btn_row.addWidget(all_btn)
+        btn_row.addWidget(none_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(ok_btn)
+        btn_row.addWidget(cancel_btn)
+        layout.addLayout(btn_row)
+
+        dlg.info_label = info
+        dlg.table = table
+        dlg.selected_paths = selected_paths
+        dlg.ok_button = ok_btn
+        dlg.all_button = all_btn
+        dlg.none_button = none_btn
+        return dlg
+
+    def _choose_rb_changes(self, check) -> list[str]:
+        dlg = self._build_rb_changes_dialog(check)
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                return dlg.selected_paths()
+            return []
+        finally:
+            dlg.deleteLater()
+
+    @staticmethod
+    def _format_state_summary(state: dict | None) -> str:
+        if not isinstance(state, dict):
+            return "—"
+        bpm = state.get("bpm")
+        bpm_txt = f"{bpm:.1f} BPM" if isinstance(bpm, (int, float)) and bpm > 0 else "– BPM"
+        key_txt = str(state.get("key") or "–")
+        genre_txt = str(state.get("genre") or "–")
+        usable = state.get("usable")
+        if usable is True:
+            use_txt = "nutzbar"
+        elif usable is False:
+            reason = str(state.get("reason") or "gesperrt")
+            use_txt = f"gesperrt ({reason})"
+        else:
+            use_txt = "unbekannt"
+        return f"{bpm_txt} · {key_txt} · {genre_txt} · {use_txt}"
+
+    @staticmethod
+    def _result_note(res) -> str:
+        parts = []
+        if res.message:
+            parts.append(str(res.message))
+        before = res.before if isinstance(res.before, dict) else None
+        after = res.after if isinstance(res.after, dict) else None
+        if res.status == "replaced" and before and after:
+            if before.get("usable") is True and after.get("usable") is False:
+                reason = str(after.get("reason") or "gesperrt")
+                parts.append(f"Achtung: jetzt gesperrt ({reason})")
+            elif before.get("usable") is False and after.get("usable") is True:
+                parts.append("Jetzt nutzbar")
+            elif (before.get("grid_source") == "rekordbox"
+                  and after.get("grid_source") not in (None, "", "rekordbox")):
+                parts.append("Ohne Rekordbox-Raster gerechnet")
+        return " · ".join(parts)
+
+    @staticmethod
+    def _reanalysis_count_parts(results) -> list[str]:
+        replaced = sum(1 for r in results if getattr(r, "status", None) == "replaced")
+        kept_old = sum(
+            1 for r in results
+            if getattr(r, "status", None) == "kept" and getattr(r, "before", None) is not None
+        )
+        not_saved = sum(
+            1 for r in results
+            if getattr(r, "status", None) == "kept" and getattr(r, "before", None) is None
+        )
+        cancelled = sum(1 for r in results if getattr(r, "status", None) == "cancelled")
+        unconfirmed = sum(1 for r in results if getattr(r, "status", None) == "unconfirmed")
+        parts = [f"{replaced} neu gespeichert"]
+        if kept_old:
+            parts.append(f"{kept_old} alte Analyse behalten")
+        if not_saved:
+            parts.append(f"{not_saved} nicht gespeichert")
+        if cancelled:
+            parts.append(f"{cancelled} abgebrochen")
+        if unconfirmed:
+            parts.append(f"{unconfirmed} nicht bestätigt")
+        return parts
+
+    def _build_reanalysis_results_dialog(self, results):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Ergebnis der Neuanalyse")
+        dlg.resize(860, 480)
+        layout = QVBoxLayout(dlg)
+
+        replaced = sum(1 for r in results if getattr(r, "status", None) == "replaced")
+        summary_parts = self._reanalysis_count_parts(results)
+        summary = QLabel("Fertig: " + ", ".join(summary_parts) + ".")
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+
+        playlist_hint = QLabel("")
+        playlist_hint.setWordWrap(True)
+        if replaced > 0 and self._has_open_playlist():
+            playlist_hint.setText(
+                "Hinweis: Die geöffnete Playlist wurde nicht verändert. "
+                "Bitte über „Playlist generieren“ neu erstellen, damit die neue Analyse gilt "
+                "(Umsortieren oder Titeltausch nutzt sonst noch die alten Werte)."
+            )
+            layout.addWidget(playlist_hint)
+
+        table = QTableWidget(len(results), 5, dlg)
+        table.setHorizontalHeaderLabels(["Titel", "Ergebnis", "Vorher", "Nachher", "Hinweis / Grund"])
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setColumnWidth(0, 210)
+        table.setColumnWidth(1, 130)
+        table.setColumnWidth(2, 175)
+        table.setColumnWidth(3, 175)
+        table.setColumnWidth(4, 150)
+        for row, res in enumerate(results):
+            title_item = QTableWidgetItem(res.title or os.path.basename(res.path))
+            title_item.setToolTip(res.path)
+            has_before = res.before is not None
+            if res.status == "replaced":
+                status_text = "Neu gespeichert"
+                after_text = self._format_state_summary(res.after)
+            elif res.status == "kept":
+                status_text = "Alte Analyse behalten" if has_before else "Nicht gespeichert"
+                after_text = "Unverändert (alt)" if has_before else "Keine Analyse gespeichert"
+            elif res.status == "cancelled":
+                status_text = "Abgebrochen"
+                after_text = "Unverändert (alt)" if has_before else "Keine Analyse gespeichert"
+            else:
+                status_text = "Nicht bestätigt"
+                after_text = "Unklar – bitte prüfen"
+            status_item = QTableWidgetItem(status_text)
+            status_item.setToolTip(status_text)
+            before_text = self._format_state_summary(res.before)
+            before_item = QTableWidgetItem(before_text)
+            before_item.setToolTip(before_text)
+            after_item = QTableWidgetItem(after_text)
+            after_item.setToolTip(after_text)
+            note_text = self._result_note(res)
+            note_item = QTableWidgetItem(note_text)
+            note_item.setToolTip(note_text)
+            table.setItem(row, 0, title_item)
+            table.setItem(row, 1, status_item)
+            table.setItem(row, 2, before_item)
+            table.setItem(row, 3, after_item)
+            table.setItem(row, 4, note_item)
+        layout.addWidget(table)
+
+        close_btn = QPushButton("Schließen")
+        close_btn.clicked.connect(dlg.accept)
+        layout.addWidget(close_btn)
+
+        dlg.summary_label = summary
+        dlg.table = table
+        dlg.playlist_hint = playlist_hint
+        return dlg
+
+    def _show_reanalysis_results_dialog(self, results):
+        dlg = self._build_reanalysis_results_dialog(results)
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _start_scan(self):
         if self.worker is not None:
@@ -288,10 +714,20 @@ class CollectionDialog(QDialog):
             lambda count, path, w=worker: self._on_progress(count, path, source_worker=w),
             Qt.ConnectionType.QueuedConnection,
         )
-        if getattr(worker, "mode", None) in ("mapping_save", "mapping_load"):
+        if hasattr(worker, "progress_fraction"):
+            worker.progress_fraction.connect(
+                lambda done, total, path, w=worker: self._on_progress_fraction(done, total, path, source_worker=w),
+                Qt.ConnectionType.QueuedConnection,
+            )
+        mode = getattr(worker, "mode", None)
+        if mode in ("mapping_save", "mapping_load"):
             signal, handler = worker.mapping_state_done, self._on_mapping_state_done
-        elif getattr(worker, "mode", None) == "mapping":
+        elif mode == "mapping":
             signal, handler = worker.mapping_done, self._on_mapping_done
+        elif mode == "rb_check":
+            signal, handler = worker.check_done, self._on_rb_check_done
+        elif mode == "reanalyze":
+            signal, handler = worker.reanalysis_done, self._on_reanalysis_done
         else:
             signal, handler = worker.scan_done, self._on_scan_done
         signal.connect(
@@ -310,8 +746,19 @@ class CollectionDialog(QDialog):
 
     def _cancel_scan(self):
         if self.worker is not None:
+            mode = getattr(self.worker, "mode", None)
             cancel_worker(self.worker)
-            self.status_label.setText("Inventar-Abbruch angefordert …")
+            if mode == "reanalyze":
+                self.status_label.setText(
+                    "Neuanalyse-Abbruch angefordert … Bereits gespeicherte neue Analysen bleiben, "
+                    "der Rest bleibt unverändert."
+                )
+            elif mode == "rb_check":
+                self.status_label.setText("Rekordbox-Abgleich wird abgebrochen …")
+            elif mode in ("mapping", "mapping_save", "mapping_load"):
+                self.status_label.setText("Rekordbox-Zuordnung wird abgebrochen …")
+            else:
+                self.status_label.setText("Inventar-Abbruch angefordert …")
             self.cancel_button.setEnabled(False)
 
     def _on_progress(self, count, path, source_worker=None):
@@ -321,6 +768,102 @@ class CollectionDialog(QDialog):
         if not source_worker.cancel.is_set():
             phase = "Rekordbox-Zuordnung" if getattr(source_worker, "mode", None) == "mapping" else "Inventar"
             self.status_label.setText(f"{phase}: {count} Dateien geprüft – {path}")
+
+    def _on_progress_fraction(self, done, total, path, source_worker=None):
+        if (sip.isdeleted(self) or source_worker is None or source_worker is not self.worker
+                or self._pending_exit is not None):
+            return
+        if not source_worker.cancel.is_set():
+            mode = getattr(source_worker, "mode", None)
+            phase = "Rekordbox-Abgleich" if mode == "rb_check" else "Neuanalyse"
+            name = os.path.basename(path) if path else ""
+            suffix = f" – {name}" if name else ""
+            self.status_label.setText(f"{phase}: {done} von {total}{suffix}")
+
+    def _on_rb_check_done(self, check, source_worker=None):
+        if (sip.isdeleted(self) or source_worker is None or source_worker is not self.worker
+                or self._pending_exit is not None):
+            return
+        if check is None or check.cancelled or source_worker.cancel.is_set():
+            self.status_label.setText("Rekordbox-Abgleich abgebrochen.")
+            return
+        if not check.available:
+            self.status_label.setText("Rekordbox ist gesperrt oder nicht lesbar. Bitte Rekordbox schließen.")
+            QMessageBox.warning(
+                self,
+                "Rekordbox nicht lesbar",
+                "Bitte Rekordbox schließen, damit die App Änderungen sicher lesen kann.",
+            )
+            return
+        if not check.changes:
+            if check.errors:
+                sample = ", ".join(check.errors[:3])
+                more = " …" if len(check.errors) > 3 else ""
+                msg = (
+                    f"Keine auswählbaren Änderungen gefunden. "
+                    f"{len(check.errors)} Titel konnten nicht verglichen werden ({sample}{more})."
+                )
+                self.status_label.setText(msg)
+                QMessageBox.warning(self, "Rekordbox-Abgleich unvollständig", msg)
+                return
+            msg = (
+                f"Keine Änderungen in Rekordbox gefunden "
+                f"({check.unchanged} unverändert, {check.not_analyzed} noch nicht analysiert)."
+            )
+            self.status_label.setText(msg)
+            QMessageBox.information(self, "Mit Rekordbox abgleichen", msg)
+            return
+        was_visible = self.isVisible()
+        selected = self._choose_rb_changes(check)
+        if not self._dialog_alive_after_modal(was_visible):
+            return
+        if not selected:
+            self.status_label.setText("Keine Titel zur Neuanalyse ausgewählt.")
+            return
+        count = len(selected)
+        label = "1 ausgewählten Titel" if count == 1 else f"{count} ausgewählte Titel"
+        answer = QMessageBox.question(
+            self,
+            "Neu analysieren",
+            f"Möchtest du {label} mit dem aktuellen Rekordbox-Stand neu analysieren?\n"
+            f"Nicht gewählte Titel bleiben unverändert.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if not self._dialog_alive_after_modal(was_visible):
+            return
+        if answer != QMessageBox.StandardButton.Yes:
+            self.status_label.setText("Neuanalyse nicht gestartet.")
+            return
+        # Falls _cleanup_worker waehrend der modalen Rueckfrage schon lief, sofort
+        # starten; sonst startet _cleanup_worker unmittelbar nach Thread-Ende.
+        if self.worker is None:
+            self._start_reanalysis(tuple(selected), use_rekordbox=True)
+        else:
+            self._pending_reanalysis_paths = (tuple(selected), True)
+
+    def _on_reanalysis_done(self, results, source_worker=None):
+        if sip.isdeleted(self) or source_worker is None or source_worker is not self.worker:
+            return
+        results = tuple(results or ())
+        replaced = sum(1 for r in results if getattr(r, "status", None) == "replaced")
+        unconfirmed = sum(1 for r in results if getattr(r, "status", None) == "unconfirmed")
+        # Auch wenn der Dialog gerade geschlossen wird, muessen bereits gespeicherte
+        # (oder unklare) Ergebnisse dem Hauptfenster gemeldet werden, damit
+        # Ordnervorschau und Statuszeile aktuell bleiben.
+        if replaced > 0 or unconfirmed > 0:
+            self.reanalysis_completed.emit(results)
+        if self._pending_exit is not None:
+            return
+        parts = self._reanalysis_count_parts(results)
+        text = "Neuanalyse beendet: " + ", ".join(parts) + "."
+        if replaced > 0 and self._has_open_playlist():
+            text += (
+                " Geöffnete Playlist unverändert – bitte über „Playlist generieren“ neu erstellen, "
+                "damit die neue Analyse gilt."
+            )
+        self.status_label.setText(text)
+        self._show_reanalysis_results_dialog(results)
 
     def _on_mapping_done(self, result, source_worker=None):
         if (sip.isdeleted(self) or source_worker is None or source_worker is not self.worker
@@ -431,6 +974,7 @@ class CollectionDialog(QDialog):
                 self.roots_list.addItems(list(result.roots))
             finally:
                 self._updating_roots = False
+        self.table.clearSelection()
         self.table.setRowCount(len(result.entries))
         counts = dict.fromkeys(_STATUS_LABELS, 0)
         for row, entry in enumerate(result.entries):
@@ -438,6 +982,7 @@ class CollectionDialog(QDialog):
             values = (entry.path, str(entry.size), str(entry.mtime_ns), _STATUS_LABELS[entry.status])
             for column, value in enumerate(values):
                 self.table.setItem(row, column, QTableWidgetItem(value))
+        self._update_reanalysis_buttons()
         summary = ", ".join(f"{_STATUS_LABELS[status]}: {count}" for status, count in counts.items())
         prefix = "Gespeichertes Inventar – nicht frisch geprüft" if loaded else "Inventar"
         self.status_label.setText(f"{prefix}: {len(result.entries)} Einträge. {summary}. Keine Audioanalyse.")
@@ -453,9 +998,16 @@ class CollectionDialog(QDialog):
         if self._pending_exit is not None:
             result = self._pending_exit
             self._pending_exit = None
+            self._pending_reanalysis_paths = None
             super().done(result)
         else:
-            self._set_busy(False)
+            pending = getattr(self, "_pending_reanalysis_paths", None)
+            self._pending_reanalysis_paths = None
+            if pending:
+                paths, use_rb = pending
+                self._start_reanalysis(paths, use_rekordbox=use_rb)
+            if self.worker is None:
+                self._set_busy(False)
 
     def done(self, result):
         if self.worker is not None:

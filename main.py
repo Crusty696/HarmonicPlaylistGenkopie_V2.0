@@ -5070,6 +5070,62 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         finally:
             dialog.deleteLater()
 
+    def _collection_reanalysis_busy_reason(self) -> str | None:
+        """Nennt den Grund, falls waehrend eines laufenden Vorgangs nicht neu analysiert werden darf."""
+        if self._close_pending:
+            return "Die App wird gerade geschlossen."
+        if self.worker is not None and self.worker.isRunning() or self.run_state == RunState.AUDIO:
+            return "Eine Audioanalyse läuft gerade. Bitte warten, bis sie beendet ist."
+        if self.playlist_worker is not None and self.playlist_worker.isRunning() or self.run_state == RunState.PLAYLIST:
+            return "Eine Playlist-Suche läuft gerade. Bitte warten, bis sie beendet ist."
+        if self.ai_worker is not None and self.ai_worker.isRunning() or self.run_state == RunState.AI:
+            return "Eine KI-Auswertung läuft gerade. Bitte warten, bis sie beendet ist."
+        if (
+            (self._hearing_worker is not None and self._hearing_worker.isRunning())
+            or (self._hearing_refresh_worker is not None and self._hearing_refresh_worker.isRunning())
+            or self._hearing_server_started
+            or (self._hearing_process is not None and self._hearing_process.state() != QProcess.ProcessState.NotRunning)
+        ):
+            return "Ein Hörtest-Vorgang läuft gerade. Bitte warten, bis er beendet ist."
+        if self._run_is_active(include_hearing=True):
+            return "Ein anderer Vorgang läuft gerade. Bitte warten, bis er beendet ist."
+        return None
+
+    def _refresh_folder_preview_after_reanalysis(self, results=None):
+        """Aktualisiert nach einer Neuanalyse nur Ordnervorschau und Statuszeile, niemals die Playlist."""
+        if self._close_pending:
+            return
+        folder = getattr(self.library_panel, "current_folder", None)
+        if folder and os.path.isdir(folder):
+            folder_only = bool(getattr(self.library_panel, "_genre_folder_only", False))
+            self.library_panel._read_genres(folder, folder, folder_only=folder_only)
+        items = tuple(results or ())
+        if items:
+            replaced = sum(1 for r in items if getattr(r, "status", None) == "replaced")
+            kept_old = sum(
+                1 for r in items
+                if getattr(r, "status", None) == "kept" and getattr(r, "before", None) is not None
+            )
+            not_saved = sum(
+                1 for r in items
+                if getattr(r, "status", None) == "kept" and getattr(r, "before", None) is None
+            )
+            cancelled = sum(1 for r in items if getattr(r, "status", None) == "cancelled")
+            unconfirmed = sum(1 for r in items if getattr(r, "status", None) == "unconfirmed")
+            parts = [f"{replaced} neu gespeichert"]
+            if kept_old:
+                parts.append(f"{kept_old} alte Analyse behalten")
+            if not_saved:
+                parts.append(f"{not_saved} nicht gespeichert")
+            if cancelled:
+                parts.append(f"{cancelled} abgebrochen")
+            if unconfirmed:
+                parts.append(f"{unconfirmed} nicht bestätigt")
+            msg = "Neuanalyse: " + ", ".join(parts) + "."
+            if replaced > 0 and self.playlist:
+                msg += " Geöffnete Playlist unverändert – bitte über „Playlist generieren“ neu erstellen."
+            self.status_bar.set_status(msg)
+
     def _open_collection_dialog(self):
         """Inventar separat verwalten, niemals als Audioanalyse publizieren."""
         if self._close_pending:
@@ -5081,11 +5137,16 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         from hpg_core.collection_panel import CollectionDialog
 
         dialog = CollectionDialog(parent=self)
+        dialog.configure_app_hooks(
+            busy_reason_provider=self._collection_reanalysis_busy_reason,
+            has_open_playlist_provider=lambda: bool(self.playlist),
+        )
         self._collection_dialog = dialog
         self._collection_training_request = None
         dialog.training_requested.connect(
             lambda request, current=dialog: self._queue_collection_training(request, current)
         )
+        dialog.reanalysis_completed.connect(self._refresh_folder_preview_after_reanalysis)
         dialog.finished.connect(lambda _result, current=dialog: self._release_collection_dialog(current))
         request = None
         try:

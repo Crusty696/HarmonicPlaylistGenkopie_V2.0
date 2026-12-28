@@ -72,40 +72,34 @@ def legacy_cache(in_rekordbox, monkeypatch):
 
 
 @pytest.mark.parametrize("policy", ["only", "reuse"])
-@pytest.mark.parametrize("grid_status,phrase_status,content_id,accepted", [
-    ("ok", "ok", "42", True),
-    ("ok", "missing", "42", True),
-    ("missing", "missing", "42", True),
-    ("unverified", "missing", "42", False),
-    ("error", "missing", "42", False),
-    ("ok", "unverified", "42", False),
-    ("ok", "error", "42", False),
-    ("unverified", "unverified", None, True),
+@pytest.mark.parametrize("grid_status,phrase_status,content_id", [
+    ("ok", "ok", "42"),
+    ("ok", "missing", "42"),
+    ("missing", "missing", "42"),
+    ("unverified", "missing", "42"),
+    ("error", "missing", "42"),
+    ("ok", "unverified", "42"),
+    ("ok", "error", "42"),
+    ("unverified", "unverified", None),
 ])
 def test_legacy_raw_cues_and_read_status(
-    legacy_cache, in_rekordbox, policy, grid_status, phrase_status, content_id, accepted
+    legacy_cache, in_rekordbox, policy, grid_status, phrase_status, content_id
 ):
     _, saved = legacy_cache(grid_status, phrase_status, content_id)
     result = analysis.analyze_track(saved.filePath, cache_policy=policy)
-    if accepted:
-        assert result is not None and result.cue_points == saved.cue_points
-        assert not in_rekordbox.analyses
-    else:
-        assert result is None
-    if policy == "only":
-        assert not in_rekordbox.analyses
+    assert result is not None and result.cue_points == saved.cue_points
+    assert result.rekordbox_signature == saved.rekordbox_signature
+    assert not in_rekordbox.analyses
 
 
 @pytest.mark.parametrize("policy", ["only", "reuse"])
-def test_legacy_inner_tick_change_blocks_old_analysis(legacy_cache, in_rekordbox, policy):
+def test_legacy_inner_tick_change_keeps_old_analysis(legacy_cache, in_rekordbox, policy):
     grid, saved = legacy_cache()
     grid[1]["time"] = 0.507
-    assert analysis.analyze_track(saved.filePath, cache_policy=policy) is None
-    if policy == "only":
-        assert not in_rekordbox.analyses
-    else:
-        # Auch nach dem Ersatzversuch darf kein falscher direkter Treffer vorliegen.
-        assert analysis.analyze_track(saved.filePath, cache_policy="only") is None
+    for mode in (policy, "only"):
+        hit = analysis.analyze_track(saved.filePath, cache_policy=mode)
+        assert hit.rekordbox_signature == saved.rekordbox_signature
+    assert not in_rekordbox.analyses
 
 
 @pytest.mark.parametrize("titel", [None], indirect=True)

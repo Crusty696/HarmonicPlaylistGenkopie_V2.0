@@ -112,9 +112,11 @@ def test_vorschau_und_nur_cache_urteilen_gleich(quelle, monkeypatch, record, aen
     _speichern(quelle, monkeypatch)
     assert _urteile(quelle) == (True, True)
     quelle.extern(aenderung)
-    artist_von_extern = record is None or not record.artist
-    erwartet = mit_namen and not artist_von_extern
-    assert _urteile(quelle) == (erwartet, erwartet)
+    assert _urteile(quelle) == (mit_namen, mit_namen)
+    if mit_namen:
+        expected = getattr(record, "artist", None) or "Neu"
+        assert analysis.analyze_track(quelle.pfad, cache_policy="only").artist == expected
+        assert caching.cached_folder_tracks(quelle.ordner)[0].artist == "Neu"
 
 
 def test_rekordbox_tempo_macht_externe_werte_belanglos(quelle, monkeypatch):
@@ -129,7 +131,9 @@ def test_externe_namen_binden_auch_mit_rekordbox_tempo(quelle, monkeypatch):
     _speichern(quelle, monkeypatch, analysis_mode="rekordbox_fast_tail")
     assert _urteile(quelle) == (True, True)
     quelle.extern("UPDATE tracks SET artist='Neu'")
-    assert _urteile(quelle) == (False, False)
+    assert _urteile(quelle) == (True, True)
+    assert analysis.analyze_track(quelle.pfad, cache_policy="only").artist == "Neu"
+    assert caching.cached_folder_tracks(quelle.ordner)[0].artist == "Neu"
 
 
 def _importer(monkeypatch, path, record, tags):

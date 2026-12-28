@@ -39,11 +39,15 @@ def test_quality_collection_button_opens_exactly_one_native_dialog(window, monke
 
     class Dialog(QDialog):
         training_requested = pyqtSignal(object)
+        reanalysis_completed = pyqtSignal(object)
         worker = None
 
         def __init__(self, parent=None):
             super().__init__(parent)
             calls.append(parent)
+
+        def configure_app_hooks(self, **_kwargs):
+            pass
 
         def exec(self):
             return 0
@@ -69,11 +73,15 @@ def test_collection_training_starts_only_after_modal_return(window, monkeypatch,
 
     class Dialog(QDialog):
         training_requested = pyqtSignal(object)
+        reanalysis_completed = pyqtSignal(object)
         worker = None
 
         def __init__(self, parent=None):
             super().__init__(parent)
             self.index = index
+
+        def configure_app_hooks(self, **_kwargs):
+            pass
 
         def _mapping_ready(self):
             return True
@@ -427,3 +435,88 @@ def test_measurement_dialog_uses_analysis_snapshot_never_playlist_fallback(windo
     window.analytics_panel.measurement_button.click()
     assert rows == [(1, "Neue Analyse")] if has_analysis else rows == [(0, None)]
     assert analyzed.measurement_diagnostics == {}
+
+
+def test_open_collection_dialog_wires_busy_guard_and_refreshes_folder_preview(window, monkeypatch, tmp_path):
+    from hpg_core import collection_panel
+    from hpg_core.models import Track
+    from hpg_core.run_state import RunState
+
+    folder = tmp_path / "musik"
+    folder.mkdir()
+    window.library_panel.current_folder = str(folder)
+    window.library_panel._genre_folder_only = False
+    existing_track = Track(fileName="Bleibt", filePath=str(folder / "bleibt.mp3"))
+    window.playlist = [existing_track]
+
+    read_calls = []
+    monkeypatch.setattr(
+        window.library_panel, "_read_genres",
+        lambda path, previous, folder_only=False: read_calls.append((path, previous, folder_only)),
+    )
+
+    captured_hooks = {}
+
+    class Dialog(QDialog):
+        training_requested = pyqtSignal(object)
+        reanalysis_completed = pyqtSignal(object)
+        worker = None
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+
+        def configure_app_hooks(self, *, busy_reason_provider=None, has_open_playlist_provider=None, reanalysis_api=None):
+            captured_hooks["busy"] = busy_reason_provider
+            captured_hooks["playlist"] = has_open_playlist_provider
+
+        def exec(self):
+            # 1) Im Ruhezustand frei, Playlist offen erkannt
+            assert captured_hooks["busy"]() is None
+            assert captured_hooks["playlist"]() is True
+            # 2) Bei aktiver Analyse/Suche blockiert mit klarem Grund
+            window.run_state = RunState.PLAYLIST
+            reason = captured_hooks["busy"]()
+            assert reason and "Playlist" in reason
+            window.run_state = RunState.IDLE
+            # 3) Nach abgeschlossener Neuanalyse wird Ordnervorschau aktualisiert
+            #    und das Hauptfenster meldet das Ergebnis in der Statusleiste;
+            #    die geoeffnete Playlist bleibt aber unveraendert.
+            self.reanalysis_completed.emit((
+                SimpleNamespace(status="replaced", before={"bpm": 128.0}, path=str(folder / "bleibt.mp3")),
+                SimpleNamespace(status="kept", before={"bpm": 128.0}, path=str(folder / "other.mp3")),
+            ))
+            return 0
+
+    monkeypatch.setattr(collection_panel, "CollectionDialog", Dialog)
+    window._open_collection_dialog()
+
+    assert read_calls == [(str(folder), str(folder), False)]
+    assert window.playlist == [existing_track]
+    status_text = window.status_bar.status_label.text()
+    assert "1 neu gespeichert" in status_text
+    assert "1 alte Analyse behalten" in status_text
+    assert "Playlist generieren" in status_text
+
+
+def test_browser_hearing_server_blocks_reanalysis(window):
+    """Punkt 10: Laufender Browser-Hoertest blockiert Abgleich und Neuanalyse mit klarem Grund."""
+    assert window._collection_reanalysis_busy_reason() is None
+    window._hearing_server_started = True
+    try:
+        reason = window._collection_reanalysis_busy_reason()
+        assert reason is not None
+        assert "Hörtest" in reason
+    finally:
+        window._hearing_server_started = False
+
+
+def test_main_status_bar_neutral_when_before_is_none(window):
+    """Nachtrag Punkt 3: Hauptfenster meldet bei before=None 'nicht gespeichert' statt 'alte Analyse behalten'."""
+    window._refresh_folder_preview_after_reanalysis((
+        SimpleNamespace(status="replaced", before={"bpm": 128.0}, path="a.mp3"),
+        SimpleNamespace(status="kept", before=None, path="b.mp3"),
+    ))
+    status_text = window.status_bar.status_label.text()
+    assert "1 neu gespeichert" in status_text
+    assert "1 nicht gespeichert" in status_text
+    assert "alte Analyse behalten" not in status_text

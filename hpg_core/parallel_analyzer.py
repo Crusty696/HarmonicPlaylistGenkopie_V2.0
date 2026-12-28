@@ -13,6 +13,7 @@ import tempfile
 import shutil
 import uuid
 from collections import deque
+from functools import partial
 from pathlib import Path
 from .ai_models import cue_service
 from contextlib import ExitStack
@@ -46,7 +47,7 @@ def _remove_owned_cache(root: Path, identity) -> None:
         _cleanup_warning("Cache-Cleanup fehlgeschlagen (%s): %s", root, error)
 
 
-def _create_executor(max_workers: int, cue_owner=None) -> ProcessPoolExecutor:
+def _create_executor(max_workers: int, cue_owner=None, *, use_rekordbox=True) -> ProcessPoolExecutor:
     # Nur der Parent besitzt diese frische, exakte Pool-Wurzel, nicht fremde Caches.
     root = Path(tempfile.mkdtemp(prefix="hpg-jit-pool-")).resolve()
     stat = root.lstat()
@@ -54,7 +55,7 @@ def _create_executor(max_workers: int, cue_owner=None) -> ProcessPoolExecutor:
     cue_client = cue_owner.register_generation() if cue_owner else None
     try:
         executor = ProcessPoolExecutor(
-            max_workers=max_workers, initializer=_worker_init, initargs=(str(root), cue_client)
+            max_workers=max_workers, initializer=_worker_init, initargs=(str(root), cue_client, use_rekordbox)
         )
     except BaseException:
         # Der Executor-Konstruktor startet noch keine Worker; Submit tut dies erst.
@@ -220,7 +221,7 @@ def _lower_own_priority() -> None:
         kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x4000)  # BELOW_NORMAL
 
 
-def _worker_init(cache_root: str, cue_client=None) -> None:
+def _worker_init(cache_root: str, cue_client=None, use_rekordbox=True) -> None:
     """AUDIT-FIX P-01 (2026-07-24): Prozess-Initializer — waermt die
     Rekordbox-Importer-Singleton (kompletter master.db-Scan) EINMAL pro
     Worker-Prozess statt bei jedem ersten analyze_track-Aufruf. Zusammen mit
@@ -234,6 +235,8 @@ def _worker_init(cache_root: str, cue_client=None) -> None:
     os.environ["NUMBA_CACHE_DIR"] = cache
     from numba import config as numba_config
     numba_config.reload_config()
+    if not use_rekordbox:
+        return
     try:
         from .rekordbox_importer import get_rekordbox_importer
         get_rekordbox_importer()
@@ -243,7 +246,7 @@ def _worker_init(cache_root: str, cue_client=None) -> None:
 
 
 def _analyze_track_wrapper(file_path: str, deadline: float | None = None,
-                          cache_policy: str = "reuse") -> Track | None:
+                          cache_policy: str = "reuse", *, use_rekordbox=True) -> Track | None:
     """
     Wrapper function for analyze_track() that can be pickled for multiprocessing.
 
@@ -258,6 +261,8 @@ def _analyze_track_wrapper(file_path: str, deadline: float | None = None,
     try:
         from .analysis import analyze_track
         with cue_service.request_deadline(deadline):
+            if not use_rekordbox:
+                return analyze_track(file_path, cache_policy=cache_policy, use_rekordbox=False)
             return analyze_track(file_path, cache_policy=cache_policy)
     except Exception as e:
         logger.error(f"Worker fehlgeschlagen fuer {os.path.basename(file_path)}: {e}")
@@ -297,6 +302,8 @@ class ParallelAnalyzer:
         cancel_callback: Optional[Callable[[], bool]] = None,
         *,
         cache_policy: str = "reuse",
+        result_callback: Optional[Callable[[str, Track | None, str], None]] = None,
+        use_rekordbox: bool = True,
     ) -> List[Track]:
         """
         Analyze multiple audio files in parallel, with robust recovery from C-level worker crashes.
@@ -315,6 +322,11 @@ class ParallelAnalyzer:
         if cancel_callback and cancel_callback():
             raise InterruptedError("Analysis cancelled by user")
 
+        create_pool = _create_executor
+        analyze = _analyze_track_wrapper
+        if not use_rekordbox:
+            create_pool = partial(create_pool, use_rekordbox=False)
+            analyze = partial(analyze, use_rekordbox=False)
         total_files = len(file_paths)
         analyzed_tracks = [None] * total_files  # Pre-allocate result list
         finished_count = 0
@@ -388,7 +400,7 @@ class ParallelAnalyzer:
                     # AUDIT-FIX P-01: initializer waermt die Rekordbox-Singleton
                     # einmal pro Worker-Prozess statt bei jedem ersten Task.
                     if executor is None:
-                        executor = _create_executor(worker_count, cue_owner)
+                        executor = create_pool(worker_count, cue_owner)
                         fresh_in_pool = 0
 
                     def terminate_executor() -> None:
@@ -434,7 +446,7 @@ class ParallelAnalyzer:
                                     submitted = time.monotonic()
                                     deadline = submitted + task_timeout
                                     future = executor.submit(
-                                        _analyze_track_wrapper, batch_paths[next_batch_offset],
+                                        analyze, batch_paths[next_batch_offset],
                                         deadline, cache_policy,
                                     )
                                     future_to_idx[future] = idx
@@ -471,6 +483,8 @@ class ParallelAnalyzer:
                                         idx = future_to_idx[future]
                                         batch_results[idx] = None
                                         finished_count += 1
+                                        if result_callback:
+                                            result_callback(file_paths[idx], None, "[TIMEOUT]")
                                         if progress_callback:
                                             progress_callback(
                                                 finished_count,
@@ -533,6 +547,8 @@ class ParallelAnalyzer:
                                         batch_results[idx] = None
                                         finished_count += 1
 
+                                    if result_callback and status_msg:
+                                        result_callback(file_path, batch_results[idx], status_msg)
                                     if not pool_broken and progress_callback and status_msg:
                                         # H7-Fix: Cancel (InterruptedError) aus dem Callback darf
                                         # nicht als Pool-Crash interpretiert werden
@@ -569,6 +585,9 @@ class ParallelAnalyzer:
                             batch_results.update(dict.fromkeys(skipped))
                             finished_count += len(skipped)
                             terminate_executor()
+                            if result_callback:
+                                for idx in skipped:
+                                    result_callback(file_paths[idx], None, "[TIMEOUT]")
 
                         if pool_broken:
                             # Abort execution of pending tasks in this broken pool
@@ -640,10 +659,10 @@ class ParallelAnalyzer:
                             status_msg = ""
                             try:
                                 if recovery_executor is None:
-                                    recovery_executor = _create_executor(1, cue_owner)
+                                    recovery_executor = create_pool(1, cue_owner)
                                 deadline = time.monotonic() + config.analysis_timeout_seconds(1)
                                 future = recovery_executor.submit(
-                                    _analyze_track_wrapper, file_path, deadline, cache_policy
+                                    analyze, file_path, deadline, cache_policy
                                 )
                                 while True:
                                     if cancel_callback and cancel_callback():
@@ -700,6 +719,8 @@ class ParallelAnalyzer:
 
                             batch_results[idx] = track
                             finished_count += 1
+                            if result_callback:
+                                result_callback(file_path, track, status_msg)
                             if progress_callback and status_msg:
                                 progress_callback(finished_count, total_files, status_msg)
                     except BaseException:

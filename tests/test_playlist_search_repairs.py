@@ -139,6 +139,21 @@ def test_zero_length_empty_pool_preserves_bpm_counts_without_rendering(monkeypat
     assert result.graph_stats.invalid_bpm_excluded == len(tracks)
 
 
+def test_render_pool_lowers_child_priority_only(monkeypatch):
+    from unittest.mock import Mock
+    from hpg_core import parallel_analyzer
+
+    lower = Mock()
+    monkeypatch.setattr(parallel_analyzer, "_lower_own_priority", lower)
+    pool = Mock(return_value=Mock(_processes={}))
+    monkeypatch.setattr(verified, "ProcessPoolExecutor", pool)
+    with verified._render_session(False, None):
+        pool.assert_not_called()
+    with verified._render_session(True, None, workers=8):
+        pool.assert_called_once_with(max_workers=4, initializer=lower)
+    lower.assert_not_called()
+
+
 @pytest.mark.parametrize("workers", [1, 4])
 def test_render_session_overlaps_only_requested_lookahead(monkeypatch, tmp_path, workers):
     from concurrent.futures import ThreadPoolExecutor
@@ -146,6 +161,8 @@ def test_render_session_overlaps_only_requested_lookahead(monkeypatch, tmp_path,
     from hpg_core import app_workers
     from hpg_core.transition_spec import TransitionClipSpec
 
+    # Der Thread-Ersatz darf die Priorität des Testprozesses nicht ändern.
+    monkeypatch.setattr("hpg_core.parallel_analyzer._lower_own_priority", lambda: None)
     monkeypatch.setattr(verified, "ProcessPoolExecutor", ThreadPoolExecutor)
     files = [tmp_path / f"{i}.wav" for i in range(5)]
     for file in files:
@@ -194,7 +211,7 @@ def test_render_session_releases_every_slot_on_error(monkeypatch, tmp_path, erro
     events, clock = [], [0.]
 
     class Pool:
-        def __init__(self, max_workers):
+        def __init__(self, max_workers, *, initializer):
             assert max_workers == 4
         def submit(self, worker, args):
             events.append("submit")
@@ -261,7 +278,7 @@ def test_overdue_prefetch_only_times_out_when_requested(monkeypatch, tmp_path, s
     delayed = Future()
 
     class Pool:
-        def __init__(self, max_workers):
+        def __init__(self, max_workers, *, initializer):
             assert max_workers == 2
 
         def submit(self, worker, args):
@@ -304,7 +321,7 @@ def test_prefetch_validates_both_sources_and_limits_the_horizon(monkeypatch, tmp
     started = []
 
     class Pool:
-        def __init__(self, max_workers):
+        def __init__(self, max_workers, *, initializer):
             assert max_workers == 2
         def submit(self, worker, args):
             spec, destination, _ = args

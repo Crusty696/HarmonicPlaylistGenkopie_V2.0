@@ -12,13 +12,17 @@ def finalize_track(track, *, cache_policy, cache_key, analysis_degraded,
     """
     track.analysis_origin = "fresh"
     attach_features(track)
+    cacheable = (
+        not analysis_degraded
+        and not transient_failure(track.neural_analysis)
+        and track.native_phrase_analysis.get("status") != "unavailable"
+        and not anchor_transient
+    )
+    if cache_policy == "fresh":
+        # Nur Laufzeitbelege für die gezielte Übernahme im Elternprozess.
+        track._analysis_cacheable = cacheable
+        track._analysis_cache_key = cache_key
     if cache_policy == "reuse":
-        cacheable = (
-            not analysis_degraded
-            and not transient_failure(track.neural_analysis)
-            and track.native_phrase_analysis.get("status") != "unavailable"
-            and not anchor_transient
-        )
         if cacheable:
             if not persist(cache_key, track):
                 return None

@@ -690,12 +690,38 @@ def audio_content_identity(file_path: str) -> str | None:
         return None
 
 
+def saved_measurements_match(signature, metadata):
+    """Die gespeicherte Tempoquelle bestimmt, ob externe BPM und Tonart zählen."""
+    from .mix_analyser_metadata import metadata_signature
+
+    source = signature.partition("|neural:")[0].partition("|mixnames:")[0]
+    digest = source.partition("|")[0]
+    # Ein verworfenes RB-Raster ändert den Modus, aber nicht die damals
+    # benutzte Tempoquelle. Nur eine gespeicherte mixdb-Bindung zählt.
+    if digest and "|mixdb:" not in source:
+        return True
+    return source == digest + metadata_signature(metadata)
+
+
+def update_display_names(track, record, metadata, values=None):
+    """Namen nur am zurückgegebenen Titel ändern, nie die gespeicherte Herkunft."""
+    from .track_metadata import collection_metadata_snapshot, extract_metadata
+
+    artist, title = getattr(record, "artist", None), getattr(record, "title", None)
+    if not (artist and title) and values is None and (
+            "|mixnames:" in track.rekordbox_signature or metadata.get("artist") or metadata.get("title")):
+        with collection_metadata_snapshot(track.filePath, metadata):
+            values = extract_metadata(track.filePath)
+    track.artist = artist or (values[0] if values else track.artist)
+    track.title = title or (values[1] if values else track.title)
+
+
 def cached_folder_tracks(folder: str, *, folder_only: bool = False) -> list | None:
     """Genre und BPM der analysierten, noch vorhandenen Titel eines Ordners.
 
     Nur lesend. Je Datei zaehlt nur eine Zeile, die zu Dateistand, Modellen und
     externen Metadaten passt. Zeilen mit unbrauchbaren Anzeigefeldern zaehlen
-    nicht. Aenderungen in Rekordbox selbst prueft erst die Analyse.
+    nicht. Grundlage sind die bei der Analyse verwendeten Quellen.
     None bedeutet Lesefehler, eine leere Liste bedeutet keine Treffer.
     """
     prefix = os.path.join(os.path.normcase(os.path.abspath(folder)), "")
@@ -727,11 +753,20 @@ def cached_folder_tracks(folder: str, *, folder_only: bool = False) -> list | No
                 " json_extract(data, '$.phrase_grid[0]'),"
                 " json_extract(data, '$.measurement_diagnostics.anchor'),"
                 " json_extract(data, '$.measurement_diagnostics.bar_position'),"
-                " json_extract(data, '$.native_beat_analysis')"
+                " json_extract(data, '$.native_beat_analysis'), json_extract(data, '$.artist'), filepath"
                 " FROM cache WHERE CASE WHEN version = ? THEN json_valid(data) ELSE 0 END"
                 " ORDER BY rowid",
                 (CACHE_VERSION,),
             ).fetchall()
+            # Die bestätigte Zeile wird zuletzt eingetragen, vor ihr gilt rowid.
+            seen, confirmed = set(), set()
+            for key, *_ in rows:
+                scope = _rb_scope(key)
+                if scope and scope in seen:
+                    confirmed.add(_confirmed_key(conn, scope))
+                seen.add(scope)
+            if confirmed:
+                rows.sort(key=lambda row: row[0] in confirmed)
         finally:
             conn.close()
     except (sqlite3.Error, OSError) as error:
@@ -754,7 +789,7 @@ def cached_folder_tracks(folder: str, *, folder_only: bool = False) -> list | No
         title, file_name, bg_source, bg_status,
         first_downbeat, downbeat_conf, bg_windows, bg_max_err,
         first_phrase, phrase_conf, bar_pos_status,
-        phrases_len, first_phrase_grid, anchor_raw, bar_pos_raw, native_beat_raw,
+        phrases_len, first_phrase_grid, anchor_raw, bar_pos_raw, native_beat_raw, artist, stored_path,
     ) in rows:
         if not (isinstance(path, str) and isinstance(detected, str) and isinstance(tag, str)
                 and isinstance(bpm, (int, float)) and math.isfinite(bpm) and bpm >= 0):
@@ -767,6 +802,8 @@ def cached_folder_tracks(folder: str, *, folder_only: bool = False) -> list | No
         if not os.path.isfile(path):
             continue
         if isinstance(signature, str) and "|neural:" in signature:
+            if mode not in VALID_ANALYSIS_MODES or stored_path != path:
+                continue
             if not producer_checked:
                 producer_checked = True
                 try:
@@ -781,23 +818,12 @@ def cached_folder_tracks(folder: str, *, folder_only: bool = False) -> list | No
             keys_seen[memo_key] = generate_cache_key(path, signature or "")
         current = key == keys_seen[memo_key]
         if current:
-            # Der Dateistand allein belegt die externen Werte nicht. Mit
-            # Rekordbox-Tempo nutzt die Analyse davon hoechstens die Namen.
-            source_signature = (signature or "").partition("|neural:")[0]
-            rekordbox_hash = source_signature.partition("|")[0]
-            if (not rekordbox_hash or mode != "rekordbox_fast_tail"
-                    or "|mixnames:" in source_signature):
-                external_key = (identity, bool(rekordbox_hash))
-                if external_key not in metadata_seen:
-                    from .mix_analyser_metadata import read_collection_metadata
-                    from .rekordbox_importer import get_rekordbox_importer
-                    from .track_metadata import external_provenance
-                    external = read_collection_metadata(path)
-                    record = (get_rekordbox_importer().get_track_data(path)
-                              if external and rekordbox_hash else None)
-                    metadata_seen[external_key] = external_provenance(path, external, record)[1]
-                if rekordbox_hash + metadata_seen[external_key] != source_signature:
-                    continue
+            if identity not in metadata_seen:
+                from .mix_analyser_metadata import read_collection_metadata
+                metadata_seen[identity] = read_collection_metadata(path)
+            external = metadata_seen[identity]
+            if not saved_measurements_match(signature or "", external):
+                continue
             diag = {}
             if isinstance(anchor_raw, str):
                 try:
@@ -821,8 +847,13 @@ def cached_folder_tracks(folder: str, *, folder_only: bool = False) -> list | No
                         native_beat = parsed_nb
                 except ValueError:
                     pass
+            from .ai_models.native_track_beats import needs_refiner_repair
+            if needs_refiner_repair(native_beat):
+                continue
             tracks[identity] = Track(
                 filePath=path,
+                artist=artist if isinstance(artist, str) else "",
+                rekordbox_signature=signature or "",
                 fileName=file_name if isinstance(file_name, str) and file_name else os.path.basename(path),
                 title=title if isinstance(title, str) and title else os.path.basename(path),
                 detected_genre=detected,
@@ -842,6 +873,9 @@ def cached_folder_tracks(folder: str, *, folder_only: bool = False) -> list | No
                 measurement_diagnostics=diag,
                 native_beat_analysis=native_beat,
             )
+    for identity, track in tracks.items():
+        if "|neural:" in track.rekordbox_signature:
+            update_display_names(track, None, metadata_seen[identity])
     return list(tracks.values())
 
 
@@ -978,7 +1012,7 @@ _read_only_hits = {}
 
 def _rb_scope(key):
     stem, _, signature = key.rpartition("-source-")
-    if not stem or not signature or signature.startswith("|") or "|neural:" not in signature:
+    if not stem or not signature or "|neural:" not in signature:
         return None
     return stem, signature.rpartition("|neural:")[2]
 
@@ -1019,6 +1053,12 @@ def _confirmed_key(conn, scope):
     return observed[2]
 
 
+def _write_confirmation(conn, scope, key, newest):
+    conn.execute("CREATE TABLE IF NOT EXISTS rb_confirmed (stem TEXT, producer TEXT, "
+                 "cache_key TEXT, newest INTEGER, PRIMARY KEY (stem, producer))")
+    conn.execute("INSERT OR REPLACE INTO rb_confirmed VALUES (?, ?, ?, ?)", (*scope, key, newest))
+
+
 def confirm_rekordbox_hit(key, *, observed=None, connection=None):
     """Nur bestaetigte Online-Treffer, gebunden an den Stand beim Lesen."""
     scope = _rb_scope(key)
@@ -1035,9 +1075,7 @@ def confirm_rekordbox_hit(key, *, observed=None, connection=None):
         with file_lock(LOCK_FILE, timeout=CACHE_LOCK_TIMEOUT), closing(_connect_cache()) as conn:
             if _rb_observation(conn, scope) != observed:
                 return  # Ein neuerer Schreib- oder Lesevorgang hat Vorrang.
-            conn.execute("CREATE TABLE IF NOT EXISTS rb_confirmed (stem TEXT, producer TEXT, "
-                         "cache_key TEXT, newest INTEGER, PRIMARY KEY (stem, producer))")
-            conn.execute("INSERT OR REPLACE INTO rb_confirmed VALUES (?, ?, ?, ?)", (*scope, key, observed[0]))
+            _write_confirmation(conn, scope, key, observed[0])
             conn.commit()
     except (sqlite3.Error, OSError) as error:
         logger.warning("Rekordbox-Lesestand konnte nicht gemerkt werden: %s", error)
@@ -1047,8 +1085,7 @@ def saved_tracks_of_file(file_path: str, producer: str) -> list[tuple[Track, boo
     """Gespeicherte Analysen dieser Datei, neueste zuerst: (Titel, Dateistand unveraendert).
 
     Pfad und Analyseversion muessen gleich sein; neue Tags duerfen die Datei
-    laenger oder kuerzer machen. Ob Ton und Rekordbox-Werte noch passen,
-    prueft der Aufrufer.
+    laenger oder kuerzer machen. Ton und externe Metadaten prüft der Aufrufer.
     """
     found = []
     try:
@@ -1065,8 +1102,8 @@ def saved_tracks_of_file(file_path: str, producer: str) -> list[tuple[Track, boo
                 return []
             scope = (current.removesuffix("-source-"), producer)
             confirmed = _confirmed_key(conn, scope)
-            for key, data_json in conn.execute(
-                    "SELECT key, data FROM cache WHERE key >= ? AND key < ? AND version = ?"
+            for key, stored_path, data_json in conn.execute(
+                    "SELECT key, filepath, data FROM cache WHERE key >= ? AND key < ? AND version = ?"
                     " ORDER BY rowid DESC",
                     (prefix, prefix + chr(0x10FFFF), CACHE_VERSION)):
                 if not key.endswith(suffix):
@@ -1076,7 +1113,7 @@ def saved_tracks_of_file(file_path: str, producer: str) -> list[tuple[Track, boo
                 except (ValueError, TypeError, KeyError, OverflowError) as error:
                     logger.warning("Fruehere Analyse nicht lesbar: %s", error)
                     continue
-                if (cache_path_identity(track.filePath) == identity
+                if (track.filePath == stored_path and cache_path_identity(track.filePath) == identity
                         and key.endswith(f"-source-{track.rekordbox_signature}")):
                     entry = (track, key.startswith(current))
                     if key == confirmed:
@@ -1232,7 +1269,54 @@ def _normalize_cache_snapshot(data: dict) -> dict:
     return data
 
 
-def cache_track(cache_key: str, track: Track) -> bool:
+def _archive_previous_analysis(conn, key, path):
+    """Alle Varianten der gewählten Datei sichern. KI-Daten nur vom selben Dateistand."""
+    from .ai_models.native_track_beats import needs_refiner_repair
+    from .mix_analyser_metadata import read_collection_metadata
+
+    scope = _rb_scope(key)
+    confirmed = _confirmed_key(conn, scope)
+    identity = cache_path_identity(path)
+    prefix = identity + "-"
+    rows = conn.execute(
+        "SELECT key, filepath, data FROM cache WHERE key >= ? AND key < ? AND version = ? "
+        "ORDER BY rowid DESC", (prefix, prefix + chr(0x10FFFF), CACHE_VERSION)).fetchall()
+    rows.sort(key=lambda row: row[0] != confirmed)
+    metadata = read_collection_metadata(path)
+    ai = None
+    for previous, stored_path, payload in rows:
+        if not isinstance(stored_path, str) or cache_path_identity(stored_path) != identity:
+            continue
+        if ai is None and _rb_scope(previous) == scope:
+            try:
+                old = dict_to_track(json.loads(payload))
+                if (old.filePath == stored_path and previous.endswith("-source-" + old.rekordbox_signature)
+                        and not needs_refiner_repair(old.native_beat_analysis)
+                        and saved_measurements_match(old.rekordbox_signature, metadata)):
+                    ai = old.ai_metadata
+            except (ValueError, TypeError, KeyError, OverflowError):
+                pass  # Ungültige Altzeilen nur archivieren.
+        _archive_stale_rows(conn, "key = ?", (previous,), "explicit_reanalysis",
+                            replacing=previous == key)
+    return ai or {}
+
+
+def _verify_replacement(conn, key, path, data_json):
+    scope = _rb_scope(key)
+    newest = conn.execute("SELECT rowid FROM cache WHERE key=?", (key,)).fetchone()[0]
+    _write_confirmation(conn, scope, key, newest)
+    row = conn.execute(
+        "SELECT c.filepath, c.version, c.data FROM rb_confirmed r JOIN cache c "
+        "ON c.key=r.cache_key AND c.rowid=r.newest "
+        "WHERE r.stem=? AND r.producer=? AND r.cache_key=?", (*scope, key)).fetchone()
+    if row != (path, CACHE_VERSION, data_json):
+        raise CacheValidationError("Neue Analyse nicht vollständig zurückgelesen")
+    restored = dict_to_track(json.loads(row[2]))
+    if restored.filePath != path or generate_cache_key(path, restored.rekordbox_signature) != key:
+        raise CacheValidationError("Datei beim Speichern geändert")
+
+
+def cache_track(cache_key: str, track: Track, *, replace_cancel=None) -> bool:
     """Speichert einen Track und meldet, ob die Zeile persistiert wurde."""
     if not cache_key or not track:
         return False
@@ -1248,19 +1332,31 @@ def cache_track(cache_key: str, track: Track) -> bool:
             conn = _connect_cache()
             conn.execute("PRAGMA journal_mode=WAL;")
             _ensure_cache_schema(conn)
+            if replace_cancel is not None:
+                conn.execute("BEGIN IMMEDIATE")
             marker = conn.execute(
                 "SELECT filepath, version, data FROM cache "
                 "WHERE key = 'version' LIMIT 1"
             ).fetchone()
-            if not _cache_marker_is_current(marker):
-                _reset_cache_rows(conn)
+            if replace_cancel is not None:
+                if replace_cancel.is_set():
+                    return False
+                if not _cache_marker_is_current(marker):
+                    if conn.execute("SELECT 1 FROM cache LIMIT 1").fetchone():
+                        return False
+                    _reset_cache_rows(conn)
+                # Keine Quarantäne mit eigenem COMMIT während des Austauschs.
+                filtered["ai_metadata"] = _archive_previous_analysis(conn, cache_key, filtered["filePath"])
+                filtered = validate_track_dict(filtered)
+                current = None
             else:
-                _archive_stale_rows(
-                    conn, "key <> 'version' AND (version IS NULL OR version <> ?)",
-                    (CACHE_VERSION,), "obsolete_cache_version")
-            current = _load_current_cache_row(
-                conn, cache_key, filtered["filePath"]
-            )
+                if not _cache_marker_is_current(marker):
+                    _reset_cache_rows(conn)
+                else:
+                    _archive_stale_rows(
+                        conn, "key <> 'version' AND (version IS NULL OR version <> ?)",
+                        (CACHE_VERSION,), "obsolete_cache_version")
+                current = _load_current_cache_row(conn, cache_key, filtered["filePath"])
             if current is not None:
                 _old_json, current_data = current
                 # Auto- und Leer-Cues koennen sich bei identischem Schluessel
@@ -1298,7 +1394,11 @@ def cache_track(cache_key: str, track: Track) -> bool:
                 "INSERT OR REPLACE INTO cache (key, filepath, version, data) VALUES (?, ?, ?, ?)",
                 (cache_key, filtered["filePath"], CACHE_VERSION, data_json)
             )
-            if ("|mixdb:" in signature or "|mixnames:" in signature) and cache_key.endswith("-source-" + signature):
+            if replace_cancel is not None:
+                _verify_replacement(conn, cache_key, source_path, data_json)
+                if replace_cancel.is_set():
+                    return False
+            elif ("|mixdb:" in signature or "|mixnames:" in signature) and cache_key.endswith("-source-" + signature):
                 # Alte Zeilen ohne diese Bindung archivieren. Sonst kaemen sie
                 # nach dem Loeschen der externen Werte veraltet zurueck.
                 import re
@@ -1318,7 +1418,10 @@ def cache_track(cache_key: str, track: Track) -> bool:
         if conn is not None:
             conn.close()
             conn = None
-        _handle_database_error("Schreiben", e)
+        if replace_cancel is None:
+            _handle_database_error("Schreiben", e)
+        else:
+            logger.warning("Neuanalyse nicht gespeichert: %s", e)
     except Exception as e:
         logger.warning(f"SQLite cache write failed: {e}")
     finally:

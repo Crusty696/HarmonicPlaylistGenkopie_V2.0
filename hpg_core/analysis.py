@@ -1,9 +1,8 @@
 from __future__ import annotations  # Python 3.9 compatibility for | type hints
 
-import json
 import logging
 import math
-from .mix_analyser_metadata import collection_key, metadata_signature, read_collection_metadata
+from .mix_analyser_metadata import collection_key, read_collection_metadata
 import os
 import time
 from functools import lru_cache
@@ -26,7 +25,8 @@ from .track_metadata import (
 from .caching import (
     VALID_ANALYSIS_MODES,
     cache_track,
-    confirm_rekordbox_hit,
+    saved_measurements_match,
+    update_display_names,
     generate_cache_key,
     get_cached_track,
     saved_tracks_of_file,
@@ -3517,13 +3517,6 @@ def _compatible_rb_keys(importer, file_path, record, signature, *, allow_rating,
             logger.warning("Kein Beleg fuer alte Rekordbox-Signatur: %s", error)
 
 
-def _measurement_signature(signature):
-    # Externe Namen werden nach dem Vergleich aktualisiert. Tempo, Tonart
-    # (mixdb) und Modellversion duerfen sich dabei nicht aendern.
-    import re
-    return re.sub(r"\|mixnames:[0-9a-f]{64}(?=\||$)", "", signature).partition("|")[::2]
-
-
 def _tempo_inputs_match(track, file_path, genre, external_metadata):
     # Das Endtempo allein belegt weder den ursprünglichen Tag noch das
     # Dateigenre, das bei der Faktorkorrektur verwendet wurde.
@@ -3531,69 +3524,38 @@ def _tempo_inputs_match(track, file_path, genre, external_metadata):
     return getattr(track, "_audio_tempo_inputs", None) == {"bpm": tag, "genre": genre}
 
 
-def _last_rekordbox_analysis(file_path, producer, *, may_decode, external_metadata):
-    """Zuletzt mit Rekordbox gerechnete Analyse, solange Rekordbox nicht lesbar ist."""
+def _reuse_saved_analysis(file_path, producer, external_metadata, *, read_only):
+    """Bestätigte, sonst neueste gültige Analyse. Die RB-Signatur belegt ihre Herkunft."""
     from .ai_models.native_track_beats import needs_refiner_repair
+
     current_pcm = lru_cache(maxsize=1)(pcm_identity)
     for track, same_file in saved_tracks_of_file(file_path, producer):
-        if (track.rekordbox_signature[:1] in ("", "|")
-                or track.analysis_mode not in VALID_ANALYSIS_MODES
+        if (not same_file and read_only or track.analysis_mode not in VALID_ANALYSIS_MODES
                 or needs_refiner_repair(track.native_beat_analysis)):
             continue
-        if track.analysis_mode == "librosa_full_or_tail":
-            # Externe Tempo-/Tonartwerte können sich auch bei unveränderter
-            # Audiodatei ändern. Eine RB-Sperre hebt diese Bindung nicht auf.
-            bound = metadata_signature(external_metadata) + "|neural:" + producer
-            if _measurement_signature(track.rekordbox_signature)[1] != bound[1:]:
-                continue
-            if not same_file and may_decode:
-                genre = extract_metadata(file_path)[2]
-                if not _tempo_inputs_match(track, file_path, genre, external_metadata):
-                    continue
-        if same_file or (may_decode and _same_audio_as_analyzed(track, file_path, current_pcm)):
-            track.analysis_origin = "cache"
-            return track
-    return None
-
-
-def _reuse_saved_analysis(cache_key, file_path, rekordbox_signature, producer, importer,
-                          rekordbox_data, metadata_values, external_metadata):
-    """Fruehere Analyse uebernehmen, wenn sich an Ton und Rekordbox-Werten nichts geaendert hat."""
-    current, suffix = _measurement_signature(rekordbox_signature)
-    compatible = None
-    current_pcm = lru_cache(maxsize=1)(pcm_identity)
-    saved = saved_tracks_of_file(file_path, producer)
-    for track, same_file in saved:
-        if not _current_mix_inputs_match(track, rekordbox_data, importer, file_path):
+        signature = track.rekordbox_signature
+        if not saved_measurements_match(signature, external_metadata):
             continue
-        if track.rekordbox_signature != rekordbox_signature:
-            old, previous_suffix = _measurement_signature(track.rekordbox_signature)
-            if not old or not current or suffix != previous_suffix:
-                continue
-            if old != current:
-                if compatible is None:
-                    displays = (getattr(item, "_rb_display", None) for item, _ in saved)
-                    compatible = set(_compatible_rb_keys(
-                        importer, file_path, rekordbox_data, rekordbox_signature,
-                        allow_rating=True, previous=displays))
-                if old not in compatible:
-                    continue
-        artist, title, genre = metadata_values or extract_metadata(file_path)
-        if (not same_file and not getattr(rekordbox_data, "bpm", None)
+        if same_file:
+            return track
+        # Nur reuse darf nach einer Dateiänderung die PCM-Identität prüfen.
+        # Ein alter RB-Eintrag belegt für sich allein keine Herkunft des Genres.
+        artist, title, genre = extract_metadata(file_path)
+        has_rb = bool(signature.partition("|")[0])
+        if (track.analysis_mode == "librosa_full_or_tail"
+                and (not has_rb or getattr(track, "_audio_tempo_inputs", None) is not None)
                 and not _tempo_inputs_match(track, file_path, genre, external_metadata)):
             continue
-        if (getattr(rekordbox_data, "genre", None) or genre) != track.genre:
-            continue  # Das Genre fliesst in die Analyse ein.
-        if not (same_file or _same_audio_as_analyzed(track, file_path, current_pcm)):
+        if not has_rb and genre != track.genre:
             continue
-        track.artist = getattr(rekordbox_data, "artist", None) or artist
-        track.title = getattr(rekordbox_data, "title", None) or title
-        track.rekordbox_signature = rekordbox_signature
-        _bind_rb_display(track, rekordbox_data)
-        if not cache_track(cache_key, track):
-            return None
-        logger.info("Fruehere Analyse uebernommen, Ton unveraendert: %s", os.path.basename(file_path))
-        return track
+        if not _same_audio_as_analyzed(track, file_path, current_pcm):
+            continue
+        display = getattr(track, "_rb_display", {})
+        track.artist = display.get("artist") or artist
+        track.title = display.get("title") or title
+        if cache_track(generate_cache_key(file_path, signature), track):
+            return track
+        return None
     return None
 
 
@@ -3629,7 +3591,8 @@ def _finalize_analyzed_track(track, *, cache_key, cache_policy,
 
 @cue_service.track_session
 def analyze_track(file_path: str, *, cache_policy: str = "reuse",
-                  native_snapshot=None, refresh_cached_features: bool = False) -> Track | None:
+                  native_snapshot=None, refresh_cached_features: bool = False,
+                  use_rekordbox: bool = True) -> Track | None:
     """Reuse saved analysis without inference; optional feature retries require opt-in.
 
     ``fresh`` bypasses both track-cache reads and writes.
@@ -3679,8 +3642,9 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
     rekordbox_data = None
     rekordbox_signature = ""
     try:
-        rekordbox_importer = get_rekordbox_importer()
-        rekordbox_data = rekordbox_importer.get_track_data(file_path)
+        if use_rekordbox:
+            rekordbox_importer = get_rekordbox_importer()
+            rekordbox_data = rekordbox_importer.get_track_data(file_path)
     except Exception as error:
         logger.warning(
             "Rekordbox-Daten nicht lesbar; Audiofallback fuer %s: %s",
@@ -3729,90 +3693,23 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
         logger.error("Cache-Key konnte nicht sicher erzeugt werden: %s", file_path)
         return None
 
-    if cache_policy != "fresh" and _rekordbox_unreadable(rekordbox_importer):
-        # Ein offenes Rekordbox sperrt seine Datenbank. Der zuletzt gelesene
-        # Stand gilt weiter, sonst wuerde die Sammlung neu analysiert.
-        saved = _last_rekordbox_analysis(
-            file_path, neural_identity, may_decode=cache_policy == "reuse",
-            external_metadata=external_metadata)
-        if saved is not None:
-            logger.info("Rekordbox nicht lesbar, gespeicherte Analyse verwendet: %s",
-                        os.path.basename(file_path))
-            return saved
-
-    if cache_policy == "only":
-        # Der normale Reader kann korrupte Zeilen quarantinisieren. Dieser
-        # Modus oeffnet SQLite ausschliesslich lesend und decodiert kein Audio.
-        import sqlite3
-        from pathlib import Path
-        from . import caching
-        from .ai_models.native_track_beats import needs_refiner_repair
-        try:
-            connection = sqlite3.connect(
-                Path(caching.CACHE_FILE).resolve().as_uri() + "?mode=ro", uri=True)
-            try:
-                marker = connection.execute(
-                    "SELECT filepath, version, data FROM cache WHERE key = 'version'").fetchone()
-                if not caching._cache_marker_is_current(marker):
-                    return None
-                row = connection.execute(
-                    "SELECT filepath, data FROM cache WHERE key = ? AND version = ?",
-                    (cache_key, caching.CACHE_VERSION),
-                ).fetchone()
-                if row is None:
-                    for digest in _compatible_rb_keys(rekordbox_importer, file_path, rekordbox_data,
-                                                      rekordbox_signature, allow_rating=False):
-                        old_key = generate_cache_key(file_path, digest + rekordbox_signature[64:])
-                        if old_key == cache_key:
-                            continue
-                        row = connection.execute(
-                            "SELECT filepath, data FROM cache WHERE key = ? AND version = ?",
-                            (old_key, caching.CACHE_VERSION)).fetchone()
-                        if row is not None:
-                            cache_key = old_key
-                            break
-                if row is None:
-                    return None
-                stored_path, data_json = row
-                track = caching.dict_to_track(json.loads(data_json))
-                if (track.filePath != stored_path
-                        or caching.cache_path_identity(stored_path) != caching.cache_path_identity(file_path)
-                        or generate_cache_key(file_path, track.rekordbox_signature) != cache_key
-                        or not _current_mix_inputs_match(track, rekordbox_data, rekordbox_importer, file_path)
-                        or track.analysis_mode not in VALID_ANALYSIS_MODES
-                        or needs_refiner_repair(track.native_beat_analysis)):
-                    return None
-                confirm_rekordbox_hit(cache_key, connection=connection)
-                track.analysis_origin = "cache"
-                return track
-            finally:
-                connection.close()
-        except ReadOnlyRekordboxError:
-            return _last_rekordbox_analysis(
-                file_path, neural_identity, may_decode=False, external_metadata=external_metadata)
-        except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, OverflowError) as error:
-            logger.warning("Nur-Cache-Lesen fehlgeschlagen: %s", error)
-            return None
-
     cached_track = None
     if cache_policy == "reuse":
         try:
             cached_track = get_cached_track(cache_key, file_path=file_path)
         except Exception as error:
-            logger.warning("Cache-Lesefehler; Track wird neu analysiert: %s", error)
+            logger.warning("Cache-Lesefehler: %s", error)
+        # Ein zufällig wieder passender RB-Schlüssel darf keine jüngere
+        # oder explizit bestätigte Analyse derselben Datei verdrängen.
+        if cached_track is not None and (
+                getattr(cached_track, "_rb_observed", None)
+                or not saved_measurements_match(cached_track.rekordbox_signature, external_metadata)):
             cached_track = None
-
-        try:
-            if cached_track is not None and not _current_mix_inputs_match(
-                    cached_track, rekordbox_data, rekordbox_importer, file_path):
-                cached_track = None
-            if cached_track is None:
-                cached_track = _reuse_saved_analysis(
-                    cache_key, file_path, rekordbox_signature, neural_identity, rekordbox_importer,
-                    rekordbox_data, metadata_values, external_metadata)
-        except ReadOnlyRekordboxError:
-            return _last_rekordbox_analysis(
-                file_path, neural_identity, may_decode=True, external_metadata=external_metadata)
+    if cache_policy != "fresh" and cached_track is None:
+        cached_track = _reuse_saved_analysis(
+            file_path, neural_identity, external_metadata, read_only=cache_policy == "only")
+    if cache_policy == "only" and cached_track is None:
+        return None
 
     preserved_features = None
     from .ai_models.native_track_beats import needs_refiner_repair
@@ -3830,19 +3727,21 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
                 return None
             from .ai_models.deep_features import attach as attach_deep_features
             from .ai_models.deep_features import needs_refresh as deep_features_need_refresh
-            if refresh_cached_features and deep_features_need_refresh(cached_track):
+            if cache_policy == "reuse" and refresh_cached_features and deep_features_need_refresh(cached_track):
                 # Playlist-Erstellung liest gespeicherte Ergebnisse. Fehlende
                 # Zusatzmerkmale nach Timeouts duerfen nicht bei jedem Lauf
                 # erneut minutenlange Modellinferenz ausloesen.
                 try:
                     attach_deep_features(cached_track)
-                    if not cache_track(cache_key, cached_track):
+                    saved_key = generate_cache_key(file_path, cached_track.rekordbox_signature)
+                    if not cache_track(saved_key, cached_track):
                         logger.warning("Zusatzmerkmale nicht im Cache aktualisiert: %s",
                                        os.path.basename(file_path))
                 except Exception as error:
                     logger.warning("Veraltete Zusatzmerkmale nicht erneuert: %s",
                                    type(error).__name__)
-            confirm_rekordbox_hit(cache_key, observed=getattr(cached_track, "_rb_observed", None))
+            # Reine Anzeigenamen erst nach möglichen Cache-Schreibvorgängen setzen.
+            update_display_names(cached_track, rekordbox_data, external_metadata, metadata_values)
             cached_track.analysis_origin = "cache"
             logger.debug(f"Cache-Hit: {os.path.basename(file_path)}")
             return cached_track

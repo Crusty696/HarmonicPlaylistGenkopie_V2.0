@@ -1,5 +1,6 @@
 """Gekürzte PSSI-Enden im RB-Schlüssel bei längerer WAV-Datei."""
 import wave
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -84,49 +85,26 @@ def test_pssi_end_beyond_rekordbox_duration(cached_pssi, policy, changed):
     expected = rb.get_phrases(path, duration=duration)[-1]["end_s"]
     assert expected == (300.75 if changed else 300.25)
     hit = analysis.analyze_track(path, cache_policy=policy)
-    if changed:
-        assert hit is None, (hit.phrases[-1]["end_s"], expected)
-        assert analyze.call_count == int(policy == "reuse")
-    else:
-        assert hit.analysis_origin == "cache" and hit.phrases == phrases
-        analyze.assert_not_called()
+    assert hit.analysis_origin == "cache" and hit.phrases == phrases
+    analyze.assert_not_called()
 
 
 @pytest.mark.parametrize("policy", ["only", "reuse"])
 @pytest.mark.parametrize("failure", ["readonly_error", "closed_empty"])
-def test_pssi_reader_lost_after_signature(cached_pssi, monkeypatch, policy, failure):
+def test_pssi_reader_lost_at_first_lookup(cached_pssi, monkeypatch, policy, failure):
     rb, path, _, duration, signature, _, phrases, analyze = cached_pssi
-    rb.track_cache = {path: rb.get_track_data(path)}
-    rb.basename_cache, rb._ambiguous_paths = {}, set()
-    rb._downbeat_cache, rb._anlz_cache = {}, {}
-    rb.is_available = RekordboxImporter.is_available.__get__(rb)
-    rb.get_track_data = rb.track_cache.get
-    read_phrases = rb.get_phrases
-    read_signature = rb.get_track_signature
-    events = []
+    before = Path(caching.CACHE_FILE).read_bytes()
 
-    def signature_for_file(file_path):
-        digest = read_signature(file_path)
-        assert digest + "|neural:" + PRODUCER == signature
-        assert rb.get_track_read_status(file_path) == {"beatgrid": "ok", "phrases": "ok"}
-        events.append("signature")
-        return digest
-
-    def read_after_signature(file_path, *, duration=None):
-        if duration is None:
-            return read_phrases(file_path)
-        events.append(duration)
+    def failed_lookup(file_path):
         if failure == "readonly_error":
-            # Der echte PSSI-Reader schließt beim Lesefehler selbst.
-            rb._read_anlz_files = Mock(side_effect=ReadOnlyRekordboxError("Reader gesperrt"))
-        else:
-            rb.close()
-        return read_phrases(file_path, duration=duration)
+            raise ReadOnlyRekordboxError("Reader gesperrt")
+        return None
 
-    monkeypatch.setattr(rb, "get_track_signature", signature_for_file)
-    monkeypatch.setattr(rb, "get_phrases", read_after_signature)
+    lookup = Mock(side_effect=failed_lookup)
+    monkeypatch.setattr(rb, "get_track_data", lookup)
     hit = analysis.analyze_track(path, cache_policy=policy)
-    assert events[:2] == ["signature", duration] and not rb.is_available()
+    lookup.assert_called_with(path)
+    assert Path(caching.CACHE_FILE).read_bytes() == before
     assert hit is not None and hit.analysis_origin == "cache"
     assert hit.rekordbox_signature == signature and hit.phrases == phrases
     analyze.assert_not_called()

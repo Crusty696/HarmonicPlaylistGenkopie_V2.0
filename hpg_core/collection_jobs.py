@@ -194,3 +194,96 @@ class CollectionMappingStateWorker(CollectionIndexWorker):
             result.update(indexSnapshot=None, mapSnapshot=None, provenance=None,
                           cancelled=True, opaqueerror=None)
         self.mapping_state_done.emit(result)
+
+
+class CollectionRekordboxCheckWorker(CollectionIndexWorker):
+    """Prueft gespeicherte Titel im Hintergrund auf Aenderungen in Rekordbox."""
+    progress_fraction = pyqtSignal(int, int, str)
+    check_done = pyqtSignal(object)
+
+    def __init__(self, paths, parent=None, *, check_fn=None):
+        super().__init__(mode="rb_check")
+        self.paths = tuple(paths)
+        self.check_fn = check_fn
+
+    def run(self):
+        from .reanalysis import RekordboxCheck, find_rekordbox_changes
+
+        try:
+            if self.cancel.is_set():
+                result = RekordboxCheck(
+                    available=True, changes=(), unchanged=0, not_analyzed=0,
+                    errors=(), cancelled=True,
+                )
+            else:
+                fn = self.check_fn if self.check_fn is not None else find_rekordbox_changes
+                result = fn(
+                    self.paths,
+                    cancel=self.cancel,
+                    progress=lambda done, total, path: self.progress_fraction.emit(
+                        int(done), int(total), str(path)
+                    ),
+                )
+        except Exception as exc:
+            result = RekordboxCheck(
+                available=True, changes=(), unchanged=0, not_analyzed=0,
+                errors=(str(exc) or "Rekordbox-Abgleich fehlgeschlagen",),
+                cancelled=bool(self.cancel.is_set()),
+            )
+        self.check_done.emit(result)
+
+
+class CollectionReanalysisWorker(CollectionIndexWorker):
+    """Analysiert ausgewaehlte Titel im Hintergrund neu."""
+    progress_fraction = pyqtSignal(int, int, str)
+    reanalysis_done = pyqtSignal(object)
+
+    def __init__(self, paths, parent=None, *, reanalyze_fn=None, use_rekordbox: bool):
+        super().__init__(mode="reanalyze")
+        self.paths = tuple(paths)
+        self.reanalyze_fn = reanalyze_fn
+        self.use_rekordbox = bool(use_rekordbox)
+
+    def run(self):
+        import os
+        from .reanalysis import ReanalysisResult, reanalyze
+
+        try:
+            if self.cancel.is_set():
+                results = tuple(
+                    ReanalysisResult(
+                        path=p,
+                        title=os.path.basename(p),
+                        status="cancelled",
+                        before=None,
+                        after=None,
+                        message="Abgebrochen",
+                    )
+                    for p in self.paths
+                )
+            else:
+                fn = self.reanalyze_fn if self.reanalyze_fn is not None else reanalyze
+                results = tuple(
+                    fn(
+                        self.paths,
+                        cancel=self.cancel,
+                        progress=lambda done, total, path: self.progress_fraction.emit(
+                            int(done), int(total), str(path)
+                        ),
+                        use_rekordbox=self.use_rekordbox,
+                    )
+                )
+        except Exception as exc:
+            reason = str(exc) or "Unerwarteter Fehler bei der Neuanalyse"
+            results = tuple(
+                ReanalysisResult(
+                    path=p,
+                    title=os.path.basename(p),
+                    status="unconfirmed",
+                    before=None,
+                    after=None,
+                    message=f"Nicht bestätigt: {reason}. Titel bitte prüfen.",
+                )
+                for p in self.paths
+            )
+        self.reanalysis_done.emit(results)

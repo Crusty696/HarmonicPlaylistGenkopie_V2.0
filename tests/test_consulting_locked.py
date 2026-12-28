@@ -74,14 +74,34 @@ def versions(tmp_path, monkeypatch):
         yield state
 
 
+def _confirm(state, title, policy):
+    # Vor dem Einfrieren konnte ein Online-Treffer eine ältere Zeile bestätigen.
+    key = caching.generate_cache_key(state.path, state.signatures[title])
+    if policy == "only":
+        with closing(sqlite3.connect(Path(caching.CACHE_FILE).as_uri() + "?mode=ro", uri=True)) as db:
+            caching.confirm_rekordbox_hit(key, connection=db)
+    else:
+        track = caching.get_cached_track(key, file_path=state.path)
+        caching.confirm_rekordbox_hit(key, observed=track._rb_observed)
+
+
 def _confirm_a_after_b(state, policy):
+    _confirm(state, "A", policy)
     for title in ("A", "B", "A"):
         state.title = title
         hit = state.read(policy)
         assert (hit.title, hit.rekordbox_signature, hit.analysis_origin) == (
-            title, state.signatures[title], "cache")
+            title, state.signatures["A"], "cache")
     state.fast.assert_not_called()
     state.audio.assert_not_called()
+
+
+@pytest.mark.parametrize("policy", ["only", "reuse"])
+def test_newest_valid_row_wins_without_confirmation(versions, policy):
+    for versions.title in ("A", "B", "A"):
+        assert versions.read(policy).rekordbox_signature == versions.signatures["B"]
+    versions.online = False
+    assert versions.read(policy).title == "B"
 
 
 @pytest.mark.parametrize("online", ["reuse", "only"])
@@ -109,13 +129,13 @@ def test_fresh_bypasses_direct_and_locked_hits(versions, online):
 
 
 @pytest.mark.parametrize("policy", ["reuse", "only"])
-def test_disabled_rekordbox_does_not_recall_last_hit(versions, monkeypatch, policy):
+def test_disabled_rekordbox_keeps_last_hit(versions, monkeypatch, policy):
     _confirm_a_after_b(versions, "reuse")
     versions.online = False
     monkeypatch.setenv("HPG_DISABLE_REKORDBOX", "1")
-    assert versions.read(policy) is None
+    assert versions.read(policy).rekordbox_signature == versions.signatures["A"]
     versions.fast.assert_not_called()
-    assert versions.audio.call_count == int(policy == "reuse")
+    versions.audio.assert_not_called()
 
 
 def _read_locked_in_child(path):
@@ -175,6 +195,7 @@ def test_locked_new_write_beats_delayed_confirmation(versions, monkeypatch):
         return hit
 
     versions.title = "A"
+    _confirm(versions, "A", "reuse")
     with monkeypatch.context() as patch:
         patch.setattr(analysis, "get_cached_track", read_then_write)
         assert versions.read("reuse").title == "A"
@@ -194,7 +215,9 @@ def test_locked_other_process_reuse_supersedes_local_only(
     monkeypatch.setattr(caching, "_read_only_hits", first)
     versions.title = "A"
     if prior_confirmation:
+        _confirm(versions, "A", "reuse")
         assert versions.read("reuse").title == "A"
+    _confirm(versions, "A", "only")
     assert versions.read("only").title == "A"
     versions.online = False
     assert versions.read("only").title == "A"
@@ -203,6 +226,7 @@ def test_locked_other_process_reuse_supersedes_local_only(
         other.setattr(caching, "_read_only_hits", second)
         versions.online = True
         versions.title = "B"
+        _confirm(versions, "B", "reuse")
         assert versions.read("reuse").rekordbox_signature == versions.signatures["B"]
         versions.online = False
         assert versions.read("only").title == "B"

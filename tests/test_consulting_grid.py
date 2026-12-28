@@ -77,19 +77,11 @@ def test_inner_tick_must_not_relabel_old_analysis(old_grid):
     grid[1]["time"] = .507
     changed = rb.get_track_signature(path) + "|neural:" + PRODUCER
     assert original != changed
-    assert analysis.analyze_track(path, cache_policy="only") is None
+    for policy in ("only", "reuse", "only"):
+        hit = analysis.analyze_track(path, cache_policy=policy)
+        assert hit.analysis_origin == "cache" and hit.rekordbox_signature == original
     assert _rows() == before
     analyze.assert_not_called()
-
-    # Die kontrollierte Neuanalyse liefert nichts. Es darf kein Folgetreffer entstehen.
-    reused = analysis.analyze_track(path, cache_policy="reuse")
-    next_hit = analysis.analyze_track(path, cache_policy="only")
-    after = _rows()
-    grid[1]["time"] = .500
-    assert analysis.analyze_track(path, cache_policy="only").rekordbox_signature == original
-    assert (analyze.call_count, reused is None, next_hit is None, len(after), after == before) == (
-        1, True, True, 1, True)
-    assert analyze.call_args.kwargs["rekordbox_signature"] == changed
 
 
 def test_identical_grid_reads_old_analysis_without_rewriting(old_grid):
@@ -118,19 +110,11 @@ def test_rating_change_with_or_without_inner_tick(old_grid, move_tick):
         grid[1]["time"] = .507
     current = rb.get_track_signature(path) + "|neural:" + PRODUCER
     assert (current != rating_only) == move_tick
-    assert analysis.analyze_track(path, cache_policy="only") is None
+    for policy in ("only", "reuse", "only"):
+        hit = analysis.analyze_track(path, cache_policy=policy)
+        assert hit.analysis_origin == "cache" and hit.rekordbox_signature == original
     assert _rows() == before
     analyze.assert_not_called()
-    reused = analysis.analyze_track(path, cache_policy="reuse")
-    following = analysis.analyze_track(path, cache_policy="only")
-    if move_tick:
-        assert (reused is None, following is None, analyze.call_count, _rows() == before) == (
-            True, True, 1, True)
-    else:
-        analyze.assert_not_called()
-        for hit in (reused, following):
-            assert hit.analysis_origin == "cache" and hit.rekordbox_signature == current
-        assert before.items() <= _rows().items()
 
 
 @pytest.mark.parametrize("old_grid", ["color"], indirect=True)
@@ -162,7 +146,7 @@ def test_fresh_ignores_matching_grid_and_leaves_old_row(old_grid):
 
 @pytest.mark.parametrize("old_grid", ["external"], indirect=True)
 @pytest.mark.parametrize("move_tick", [False, True])
-def test_external_name_signature_does_not_hide_grid_change(old_grid, monkeypatch, move_tick):
+def test_external_name_update_keeps_original_grid(old_grid, monkeypatch, move_tick):
     path, rb, grid, analyze, original = old_grid
     before = _rows()
     assert "|mixnames:" in original
@@ -175,16 +159,14 @@ def test_external_name_signature_does_not_hide_grid_change(old_grid, monkeypatch
     assert suffix.startswith("|mixnames:") and suffix not in original
     current = rb.get_track_signature(path) + suffix + "|neural:" + PRODUCER
     assert (current.split("|")[0] != original.split("|")[0]) == move_tick
-    assert analysis.analyze_track(path, cache_policy="only") is None
+    saved = analysis.analyze_track(path, cache_policy="only")
+    assert saved.rekordbox_signature == original and saved.title == metadata["title"]
     analyze.assert_not_called()
     assert _rows() == before
     reused = analysis.analyze_track(path, cache_policy="reuse")
     following = analysis.analyze_track(path, cache_policy="only")
-    if move_tick:
-        assert (reused is None, following is None, analyze.call_count, _rows() == before) == (
-            True, True, 1, True)
-    else:
-        analyze.assert_not_called()
-        for hit in (reused, following):
-            assert hit.title == metadata["title"] and hit.rekordbox_signature == current
-        assert before.items() <= _rows().items()
+    analyze.assert_not_called()
+    for hit in (reused, following):
+        assert hit.title == metadata["title"]
+        assert hit.rekordbox_signature == original
+    assert _rows() == before

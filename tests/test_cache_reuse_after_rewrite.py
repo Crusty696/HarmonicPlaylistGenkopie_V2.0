@@ -113,10 +113,10 @@ def test_other_spelling_of_the_path_reuses_the_analysis(titel):
     assert analysis.analyze_track(str(titel.path).replace("\\", "/")).bpm == 127.5
 
 
-def test_changed_genre_is_analyzed_again(titel):
+def test_changed_rekordbox_genre_does_not_replace_measured_genre(titel):
     _touch(titel.path)
     titel.record.genre = "Psytrance"
-    assert analysis.analyze_track(str(titel.path)) is None
+    assert analysis.analyze_track(str(titel.path)).genre == "Techno"
 
 
 def test_only_named_cues_change_the_rekordbox_signature():
@@ -176,11 +176,13 @@ def test_locked_rekordbox_does_not_start_a_new_analysis(in_rekordbox, policy):
     assert not in_rekordbox.analyses
 
 
-def test_switched_off_rekordbox_keeps_its_own_analysis(in_rekordbox, monkeypatch):
+@pytest.mark.parametrize("policy", ["only", "reuse"])
+def test_switched_off_rekordbox_keeps_its_own_analysis(in_rekordbox, monkeypatch, policy):
     in_rekordbox.available = False
     monkeypatch.setenv("HPG_DISABLE_REKORDBOX", "1")
-    analysis.analyze_track(str(in_rekordbox.path))
-    assert in_rekordbox.analyses
+    hit = analysis.analyze_track(str(in_rekordbox.path), cache_policy=policy)
+    assert hit.analysis_origin == "cache" and hit.phrases == list(GRID)
+    assert not in_rekordbox.analyses
 
 
 @pytest.mark.parametrize("attribute,value", [("rating", 4), ("color", "Blue")])
@@ -199,7 +201,7 @@ def test_rating_or_colour_change_in_rekordbox_keeps_the_analysis(in_rekordbox, m
     assert caching.cache_track(caching.generate_cache_key(path, old.rekordbox_signature), old)
     setattr(state.record, attribute, value)
     assert importer.get_track_signature(path) != old.rekordbox_signature.split("|")[0]
-    assert analysis.analyze_track(str(in_rekordbox.path), cache_policy="only") is None
+    assert analysis.analyze_track(path, cache_policy="only").rekordbox_signature == old.rekordbox_signature
     assert analysis.analyze_track(str(in_rekordbox.path)).analysis_origin == "cache"
     assert not in_rekordbox.analyses
     # Danach gilt die Zeile direkt.
@@ -217,11 +219,14 @@ def _moved_grid(state):
     lambda state: setattr(state.record, "genre", "Psytrance"),
     lambda state: setattr(state.record, "cue_points", [{"position": 1.0, "name": "Drop"}]),
 ])
-def test_changed_rekordbox_measurement_is_analyzed_again(in_rekordbox, change):
+@pytest.mark.parametrize("policy", ["only", "reuse"])
+def test_changed_rekordbox_measurement_keeps_analysis(in_rekordbox, change, policy):
+    path = str(in_rekordbox.path)
+    previous = caching.track_to_dict(analysis.analyze_track(path, cache_policy=policy))
     in_rekordbox.signature = "s" * 64
     change(in_rekordbox)
-    analysis.analyze_track(str(in_rekordbox.path))
-    assert in_rekordbox.analyses
+    assert caching.track_to_dict(analysis.analyze_track(path, cache_policy=policy)) == previous
+    assert not in_rekordbox.analyses
 
 
 @pytest.mark.parametrize("titel", [None], indirect=True)
