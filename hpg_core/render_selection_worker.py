@@ -33,6 +33,11 @@ def _child(sender, result, index, timeout, weighted_preview=False, preserve_neig
         import soundfile as sf
         audio, sr = sf.read(io.BytesIO(selected.audio), always_2d=True)
         peaks = [float(np.max(np.abs(block))) for block in np.array_split(audio, 512) if len(block)]
+        # Dieselbe Hörbarkeit wie bei der Tonprüfung, sonst gälte stilles Audio als bestanden.
+        if not .01 < max(peaks, default=0.) <= 1.0001:
+            plan = selected.playlist.recommendations[index].plan
+            selected.failed_timings.setdefault(
+                (plan.mix_out_a, plan.mix_in_b, plan.overlap), 'kein gültiges hörbares Audio')
         # Nur im Kindprozess ist der Identitätsvergleich noch aussagekräftig.
         # Bei unverändertem Plan muss die GUI ihr bestehendes Result behalten.
         sender.send((True, selected, peaks, len(audio)/sr, selected.playlist is result))

@@ -1,8 +1,11 @@
 """Qt-Veröffentlichung einer kurzen Reserve zwischen zwei abweichenden Wahlen."""
 
+import io
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
+import soundfile as sf
 from PyQt6.QtCore import Qt
 
 import main
@@ -11,7 +14,6 @@ from hpg_core.playlist import _build_generation_result
 from hpg_core.transition_renderer import TransitionLoudnessError
 from tests.test_collection_main_integration import window
 from tests.test_pair_candidates import _grid, _track_mit_kandidaten, _voll
-from tests.test_paket1_hoertest import _wav
 from tests.test_transition_repair import make_set
 
 
@@ -60,14 +62,16 @@ def test_qt_kurzreserve_mit_abweichenden_nachbarwahlen(window, qtbot, tmp_path, 
     original = window.mix_tips_panel
     original._ensure_card(1)
     attempts = []
-    silence = _wav()
+    buffer = io.BytesIO()
+    sf.write(buffer, np.full((4410, 2), .5, dtype="float32"), 44100, format="WAV")
+    audible = buffer.getvalue()
     short = 8 * 240 / base.tracks[1].bpm
 
     def render(spec, sources, **kwargs):
         attempts.append(spec["crossfade_sec"])
         if spec["crossfade_sec"] > short + 1e-6:
             raise TransitionLoudnessError("Lange Blende abgelehnt")
-        return silence, {}
+        return audible, {}
 
     # Echter Qt-Worker und Kindfunktion. Nur Prozessgrenze und Audio ersetzen.
     reserve = render_selection.render_with_reserve
@@ -109,7 +113,7 @@ def test_qt_kurzreserve_mit_abweichenden_nachbarwahlen(window, qtbot, tmp_path, 
     assert flags["gespeicherte_wahl_grund"] == invalid_field + "_abweichung"
     failed = {c.overlap_sec for c in result.boundaries[1].snapshots if c.key in panel.failed_checks(1)}
     assert failed == {c.overlap_sec for c in result.boundaries[1].snapshots} & set(attempts[:-1]) != set()
-    assert panel._ram_preview_cache[1][0] == silence
+    assert panel._ram_preview_cache[1][0] == audible
     assert panel._ram_preview_cache[1][3].crossfade_sec == active.overlap_sec
     assert panel._preview_buttons[1].text() == "Vorschau geladen"
     for index, edge in enumerate(result.boundaries):
@@ -119,7 +123,7 @@ def test_qt_kurzreserve_mit_abweichenden_nachbarwahlen(window, qtbot, tmp_path, 
         assert len(marked) == 1
         row = marked[0]
         assert table.item(row, 0).isSelected()
-        assert table.item(row, 3).text() == f"{edge.selected.blend_bars} Takte"
+        assert table.item(row, 4).text() == f"{edge.selected.blend_bars} Takte"
         key = table.item(row, 0).data(Qt.ItemDataRole.UserRole)
         assert window._tuple_key(key) == edge.selected.key
         assert not panel._candidate_buttons[index].isEnabled()

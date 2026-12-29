@@ -78,13 +78,12 @@ def _assert_warned(window, index, warned=True):
     panel._ensure_card(index)
     assert (panel.active_failure(index) is not None) is warned
     assert ("Variante abgelehnt" in panel._candidate_warnings[index].text()) is warned
-    active = next(item for r in range(panel._kandidaten_tabellen[index].rowCount())
-                  if "✓" in (item := panel._kandidaten_tabellen[index].item(r, 0)).text())
+    table = panel._kandidaten_tabellen[index]
+    active = next(table.item(r, 1) for r in range(table.rowCount()) if "✓" in table.item(r, 0).text())
     assert ("Variante abgelehnt" in active.toolTip()) is warned
+    assert active.text().startswith("⚠") is warned
     label = panel._candidate_warnings[index]
     assert label.wordWrap() and label.isHidden() is not warned
-    table = panel._kandidaten_tabellen[index]
-    assert any(table.item(r, 0).text().endswith("✓ ⚠") for r in range(table.rowCount())) is warned
 
 
 def _known_failure(window, index, candidate):
@@ -210,7 +209,7 @@ def test_reserve_rejection_moves_with_occurrences(shown, qtbot, monkeypatch, ver
     # Der nicht bestandene Mixpunkt bleibt sichtbar und von Hand wählbar.
     assert _mark(window, 0, rejected).isEnabled()
     table = window.mix_tips_panel._kandidaten_tabellen[0]
-    assert sum(table.item(r, 0).text().endswith("⚠") for r in range(table.rowCount())) == 1
+    assert sum(table.item(r, 1).text().startswith("⚠") for r in range(table.rowCount())) == 1
     assert after.boundaries[0].snapshots == after.recommendations[0].candidates
     assert after.graph_stats.candidate_snapshots == sum(len(e.snapshots) for e in after.boundaries)
     assert after.candidate_choice_snapshot_dict() == base.candidate_choice_snapshot_dict()

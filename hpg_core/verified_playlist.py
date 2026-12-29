@@ -22,7 +22,8 @@ from .candidate_path import (
     _candidate_link_consistent, _check_cancel, _middle_window_fits,
 )
 from .config import MAX_TRANSITION_OVERLAP_SECONDS, SECURITY_MAX_PLAYLIST_SIZE
-from .genres import genre_world
+from .genres import TECHNO_WORLD, genre_world
+from .pair_candidates import blend_length_priority
 from .models import effective_bpm_diff, QUANTIZE_TOLERANCE_SEC, is_nonnegative_finite, is_valid_bpm
 from .playlist import (
     _build_generation_result, _candidate_timing, _rank_fixed_boundaries, calculate_compatibility,
@@ -335,10 +336,17 @@ def _local_candidate_scope(track, cue, nominal_end, side):
                 and cue >= low-QUANTIZE_TOLERANCE_SEC and nominal_end <= high+QUANTIZE_TOLERANCE_SEC)}
 
 
-def _audio_candidate_priority(c, first, second):
-    """Prefer higher scores, breaking ties by coverage and then earlier entry."""
-    entry = getattr(c, "t_in", float("inf"))
+def _candidate_priority(c, first, second):
+    """Bei gleichem Score hat nur in der Techno-Welt die Länge Vorrang."""
     score = getattr(c, "score", 0.)
+    if genre_world(first) == genre_world(second) == TECHNO_WORLD:
+        return -score, blend_length_priority(getattr(c, "blend_bars", float("inf")))
+    return (-score,)
+
+
+def _audio_candidate_priority(c, first, second):
+    """Bei gleichem Rang folgen Messabdeckung, früher Einstieg und Dauer."""
+    entry = getattr(c, "t_in", float("inf"))
     overlap = getattr(c, "overlap_sec", None) or float("inf")
     start = getattr(c, "t_out", None)
     covered = (is_nonnegative_finite(start) and is_nonnegative_finite(entry)
@@ -347,7 +355,7 @@ def _audio_candidate_priority(c, first, second):
                and _local_candidate_scope(second, entry, entry + overlap * _source_b_rate(first, second),
                                           "b").get("required_within_expected_scope"))
     # CandidateSnapshot.score uses 0..1, unlike the displayed percentage.
-    return -score, not covered, entry, overlap
+    return *_candidate_priority(c, first, second), not covered, entry, overlap
 
 
 def _local_origin_status(track, cue, nominal_end, source_bound):
@@ -1627,7 +1635,7 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
             if candidates is None:
                 candidates = iter(sorted(rank(a, b), key=lambda c: (
                     _audio_candidate_priority(c, pool[a], pool[b]) if render_audio else
-                    (-getattr(c, 'score', 0.), getattr(c, 't_in', float('inf'))))))
+                    (*_candidate_priority(c, pool[a], pool[b]), getattr(c, 't_in', float('inf'))))))
             audio_rejections = 0
             for c in candidates:
                 if not fixed:

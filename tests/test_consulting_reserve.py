@@ -65,7 +65,7 @@ def test_preview_rejection_after_neighbor_choice(window, qtbot, tmp_path, monkey
     current = panel._preview_source_signature(1)
     assert current is not None and (current != signature) == changed
     table = _table(window, 0, qtbot)
-    table.selectRow(next(i for i in range(table.rowCount()) if table.item(i, 3).text() == "32 Takte"))
+    table.selectRow(next(i for i in range(table.rowCount()) if table.item(i, 4).text() == "32 Takte"))
     button = panel._candidate_buttons[0]
     assert button.isVisible() and button.isEnabled()
     button.click()

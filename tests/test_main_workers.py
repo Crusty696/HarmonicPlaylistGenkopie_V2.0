@@ -3572,8 +3572,8 @@ def test_mix_tips_panel_zeigt_kandidatentabelle_und_sendet_wahl(qtbot):
   assert 0 in panel._kandidaten_tabellen
   tabelle = panel._kandidaten_tabellen[0]
   assert tabelle.rowCount() == 2 and tabelle.columnCount() == len(panel.KANDIDATEN_SPALTEN)
-  assert [tabelle.item(0, c).text() for c in range(3)] == ["1 ✓", "164.6 s", "82.3 s"]
-  assert tabelle.item(0, 7).text().startswith("Harmonie stark")      # Begruendung sichtbar
+  assert [tabelle.item(0, c).text() for c in range(3)] == ["1 ✓", "nicht geprüft", "164.6 s"]
+  assert tabelle.item(0, 8).text().startswith("Harmonie stark")      # Begruendung sichtbar
   assert [r.row() for r in tabelle.selectionModel().selectedRows()] == [0]   # aktive Zeile
   empfangen = []
   panel.candidate_chosen.connect(lambda i, r: empfangen.append((i, r)))

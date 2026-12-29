@@ -234,7 +234,7 @@ def test_recommendations_tragen_kandidaten_und_plan_aus_rang_1():
     assert r.fade_out_end == pytest.approx(min(r.plan.mix_out_a + r.plan.overlap, 300.0))
 
 
-def test_bass_swap_pflicht_waehlt_bass_swap():
+def test_techno_bass_swap_pflicht_bleibt_pro_eq_swap():
     g = (60.0 / 140.0) * 4 * 16
     a = _track("a.mp3", outs=[_voll(round(5 * g, 3), kick_aktiv=True)])
     b = _track("b.mp3", ins=[_voll(round(3 * g, 3), kick_aktiv=True)])
@@ -242,7 +242,7 @@ def test_bass_swap_pflicht_waehlt_bass_swap():
     b.detected_genre = "Techno"
     r = pl.compute_transition_recommendations([a, b], bpm_tolerance=2.0)[0]
     assert r.kandidaten[0]["flags"]["bass_swap_pflicht"] is True
-    assert r.transition_type == "bass_swap" and r.plan.transition_type == "bass_swap"
+    assert r.transition_type == r.plan.transition_type == "pro_eq_swap"
 
 
 def test_psytrance_kick_konflikt_nutzt_pro_eq_swap():

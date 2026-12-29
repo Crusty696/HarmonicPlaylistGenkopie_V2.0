@@ -54,6 +54,10 @@ def _track_id(track: object) -> str:
     return value
 
 
+def _artist_title_key(artist: str, title: str) -> str:
+    return " ".join(sorted(artist.split())) + " - " + title
+
+
 def song_key(track: object) -> str:
     """Derselbe Song in jeder Datei: Interpret und Titel, sonst der Dateipfad.
 
@@ -69,7 +73,7 @@ def song_key(track: object) -> str:
     if (not all(names) or names[0] in {"unknown", "unknown artist"}
             or names[1] in {"unknown", "unknown title", "unknown track"}):
         return _track_id(track)
-    return " - ".join(names)
+    return _artist_title_key(*names)
 
 
 def required_new(length: int, available: int = 0) -> int:
@@ -262,8 +266,11 @@ def load_last_songs(path: str | os.PathLike[str], *, before: bool = False) -> tu
     songs = data.get("before", []) if before else data["songs"]
     # Nur erhaltene Zeichen alter Interpret-Titel-Schlüssel zusammenführen.
     # Pfadidentitäten bleiben unverändert, verlorene Akzente sind mehrdeutig.
-    return tuple(normalize("NFC", song) if re.fullmatch(r"[\w ]+ - [\w ]+", song) else song
-                 for song in songs)
+    def current_key(song):
+        match = re.fullmatch(r"([\w ]+) - ([\w ]+)", normalize("NFC", song))
+        return _artist_title_key(*match.groups()) if match else song
+
+    return tuple(current_key(song) for song in songs)
 
 
 class SongHistoryError(ValueError):

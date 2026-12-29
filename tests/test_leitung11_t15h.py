@@ -28,7 +28,7 @@ def _table(window, index, qtbot):
 def _check_rows(window, index, qtbot):
     table = _table(window, index, qtbot)
     edge = window.current_generation_result.boundaries[index]
-    rows = [(table.item(i, 0).text(), table.item(i, 3).text()) for i in range(table.rowCount())]
+    rows = [(table.item(i, 0).text(), table.item(i, 4).text()) for i in range(table.rowCount())]
     keys = [window._tuple_key(table.item(i, 0).data(Qt.ItemDataRole.UserRole))
             for i in range(table.rowCount())]
     assert keys == [c.key for c in edge.snapshots]
@@ -90,7 +90,7 @@ def test_visible_reserve_ranks_after_neighbor_choice(window, qtbot, tmp_path, mo
 
     monkeypatch.setattr(pair_candidates, "rank_pair_candidates", observe)
     table = _table(window, 0, qtbot)
-    table.selectRow(next(i for i in range(table.rowCount()) if table.item(i, 3).text() == "32 Takte"))
+    table.selectRow(next(i for i in range(table.rowCount()) if table.item(i, 4).text() == "32 Takte"))
     button = window.mix_tips_panel._candidate_buttons[0]
     assert button.isVisible() and button.isEnabled()
     button.click()

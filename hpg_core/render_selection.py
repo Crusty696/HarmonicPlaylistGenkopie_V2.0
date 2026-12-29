@@ -33,27 +33,31 @@ class RenderSelection:
 
 @dataclass(frozen=True)
 class RejectedVariants:
-    """Nicht bestandene Mixpunkte im offenen Set, für genau zwei bekannte Quellzustände.
+    """Geprüfte Mixpunkte im offenen Set, für genau zwei bekannte Quellzustände.
 
-    Die Automatik lässt sie aus. Von Hand bleiben sie wählbar.
+    Nicht bestandene lässt die Automatik aus. Von Hand bleiben sie wählbar.
     """
     sources: tuple
-    timings: dict = field(default_factory=dict)  # Mixpunkt -> Grund
+    timings: dict = field(default_factory=dict)  # nicht bestandener Mixpunkt -> Grund
+    passed: frozenset = frozenset()
 
     def blocks(self, candidate):
         return _candidate_timing(candidate) in self.timings
 
 
 def add_rejections(records, pair, sources, timings, passed=None):
-    """Ergänzt Ablehnungen eines Paars, alte gelten nur bei gleichen Quellen weiter.
+    """Ergänzt Prüfergebnisse eines Paars, alte gelten nur bei gleichen Quellen weiter.
 
     ``passed`` ist ein jetzt bestandener Mixpunkt. Er verliert seine Ablehnung.
     """
     old = records.pop(pair, None)
-    known = {**(old.timings if old is not None and old.sources == sources else {}), **timings}
+    if old is None or old.sources != sources:
+        old = RejectedVariants(sources)
+    known = {**old.timings, **timings}
     known.pop(passed, None)
-    if known:
-        records[pair] = RejectedVariants(sources, known)
+    good = (old.passed | ({passed} if passed is not None else set())) - known.keys()
+    if known or good:
+        records[pair] = RejectedVariants(sources, known, good)
 
 
 def plain_reason(reason):
@@ -64,6 +68,14 @@ def plain_reason(reason):
     if "6 ms" in text or "taktphase" in text:
         return "Takt nicht bestätigt, die Bass-Schläge liegen nicht genau aufeinander"
     return reason
+
+
+def short_reason(reason):
+    """Derselbe Grund, kurz genug für eine Tabellenspalte."""
+    plain = plain_reason(reason)
+    if plain.startswith("Takt nicht bestätigt"):
+        return "kein Bass-Schlag messbar" if "messbar" in plain else "Bass-Schläge versetzt"
+    return "nicht bestanden"
 
 
 def current_rejections(result, records):

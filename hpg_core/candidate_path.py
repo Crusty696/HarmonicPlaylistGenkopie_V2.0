@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Optional
 from .config import MAX_TRANSITION_OVERLAP_SECONDS
 from .models import Track, seconds_per_bar, QUANTIZE_TOLERANCE_SEC, is_nonnegative_finite, is_valid_bpm
 from .dj_brain import effective_track_phrase_unit
+from .genres import TECHNO_WORLD, genre_world
+from .pair_candidates import blend_length_priority
 from .playlist_results import TrackOccurrence
 
 if TYPE_CHECKING:
@@ -85,6 +87,8 @@ def _select_snapshot_path(
 
     for index, snapshots in enumerate(candidates_by_boundary):
         _check_cancel(cancel_check)
+        techno = (genre_world(occurrences[index].track)
+                  == genre_world(occurrences[index + 1].track) == TECHNO_WORLD)
         options: tuple[Optional["CandidateSnapshot"], ...] = (*snapshots[:12], None)
         current_states: dict[Optional[tuple], _PathState] = {}
         predecessors = tuple(previous_states.values()) or (
@@ -92,6 +96,11 @@ def _select_snapshot_path(
         )
         for option in options:
             _check_cancel(cancel_check)
+            # Die kanonische Identität enthält die Taktzahl. Nur für den
+            # Gleichstand der Ketten die Techno-Präferenz davorstellen.
+            state_key = (0, option.key) if option is not None else (1, ())
+            if techno and option is not None:
+                state_key = (0, blend_length_priority(option.blend_bars), option.key)
             best: Optional[_PathState] = None
             for predecessor in predecessors:
                 _check_cancel(cancel_check)
@@ -118,7 +127,6 @@ def _select_snapshot_path(
                 )
                 score = predecessor.score + (option.score if option is not None else 0.0)
                 path_links = predecessor.path_consistent_links + int(link_ok)
-                state_key = (0, option.key) if option is not None else (1, ())
                 candidate = _PathState(
                     selections=(*predecessor.selections, option),
                     consistencies=(*predecessor.consistencies, consistent),

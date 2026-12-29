@@ -127,8 +127,8 @@ class TestDropCut:
 
   def test_big_energy_push_good_harmony(self):
     """Grosser Energie-Push + gute Harmonie = drop_cut."""
-    t1 = _make_track(bpm=128.0, camelot="8A", energy=30)
-    t2 = _make_track(bpm=128.0, camelot="8A", energy=80)
+    t1 = _make_track(bpm=138.0, camelot="8A", energy=30)
+    t2 = _make_track(bpm=138.0, camelot="8A", energy=80)
     # energy_delta = +50, harmonic_score should be high (same key, same bpm)
     result = predict_transition_type(t1, t2)
     assert result == "drop_cut"
@@ -148,16 +148,16 @@ class TestEnergyDrop:
 
   def test_big_energy_drop_good_harmony(self):
     """Grosser Energie-Drop + gute Harmonie = echo_out."""
-    t1 = _make_track(bpm=128.0, camelot="8A", energy=80)
-    t2 = _make_track(bpm=128.0, camelot="8A", energy=30)
+    t1 = _make_track(bpm=138.0, camelot="8A", energy=80)
+    t2 = _make_track(bpm=138.0, camelot="8A", energy=30)
     # energy_delta = -50, harmonic_score high
     result = predict_transition_type(t1, t2)
     assert result == "echo_out"
 
   def test_big_energy_drop_bad_harmony(self):
     """Grosser Energie-Drop + schlechte Harmonie = breakdown_bridge."""
-    t1 = _make_track(bpm=128.0, camelot="8A", energy=80)
-    t2 = _make_track(bpm=129.0, camelot="1B", energy=30)
+    t1 = _make_track(bpm=138.0, camelot="8A", energy=80)
+    t2 = _make_track(bpm=139.0, camelot="1B", energy=30)
     result = predict_transition_type(t1, t2)
     assert result in ("breakdown_bridge", "echo_out", "cold_cut")
 
@@ -168,25 +168,25 @@ class TestPerfectHarmony:
   """Tests fuer harmonisch perfekte Uebergaenge."""
 
   def test_perfect_match_melodic_genre(self):
-    """Perfekte Harmonie + melodisches Genre = filter_ride."""
+    """Die Techno-Welt hat bei direktem Tempo Vorrang vor Filter Ride."""
     t1 = _make_track(bpm=128.0, camelot="8A", energy=50, genre="Melodic Techno")
     t2 = _make_track(bpm=128.0, camelot="8A", energy=50, genre="Melodic Techno")
     result = predict_transition_type(t1, t2)
-    assert result == "filter_ride"
+    assert result == "pro_eq_swap"
 
   def test_perfect_match_non_melodic(self):
     """Perfekte Harmonie + nicht-melodisches Genre = smooth_blend."""
-    t1 = _make_track(bpm=128.0, camelot="8A", energy=50, genre="Unknown")
-    t2 = _make_track(bpm=128.0, camelot="8A", energy=50, genre="Unknown")
+    t1 = _make_track(bpm=138.0, camelot="8A", energy=50, genre="Unknown")
+    t2 = _make_track(bpm=138.0, camelot="8A", energy=50, genre="Unknown")
     result = predict_transition_type(t1, t2)
     assert result == "smooth_blend"
 
-  def test_progressive_is_melodic(self):
-    """Progressive zaehlt als melodisches Genre."""
+  def test_progressive_at_128_uses_pro_eq_swap(self):
+    """Die Techno-Welt hat bei direktem Tempo Vorrang vor Filter Ride."""
     t1 = _make_track(bpm=128.0, camelot="8A", energy=50, genre="Progressive")
     t2 = _make_track(bpm=128.0, camelot="8A", energy=50, genre="Progressive")
     result = predict_transition_type(t1, t2)
-    assert result == "filter_ride"
+    assert result == "pro_eq_swap"
 
   def test_trance_is_melodic(self):
     """Trance zaehlt als melodisches Genre."""
@@ -195,12 +195,12 @@ class TestPerfectHarmony:
     result = predict_transition_type(t1, t2)
     assert result == "filter_ride"
 
-  def test_deep_house_is_melodic(self):
-    """Deep House zaehlt als melodisches Genre."""
+  def test_deep_house_uses_pro_eq_swap(self):
+    """Die Techno-Welt hat bei direktem Tempo Vorrang vor Filter Ride."""
     t1 = _make_track(bpm=122.0, camelot="8A", energy=45, genre="Deep House")
     t2 = _make_track(bpm=122.0, camelot="8A", energy=45, genre="Deep House")
     result = predict_transition_type(t1, t2)
-    assert result == "filter_ride"
+    assert result == "pro_eq_swap"
 
 
 # === Regel 6: Bass Swap / Smooth Blend (gute Harmonie) ===
@@ -267,16 +267,16 @@ class TestModerateHarmony:
 
   def test_moderate_harmony_energy_diff(self):
     """Moderate Harmonie + Energie-Diff = breakdown_bridge."""
-    t1 = _make_track(bpm=128.0, camelot="8A", energy=40)
-    t2 = _make_track(bpm=129.0, camelot="3A", energy=70)
+    t1 = _make_track(bpm=138.0, camelot="8A", energy=40)
+    t2 = _make_track(bpm=139.0, camelot="3A", energy=70)
     result = predict_transition_type(t1, t2)
     # Moderate harmony, energy diff > 15 -> breakdown_bridge
     assert result in ("breakdown_bridge", "filter_ride", "echo_out")
 
   def test_moderate_harmony_similar_energy(self):
     """Moderate Harmonie + aehnliche Energie = filter_ride."""
-    t1 = _make_track(bpm=128.0, camelot="8A", energy=50)
-    t2 = _make_track(bpm=129.0, camelot="3A", energy=55)
+    t1 = _make_track(bpm=138.0, camelot="8A", energy=50)
+    t2 = _make_track(bpm=139.0, camelot="3A", energy=55)
     result = predict_transition_type(t1, t2)
     assert result in ("filter_ride", "smooth_blend", "breakdown_bridge")
 
@@ -308,7 +308,7 @@ class TestTransitionEdgeCases:
 
   def test_same_track(self):
     """Identischer Track = smooth_blend oder filter_ride."""
-    t = _make_track(bpm=128.0, camelot="8A", energy=50)
+    t = _make_track(bpm=138.0, camelot="8A", energy=50)
     result = predict_transition_type(t, t)
     assert result in ("smooth_blend", "filter_ride")
 

@@ -60,7 +60,7 @@ def test_nachbarwahl_nach_oeffnen_behaelt_kurzreserve(window, qtbot, tmp_path, m
     panel = window.mix_tips_panel
     panel._ensure_card(0)
     table = panel._kandidaten_tabellen[0]
-    table.selectRow(next(i for i in range(table.rowCount()) if table.item(i, 3).text() == "32 Takte"))
+    table.selectRow(next(i for i in range(table.rowCount()) if table.item(i, 4).text() == "32 Takte"))
     assert panel._candidate_buttons[0].isEnabled()
     panel._candidate_buttons[0].click()
     qtbot.waitUntil(lambda: window._verified_edit_worker is None, timeout=5000)

@@ -75,7 +75,7 @@ from .config import (
     MIN_TRANSITION_BARS,
     PAAR_BPM_MAX,
 )
-from .genres import CANONICAL_GENRES, genre_world, resolve_track_genre
+from .genres import CANONICAL_GENRES, TECHNO_WORLD, genre_world, resolve_track_genre
 from .transition_features import (
     bass_continuity,
     groove_match,
@@ -1408,6 +1408,7 @@ def predict_transition_type(
     Transition-Typen:
       - "smooth_blend": Langer EQ-Blend (beides harmonisch kompatibel, aehnliche Energie)
       - "bass_swap": Schneller Bass-Tausch (gleicher BPM-Bereich, aehnlicher Groove)
+      - "pro_eq_swap": Bass-Wechsel mit 3-Band-EQ
       - "breakdown_bridge": Transition ueber Breakdown (grosse BPM/Energie-Differenz)
       - "drop_cut": Harter Schnitt am Drop (Energie-Push, passende Tonart)
       - "filter_ride": Filter-basierter Uebergang (melodische Tracks, aehnliches BPM)
@@ -1419,6 +1420,11 @@ def predict_transition_type(
       Einer der oben genannten Transition-Typen als String.
     """
     eff_diff, bpm_relation = effective_bpm_diff(from_track.bpm, to_track.bpm)
+    # David, 2026-12-29: Bei direktem Tempo zählt die Welt beider Titel.
+    if (bpm_relation == "direct" and eff_diff <= bpm_tolerance
+            and genre_world(from_track) == genre_world(to_track) == TECHNO_WORLD):
+        return "pro_eq_swap"
+
     lokales_energy_delta = _candidate_delta(kandidat, "energy_lokal")
     energy_delta = (
         lokales_energy_delta
@@ -1536,6 +1542,8 @@ def transition_type_for_candidate(
         kandidat is not None
         and kandidat.flags.get("bass_swap_pflicht")
         and not psytrance
+        and not (predicted == "pro_eq_swap"
+                 and genre_world(from_track) == genre_world(to_track) == TECHNO_WORLD)
         and predicted != "halftime_switch"
     ):
         return "bass_swap"

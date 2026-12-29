@@ -108,6 +108,16 @@ def isolated_ai_qualification_session(monkeypatch):
   monkeypatch.setattr(lmstudio_runtime, "_INSTANCE_QUALIFICATION_KEYS", {})
 
 
+@pytest.fixture(autouse=True)
+def _keine_kandidatenpruefung(request, monkeypatch):
+  """Die Hintergrundprüfung misst nebenher weiteres Audio. Nur ihre eigenen
+  Tests brauchen sie, sonst mischt sie sich in fremde Render-Attrappen ein."""
+  if request.node.path.name == "test_candidate_check.py":
+    return
+  from hpg_core.candidate_check import CandidateCheckWorker
+  monkeypatch.setattr(CandidateCheckWorker, "start", lambda *_args: None)
+
+
 # === Audio Fixtures ===
 
 @pytest.fixture

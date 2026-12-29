@@ -37,7 +37,7 @@ from .mix_candidates import (
     CUE_IN_PATTERN, CUE_OUT_PATTERN, PROVENANCE_JE_SCHEMA, SCHEMA_PRIORITAET,
     MixCandidate, _pssi_mood_at, _quantize, quantize_to_points,
 )
-from .genres import CANONICAL_GENRES, genre_world
+from .genres import CANONICAL_GENRES, TECHNO_WORLD, genre_world
 from .models import (
     QUANTIZE_TOLERANCE_SEC, Track,
     camelot_relation_score, effective_bpm_diff, get_camelot_components,
@@ -834,7 +834,7 @@ def pair_gate_reasons(track_a: Track, track_b: Track, out_a: MixCandidate,
 
 
 def blend_bars_options(track_a: Track, out_a: MixCandidate, bpm_relation: str) -> list[int]:
-    """Beide Genre-Blendenlaengen (transition_bars), je durch den Outro-Deckel
+    """Genre-Blendenlaengen und in der Techno-Welt 16 Takte, durch den Outro-Deckel
     auf ganze Takte geklemmt; Half/Double hoechstens PAAR_HALF_DOUBLE_MAX_BARS;
     unter MIN_TRANSITION_BARS (Projekt-Untergrenze, wie playlist._outro_overlap_limit)
     entfaellt die Laenge. Doppelte Werte nach dem Deckel werden zusammengelegt."""
@@ -845,6 +845,8 @@ def blend_bars_options(track_a: Track, out_a: MixCandidate, bpm_relation: str) -
     max_bars = int(math.floor((_outro_deckel(track_a, out_a) - out_a.t + QUANTIZE_TOLERANCE_SEC) / spb))
     out: list[int] = []
     lengths = [int(kurz), int(lang)]
+    if 16 not in lengths and max_bars >= 16 and genre_world(track_a) == TECHNO_WORLD:
+        lengths.insert(0, 16)
     if getattr(track_a, 'native_beat_analysis', {}).get('status') == 'ok':
         # Native Referenzen erlauben zusätzlich die bereits geltende untere
         # Blenddauer. Lange Genre-Blenden können Breaks/Fills überschreiten;
@@ -1242,13 +1244,24 @@ def _gleiche_kombination(p: PairCandidate, q: PairCandidate, grid_a: float, grid
             and _hauptschema(p.in_b, rang_map) == _hauptschema(q.in_b, rang_map))
 
 
-def _sortschluessel(p: PairCandidate, rang_map: dict | None = None):
-    """Score, dann Schema-Rang (Hoertest-Rangfolge je Genre, sonst
-    SCHEMA_PRIORITAET) fuer Out und In, dann kuerzere Blende."""
+def blend_length_priority(bars: int) -> tuple[bool, int]:
+    """Techno bei Punktgleichheit: 16 Takte, dann kürzer, zuletzt länger.
+
+    In Davids Suchläufen vom 28./29.12.2026 bestand 1 von rund 150 Blenden mit
+    32 Takten die Tonprüfung, bei 8 Takten über 80 %.
+    """
+    return bars > 16, abs(bars - 16)
+
+
+def _sortschluessel(p: PairCandidate, rang_map: dict | None = None, *, techno=False):
+    """In der Techno-Welt entscheidet direkt nach dem Score die Blendenlänge."""
     rm = rang_map if rang_map is not None else SCHEMA_RANG
     unbekannt = len(rm)
-    return (-p.score, rm.get(_hauptschema(p.out_a, rm), unbekannt),
-            rm.get(_hauptschema(p.in_b, rm), unbekannt), p.blend_bars)
+    schemas = (rm.get(_hauptschema(p.out_a, rm), unbekannt),
+               rm.get(_hauptschema(p.in_b, rm), unbekannt))
+    if techno:
+        return -p.score, blend_length_priority(p.blend_bars), *schemas
+    return -p.score, *schemas, p.blend_bars
 
 
 def _renderer_source_b_rate(bpm_a, bpm_b, relation):
@@ -1283,13 +1296,13 @@ def _optionale_pair_diagnostics(track_a, track_b, out_s, in_s, blend_bars,
 def dedupe_and_cap(paare: list[PairCandidate], grid_a: float, grid_b: float,
                    schemata_vorhanden: set[str], rang_map: dict | None = None,
                    preserve_choice: dict | None = None,
-                   max_combinations: int | None = None) -> list[PairCandidate]:
+                   max_combinations: int | None = None, *, techno=False) -> list[PairCandidate]:
     """Schritt 4: nahe Kombinationen gleichen Schemas zusammenlegen (bester Score
     bleibt, Schemata vereinigt), Kappung auf PAAR_MAX_KOMBINATIONEN Zeitpunkt-
-    Kombinationen (je bis zu 2 Blenden), mindestens eine Kombination je
+    Kombinationen (mit allen gültigen Blenden), mindestens eine Kombination je
     vorhandenem Schema."""
     limit = _combination_limit(max_combinations)
-    paare = sorted(paare, key=lambda p: _sortschluessel(p, rang_map))
+    paare = sorted(paare, key=lambda p: _sortschluessel(p, rang_map, techno=techno))
     # Dedupe ueber Kombinationen (ohne Blende): Vertreter = bester Score.
     vertreter: list[PairCandidate] = []
     zuordnung: dict[int, PairCandidate] = {}
@@ -1358,7 +1371,7 @@ def dedupe_and_cap(paare: list[PairCandidate], grid_a: float, grid_b: float,
     # demselben Punkt, werden ihre Schemata vereinigt (kein Kandidat geht verloren).
     ergebnis = [p for p in paare if zuordnung[id(p)] is p and (p.t_out, p.t_in) in gewaehlt]
     je_punkt: dict[tuple[float, float, int], PairCandidate] = {}
-    for p in sorted(ergebnis, key=lambda p: _sortschluessel(p, rang_map)):
+    for p in sorted(ergebnis, key=lambda p: _sortschluessel(p, rang_map, techno=techno)):
         k = (p.t_out, p.t_in, p.blend_bars)
         if k in je_punkt:
             ziel = je_punkt[k]
@@ -1417,7 +1430,8 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
         bpm_gueltig = False
     if not bpm_gueltig:
         return []
-    if genre_world(track_a) != genre_world(track_b):
+    world = genre_world(track_a)
+    if world != genre_world(track_b):
         if gate_rejections is not None:
             gate_rejections.add("genre_world")
         return []
@@ -1611,11 +1625,11 @@ def build_pair_candidates(track_a: Track, track_b: Track, *, energy_direction=No
     if not paare:
         return []
     if exhaustive:
-        final = sorted(paare, key=lambda pair: _sortschluessel(pair, rang_map))
+        final = sorted(paare, key=lambda pair: _sortschluessel(pair, rang_map, techno=world == TECHNO_WORLD))
     else:
         final = dedupe_and_cap(paare, _grid_sec(track_a), _grid_sec(track_b), schemata_vorhanden,
                                rang_map, preserve_choice=preserve_choice,
-                               max_combinations=max_combinations)
+                               max_combinations=max_combinations, techno=world == TECHNO_WORLD)
     for rang, p in enumerate(final, start=1):
         p.rang = rang
     return final
@@ -1664,11 +1678,10 @@ def rank_pair_candidates(track_a: Track, track_b: Track, *, bpm_tolerance: float
                          max_combinations: int | None = None,
                          exhaustive: bool = False) -> list[PairCandidate]:
     """Kandidaten des Paars in App-Reihenfolge (Spec Abschnitt 4): eine
-    gespeicherte Wahl (candidate_choices, oder `wahl`) kommt nach vorn, sonst
-    Score; Tiebreak die Schema-Rangfolge aus dem Hoertest
-    (candidate_preferences), sonst SCHEMA_PRIORITAET. Flag `gespeicherte_wahl`
-    auf jedem Kandidaten. bass_swap_geplant=True: die App waehlt bei
-    bass_swap_pflicht den Uebergangstyp bass_swap."""
+    gespeicherte Wahl (candidate_choices oder `wahl`) kommt nach vorn, sonst
+    entscheidet der Score. In der Techno-Welt zählt bei Gleichstand die
+    Blendenlänge vor dem Schema-Rang. Bei Kickkonflikt plant die App
+    einen Bass-Wechsel per bass_swap oder pro_eq_swap."""
     _combination_limit(max_combinations)
     if rejection_reasons is not None:
         rejection_reasons.clear()
