@@ -245,6 +245,16 @@ def test_techno_bass_swap_pflicht_bleibt_pro_eq_swap():
     assert r.transition_type == r.plan.transition_type == "pro_eq_swap"
 
 
+def test_drum_and_bass_kick_konflikt_erzwingt_bass_swap():
+    from types import SimpleNamespace
+
+    a, b = _track("a.mp3", bpm=174), _track("b.mp3", bpm=174)
+    a.detected_genre = b.detected_genre = "Drum & Bass"
+    candidate = SimpleNamespace(teilwerte={"harmonic": .6}, flags={"bass_swap_pflicht": True})
+    assert pl.predict_transition_type(a, b, kandidat=candidate) == "filter_ride"
+    assert pl.transition_type_for_candidate(a, b, candidate) == "bass_swap"
+
+
 def test_psytrance_kick_konflikt_nutzt_pro_eq_swap():
     g = (60.0 / 140.0) * 4 * 16
     a = _track("a.mp3", outs=[_voll(round(5 * g, 3), kick_aktiv=True)])

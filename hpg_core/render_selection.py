@@ -60,6 +60,24 @@ def add_rejections(records, pair, sources, timings, passed=None):
         records[pair] = RejectedVariants(sources, known, good)
 
 
+def forget_replaced_plans(records, old, new):
+    """Verwirft Ergebnisse von Plänen einer geladenen Liste, die ``new`` nicht behält.
+
+    Eine gespeicherte Liste kann eine frühere Mischart enthalten. Deren Ergebnis
+    gilt nicht für den heute gebauten Plan mit denselben Zeiten.
+    """
+    def plans(result):
+        return {(e.from_occurrence_id, e.to_occurrence_id): (e.recommendation.plan, _candidate_timing(e.selected))
+                for e in result.boundaries if e.selected is not None and e.recommendation.plan is not None}
+
+    kept = plans(new)
+    for pair, plan in plans(old).items():
+        if pair in records and kept.get(pair) != plan:
+            record, (_, timing) = records[pair], plan
+            records[pair] = replace(record, passed=record.passed - {timing},
+                                    timings={t: r for t, r in record.timings.items() if t != timing})
+
+
 def plain_reason(reason):
     """Grund einer nicht bestandenen Audioprüfung in Alltagssprache."""
     text = reason.lower()

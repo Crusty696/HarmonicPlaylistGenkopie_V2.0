@@ -28,7 +28,8 @@ def series(qtbot, monkeypatch, tmp_path):
     class SeriesTimer(main.QTimer):
         @staticmethod
         def singleShot(ms, fn):
-            pending.append(fn)
+            if getattr(fn, "__name__", "") != "_sync_candidate_check":  # Eigene Tests.
+                pending.append(fn)
 
     monkeypatch.setattr(main, "QTimer", SeriesTimer)
     tracks = []

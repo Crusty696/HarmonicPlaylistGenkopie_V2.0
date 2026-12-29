@@ -686,7 +686,7 @@ def test_single_proposal_does_not_render_unneeded_audio(source_fixture, tmp_path
     op = tmp_path / "operation"
     op.mkdir()
     monkeypatch.setenv("HPG_CANDIDATE_PREFERENCES_FILE", str(op / "child_preferences.json"))
-    monkeypatch.setattr(transition_renderer, "render_transition_clip", lambda *_args: pytest.fail("Einzel-Fit benoetigt kein Render-Audio"))
+    monkeypatch.setattr(transition_renderer, "render_transition_clip", lambda *_args, **_kwargs: pytest.fail("Einzel-Fit benoetigt kein Render-Audio"))
     def fit(args):
         (args.dir / "gewichte.json").write_text('{"diagnose":"synthetic service proof"}')
         return 0

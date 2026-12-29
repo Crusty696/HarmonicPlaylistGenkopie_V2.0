@@ -181,7 +181,8 @@ def test_unattended_worker_start_failure_exits_once(hearing, monkeypatch, mainte
     exec(maintenance_branch, dict(vars(main), sys=SimpleNamespace(argv=argv), window=win, app=app))
     timers.pop(0)[1]()
     assert win._exit_code == 1 and not win._exit_when_done
-    assert timers == [(0, win._close_and_exit)]
+    # Die Kandidatenprüfung hat eigene Tests.
+    assert [t for t in timers if t[1] != win._sync_candidate_check] == [(0, win._close_and_exit)]
     assert _settled(win) and not win._run_is_active()
     assert win.run_state == main.RunState.ERROR
 

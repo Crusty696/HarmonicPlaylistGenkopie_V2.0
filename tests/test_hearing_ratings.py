@@ -397,7 +397,7 @@ def test_source_session_virtual_playback_contract(source_fixture, mode, monkeypa
     assert {s["path"] for s in clip["sources"]} == {clip["spec"]["track_a_path"], clip["spec"]["track_b_path"]}
     assert all(s["size_bytes"] == Path(s["path"]).stat().st_size for s in clip["sources"])
     seen = []
-    def render(spec, buffer):
+    def render(spec, buffer, *, keep_cue=False):
         seen.append(asdict(spec))
         sf.write(buffer, np.zeros((441, 2)), 44100, format="WAV", subtype="PCM_16")
     monkeypatch.setattr("hpg_core.transition_renderer.render_transition_clip", render)

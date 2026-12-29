@@ -240,6 +240,37 @@ def test_same_song_in_another_file_is_not_new(monkeypatch):
         select_tracks([copy], 1, previous={song_key(original)})
 
 
+@pytest.mark.parametrize("credit", ["feat. U-Prag", "(FT. U-Prag)", "[Featuring U-Prag]", "(feat. A, B) feat. A"])
+def test_guest_before_a_bracket_is_ignored_but_remix_and_artists_count(credit):
+    first = _song(f"King of the Night {credit} (Weekend Heroes Remix)", artist="DJ ft. Flippers")
+    copy = _song("King of the Night (Weekend Heroes Remix)", artist="Flippers & DJ")
+    assert song_key(first) == song_key(copy)
+    assert song_key(first) != song_key(_song(copy.title, artist="DJ"))
+    assert song_key(first) != song_key(_song("King of the Night", artist=copy.artist))
+    assert song_key(first) != song_key(_song(f"King of the Night {credit} (Other Remix)", artist=first.artist))
+
+
+@pytest.mark.parametrize("mark", ["'", "’"])
+def test_possessive_in_the_remix_name_is_ignored(mark):
+    assert (song_key(_song(f"Stilettos (Jerome Isma-Ae{mark}s Louboutin Mix)"))
+            == song_key(_song("Stilettos (Jerome Isma-Ae Louboutin Mix)")))
+
+
+@pytest.mark.parametrize("titles", [
+    ("The Feat of Strength (Original Mix)", "The Feat of Courage (Original Mix)", "The (Original Mix)"),
+    ("6 ft Under (Original Mix)", "6 ft Deep (Original Mix)", "6 (Original Mix)"),
+    ("Let's Go (Original Mix)", "Let Go (Original Mix)"),
+    ("Song (Let's Go) (Original Mix)", "Song (Let Go) (Original Mix)"),
+    ("Song feat. Guest - West Remix (Extended Mix)", "Song feat. Guest - East Remix (Extended Mix)"),
+    ("Song", "Song feat. Guest West Remix", "Song feat. Guest East Rework"),
+    ("(Dio S Remix)", "(Dio Remix)"),
+    ("(feat. Guest)", "(feat. Other)", "Defeat"),
+])
+def test_different_songs_stay_different(titles):
+    keys = {song_key(_song(title)) for title in titles}
+    assert len(keys) == len(titles) and all(key.startswith("artist - ") for key in keys)
+
+
 @pytest.mark.parametrize("artist, title", [("", "x"), ("Unknown Artist", "x"), ("x", ""), ("x", None)])
 def test_missing_names_fall_back_to_the_file(artist, title):
     tracks = [SimpleNamespace(filePath=f"C:/music/{i}.mp3", artist=artist, title=title) for i in range(2)]

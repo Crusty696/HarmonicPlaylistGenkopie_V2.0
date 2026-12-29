@@ -54,6 +54,9 @@ def _track_id(track: object) -> str:
     return value
 
 
+_GUEST = r"\b(?:feat\.|ft\.|featuring\b)"
+
+
 def _artist_title_key(artist: str, title: str) -> str:
     return " ".join(sorted(artist.split())) + " - " + title
 
@@ -63,13 +66,21 @@ def song_key(track: object) -> str:
 
     Gemessen an 2524 Titeln: 99 Songs liegen mehrfach vor, meist als MP3 und
     AIFF. Interpret und Titel erkennen sie alle, eine Dateiprüfsumme nur 6.
+    Ein Gast im Titel zählt nicht, wenn er klar bis zur nächsten Klammer reicht,
+    ein Besitz-s nicht in einer Klammer, die auf „Mix“ oder „Remix“ endet.
+    Sonst bleibt die Schreibweise.
     """
     # Vor der Wortzerlegung normalisieren, sonst trennt z. B. ein
     # kombinierendes Trema den Namen Björk in „bjo rk“.
     names = []
     for name in ("artist", "title"):
-        text = normalize("NFC", str(getattr(track, name, "") or ""))
-        names.append(" ".join(re.findall(r"\w+", text.casefold())))
+        text = normalize("NFC", str(getattr(track, name, "") or "")).casefold()
+        if name == "artist":
+            short = re.sub(_GUEST, " ", text)
+        else:
+            short = re.sub(_GUEST + r"(?:(?!\s[-–—]\s)[^()\[\]])*(?=[()\[\]])", " ", text)
+            short = re.sub(r"(?<=\w)['’]s\b(?=[^()\[\]]*\b(?:re)?mix\s*[)\]])", "", short)
+        names.append(" ".join(re.findall(r"\w+", short) or re.findall(r"\w+", text)))
     if (not all(names) or names[0] in {"unknown", "unknown artist"}
             or names[1] in {"unknown", "unknown title", "unknown track"}):
         return _track_id(track)

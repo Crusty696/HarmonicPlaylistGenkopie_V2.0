@@ -504,7 +504,7 @@ def test_real_internal_producer_artifacts_match_cli_and_native_service(
             columns = rt.BEWERTUNG_DREINOTEN_SPALTEN if three_notes else rt.BEWERTUNG_KANDIDATEN_SPALTEN
             rt.schreibe_csv(set_dir / "bewertung.csv", columns, ratings)
 
-        def render_synthetic_ram(_spec, destination):
+        def render_synthetic_ram(_spec, destination, *, keep_cue=False):
             signal = np.zeros((800, 2), dtype=np.float32)
             transition_renderer._synchronize_and_verify_kicks(signal, signal, 8000, 120., 800)
             sf.write(destination, signal, 8000, subtype="PCM_16", format="WAV")

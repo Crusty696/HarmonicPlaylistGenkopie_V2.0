@@ -31,7 +31,7 @@ def test_memory_render_rejects_changed_original_before_dsp(monkeypatch, tmp_path
     source = tmp_path / "source.bin"
     source.write_bytes(b"changed")
     calls = []
-    monkeypatch.setattr("hpg_core.transition_renderer.render_transition_clip", lambda *_args: calls.append(True))
+    monkeypatch.setattr("hpg_core.transition_renderer.render_transition_clip", lambda *_args, **_kwargs: calls.append(True))
     import pytest
     with pytest.raises(ValueError, match="Quelle"):
         playback.render_wav_bytes({}, [{"path": str(source), "size_bytes": 7, "sha256": "0" * 64}])

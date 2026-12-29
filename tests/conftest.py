@@ -111,11 +111,12 @@ def isolated_ai_qualification_session(monkeypatch):
 @pytest.fixture(autouse=True)
 def _keine_kandidatenpruefung(request, monkeypatch):
   """Die Hintergrundprüfung misst nebenher weiteres Audio. Nur ihre eigenen
-  Tests brauchen sie, sonst mischt sie sich in fremde Render-Attrappen ein."""
+  Tests brauchen sie, sonst mischt sie sich in fremde Render-Attrappen ein.
+  Der Thread startet und endet überall echt, nur ohne Messung."""
   if request.node.path.name == "test_candidate_check.py":
     return
-  from hpg_core.candidate_check import CandidateCheckWorker
-  monkeypatch.setattr(CandidateCheckWorker, "start", lambda *_args: None)
+  from hpg_core import candidate_check
+  monkeypatch.setattr(candidate_check, "check_offered_candidates", lambda *_args: None)
 
 
 # === Audio Fixtures ===

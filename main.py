@@ -2731,15 +2731,22 @@ def _note_preview(records, result, selected, signature):
 
 def _publish_set_edit(window, result, *, preview=None):
     """Nur Änderungen desselben Sets übernehmen dessen belegte Ablehnungen."""
-    from hpg_core.render_selection import current_rejections
+    from hpg_core.render_selection import current_rejections, forget_replaced_plans
 
     records = dict(getattr(window.mix_tips_panel, "_rejected_candidate_sources", {}))
+    # Dasselbe Wörterbuch, denn die laufende Prüfung ergänzt evtl. noch den ersten Dateistand.
+    states = getattr(window.mix_tips_panel, "_source_states", {})
+    loaded = getattr(window.mix_tips_panel, "_loaded_plans", False)
+    if loaded:
+        forget_replaced_plans(records, window.current_generation_result, result)
     if preview is not None:
         selected, signature = preview
         _note_preview(records, result, selected, signature)
 
     current = current_rejections(result, records)
     window._publiziere_generation_result(result)
+    window.mix_tips_panel._source_states = states
+    window.mix_tips_panel._loaded_plans = loaded
     if current:
         window.mix_tips_panel.set_rejections({
             _edge_pair(result.boundaries[i]): record for i, record in current.items()
@@ -2868,7 +2875,10 @@ class MixTipsPanel(QWidget):
         self._candidate_warnings = {}
         self._active_candidate_keys = {}
         self._rejected_candidate_sources = {}
-        self._check_sources = {}  # Dateistand je Übergang vor der ersten Messung.
+        self._source_states = {}  # Dateistand je Pfad, für den die Mixpunkte dieser Liste gelten.
+        self._loaded_plans = False  # Gespeicherte Listen können frühere Mischarten enthalten.
+        self._check_notes = {}  # Je Übergang: Mixpunkt (None = alle übrigen) -> warum nicht geprüft.
+        self._shown_checks = {}  # Je Übergang die zuletzt angezeigten Prüfergebnisse.
         self._check_running = False
         self._detail_cards = {}
         self._summary_labels = {}
@@ -3348,27 +3358,39 @@ class MixTipsPanel(QWidget):
         from hpg_core.render_selection import current_rejections
         base = self._generation_result
         current = current_rejections(base, self._rejected_candidate_sources)
-        return {_edge_pair(base.boundaries[i]): record.timings for i, record in current.items()}
+        return {_edge_pair(base.boundaries[i]): record.timings for i, record in current.items()
+                if self._fits_list(record, i)}
 
-    def _check_results(self, index):
-        """Kandidatenschlüssel mit dem Grund, None bedeutet bestanden. Ungeprüfte fehlen."""
+    def _fits_list(self, record, index):
+        """Ob das Ergebnis zu den Dateien gehört, mit denen diese Liste entstand."""
+        paths = [t.filePath for t in self._generation_result.tracks[index:index + 2]]
+        return (any(path not in self._source_states for path in paths)
+                or record.sources == tuple(self._source_states[path] for path in paths))
+
+    def _check_results(self, index, sources=None):
+        """Kandidatenschlüssel mit dem Grund, None bedeutet bestanden. Ungeprüfte fehlen.
+
+        ``sources`` ist der gerade gelesene Dateistand. Fehlt er, wird er hier gelesen.
+        """
         if self._generation_result is None or not self._rejected_candidate_sources:
             return {}
         from hpg_core.playlist import _candidate_timing
         edge = self._generation_result.boundaries[index]
         record = self._rejected_candidate_sources.get(_edge_pair(edge))
-        if record is None or record.sources != self._preview_source_signature(index):
+        if (record is None or not self._fits_list(record, index)
+                or record.sources != (sources or self._preview_source_signature(index))):
             return {}
         return {c.key: record.timings.get(timing) for c in edge.snapshots
                 if (timing := _candidate_timing(c)) in record.timings or timing in record.passed}
 
-    def failed_checks(self, index):
+    def failed_checks(self, index, results=None):
         """Kandidatenschlüssel mit nicht bestandener Audioprüfung und dem Grund dafür."""
-        return {key: reason for key, reason in self._check_results(index).items() if reason}
+        results = self._check_results(index) if results is None else results
+        return {key: reason for key, reason in results.items() if reason}
 
-    def active_failure(self, index):
+    def active_failure(self, index, results=None):
         """Grund, falls der aktive Mixpunkt die Audioprüfung nicht bestanden hat, sonst None."""
-        failed = self.failed_checks(index)
+        failed = self.failed_checks(index, results)
         active = self._generation_result.boundaries[index].selected if failed else None
         return failed.get(active.key) if active is not None else None
 
@@ -3380,29 +3402,10 @@ class MixTipsPanel(QWidget):
     def set_check_running(self, running):
         """Ungeprüfte Kandidaten warten auf die Hintergrundprüfung oder bleiben ungeprüft."""
         self._check_running = running
+        if running:
+            self._check_notes = {}
         for index in self._kandidaten_tabellen:
-            self._mark_checks(index)
-
-    def checked_timings(self):
-        """Mixpunkte je Übergang, die keine Messung mehr brauchen.
-
-        Nach einem Dateitausch passen alle alten Mixpunkte nicht mehr zur Datei.
-        """
-        from hpg_core.playlist import _candidate_timing
-        from hpg_core.render_selection import current_rejections
-        from hpg_core.transition_renderer import _source_state
-        result, records = self._generation_result, self._rejected_candidate_sources
-        current, known = current_rejections(result, records), {}
-        states = [_source_state(track.filePath, probe=True) for track in result.tracks]
-        for edge in result.boundaries:
-            pair, sources = _edge_pair(edge), tuple(states[edge.index:edge.index + 2])
-            # Der erste Stand zählt, auch wenn noch kein Ergebnis vorliegt.
-            replaced = sources != self._check_sources.setdefault(pair, sources)
-            if replaced or (pair in records and edge.index not in current):
-                known[edge.index] = {_candidate_timing(c) for c in edge.snapshots}
-            elif edge.index in current:
-                known[edge.index] = current[edge.index].passed | current[edge.index].timings.keys()
-        return known
+            self._mark_checks(index, self._shown_checks.get(index))
 
     def note_check(self, index, timing, reason, sources):
         """Trägt ein Ergebnis der Hintergrundprüfung ein."""
@@ -3412,20 +3415,38 @@ class MixTipsPanel(QWidget):
                        {timing: reason} if reason is not None else {}, timing if reason is None else None)
         self._rejected_candidate_sources = records
         if index in self._kandidaten_tabellen:
-            self._mark_checks(index)
+            self._mark_checks(index, self._check_results(index, sources))
 
-    def _mark_checks(self, index):
-        """Zeigt je Kandidat das Prüfergebnis. Wählbar bleiben alle."""
+    def note_skip(self, index, timing, reason):
+        """Merkt, warum die Hintergrundprüfung einen oder alle übrigen Vorschläge auslässt."""
+        self._check_notes.setdefault(index, {})[timing] = reason
+        if index in self._kandidaten_tabellen:
+            # Ein einzelner Auslasser ändert an den übrigen Zeichen nichts.
+            self._mark_checks(index, None if timing is None else self._shown_checks.get(index))
+
+    def _mark_checks(self, index, results=None):
+        """Zeigt je Kandidat das Prüfergebnis. Wählbar bleiben alle.
+
+        Mit ``results`` liest die Anzeige keine Dateien.
+        """
+        from hpg_core.playlist import _candidate_timing
         from hpg_core.render_selection import plain_reason, short_reason
-        results, table = self._check_results(index), self._kandidaten_tabellen[index]
+        results = self._check_results(index) if results is None else results
+        self._shown_checks[index], table = results, self._kandidaten_tabellen[index]
+        notes = self._check_notes.get(index, {})
+        timings = ({c.key: _candidate_timing(c) for c in self._generation_result.boundaries[index].snapshots}
+                   if notes else {})
         for row in range(table.rowCount()):
             item = table.item(row, 1)
             key = MainWindow._tuple_key(item.data(Qt.ItemDataRole.UserRole))
             if key not in results:
-                text = "⏳ wird geprüft" if self._check_running else "nicht geprüft"
-                hint = "Dieser Vorschlag ist noch nicht am Ton geprüft."
+                note = notes.get(timings.get(key)) or notes.get(None)
+                text = "⏳ wird geprüft" if self._check_running and not note else "nicht geprüft"
+                hint = f"{note}." if note else "Dieser Vorschlag ist noch nicht am Ton geprüft."
             elif (reason := results[key]) is None:
-                text, hint = "✅ bestanden", "Am Ton geprüft: Beide Titel laufen im Takt."
+                text = "✅ Bass-Schläge passen"
+                hint = ("Am Ton gemessen: Die Bass-Schläge beider Titel liegen übereinander. Ob die Eins "
+                        "auf der Eins liegt und ob es gut klingt, misst die App nicht. Bitte anhören.")
             else:
                 text = f"⚠ {short_reason(reason)}"
                 hint = (f"{plain_reason(reason)}. Du kannst den Vorschlag trotzdem übernehmen, "
@@ -3433,7 +3454,7 @@ class MixTipsPanel(QWidget):
             item.setText(text)
             item.setToolTip(hint)
         table.resizeColumnToContents(1)
-        reason = self.active_failure(index)
+        reason = self.active_failure(index, results)
         label = self._candidate_warnings[index]
         label.setText(f"⚠ Achtung: {plain_reason(reason)}. Bitte selbst anhören." if reason else "")
         label.setVisible(bool(reason))
@@ -4833,6 +4854,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         )
         for signal in signals:
             signal.connect(self._save_ui_settings)
+        panel.verify_audio_box.toggled.connect(lambda _on: self._sync_candidate_check())
 
     def _ui_settings_state(self) -> dict:
         panel = self.library_panel
@@ -5050,6 +5072,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             try:
                 result = load_result(path)
                 self._publish_with_settings(result, {})
+                self.mix_tips_panel._loaded_plans = True
                 self.analyzed_raw_tracks = list(result.tracks)
                 self._repair_library = tuple(result.tracks)
                 self._replacement_excluded.clear()
@@ -5069,7 +5092,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 self._set_run_state(RunState.IDLE)
                 self._set_export_enabled(can_export)
                 status = (f"Gespeicherte Playlist geladen: {len(result.tracks)} Titel. "
-                          "Keine erneute Audioprüfung oder aktuelle musikalische Freigabe.")
+                          "Ob ein Vorschlag am Ton geprüft ist, steht in seiner Zeile. "
+                          "Keine musikalische Freigabe.")
                 if missing:
                     status += f" {len(missing)} Quellen fehlen oder sind nicht lesbar; Export gesperrt."
                 self.status_bar.set_status(status)
@@ -6603,24 +6627,30 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         ungeprüften Kandidaten weiter, fertige Ergebnisse bleiben erhalten.
         """
         base, panel = self.current_generation_result, self.mix_tips_panel
+        wanted = self._requires_audio_verification()
         if self._candidate_check_worker is not None:
-            if self._candidate_check_worker.base is not base:
+            if self._candidate_check_worker.base is not base or not wanted:
                 self._stop_candidate_check()  # Der finished-Slot ruft wieder hierher.
             return
-        if (base is None or base is self._candidate_check_done or self._close_pending
+        if not wanted and panel._check_running:
+            panel.set_check_running(False)
+        if (not wanted or base is None or base is self._candidate_check_done or self._close_pending
                 or self._candidate_check_paused or self.run_state in ACTIVE_RUN_STATES
-                or panel._generation_result is not base or not self._requires_audio_verification()):
+                or panel._generation_result is not base):
             return
         if self._hearing_worker is not None or self._run_is_active():
             QTimer.singleShot(300, self._sync_candidate_check)  # Ein beendeter Lauf räumt noch auf.
             return
         from hpg_core.candidate_check import CandidateCheckWorker
-        worker = CandidateCheckWorker(
-            base, panel.checked_timings(), lambda: getattr(panel, "focus_index", None), self)
-        worker.checked.connect(
-            lambda *found: panel.note_check(*found)
-            if worker is self._candidate_check_worker and panel is self.mix_tips_panel
-            and panel._generation_result is base else None)
+        worker = CandidateCheckWorker(base, dict(panel._rejected_candidate_sources), panel._source_states,
+                                      lambda: getattr(panel, "focus_index", None), self)
+
+        def show(note, *found):
+            if (worker is self._candidate_check_worker and panel is self.mix_tips_panel
+                    and panel._generation_result is base):
+                note(*found)
+        worker.checked.connect(lambda *found: show(panel.note_check, *found))
+        worker.skipped.connect(lambda *found: show(panel.note_skip, *found))
         worker.finished.connect(self._on_candidate_check_finished)
         self._candidate_check_worker = worker
         panel.set_check_running(True)

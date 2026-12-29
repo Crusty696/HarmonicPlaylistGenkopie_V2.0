@@ -256,7 +256,7 @@ def ram_set(tmp_path, monkeypatch):
     write_source_manifest(root, "kandidaten", sink)
     calls = []
 
-    def synthetic_render(spec, output):
+    def synthetic_render(spec, output, *, keep_cue=False):
         # Dieser Guard ist der RED-Nachweis gegen den bisherigen Dateitransport.
         assert not isinstance(output, (str, Path)), "WAV-Dateischreiben verboten"
         calls.append(spec)
@@ -481,8 +481,8 @@ def test_native_receipt_digest_matches_actual_single_replay(ram_set, monkeypatch
     original = renderer.render_transition_clip
 
     buffers = []
-    def record_replay(spec, output):
-        original(spec, output)
+    def record_replay(spec, output, **kwargs):
+        original(spec, output, **kwargs)
         buffers.append(output.getvalue())
     monkeypatch.setattr(renderer, "render_transition_clip", record_replay)
     receipt = audit.audit_candidates(audit.prepare_candidate_inputs(root, cache)).as_dict()
@@ -610,8 +610,8 @@ def test_ratings_rechecked_after_audit_and_fit(ram_set, monkeypatch, when):
 
     if when == "during_audit":
         original = renderer.render_transition_clip
-        def render(*args):
-            original(*args)
+        def render(*args, **kwargs):
+            original(*args, **kwargs)
             mutate()
         monkeypatch.setattr(renderer, "render_transition_clip", render)
         with pytest.raises(ValueError):
@@ -750,10 +750,10 @@ def test_real_dsp_ram_replay_has_one_render_two_loads_and_actual_lags(ram_set, m
         signal = .4 * np.sin(2 * np.pi * 60 * phase) * np.exp(-phase * 35)
         return np.column_stack((signal, signal)).astype(np.float32)
 
-    def render(spec, output):
+    def render(spec, output, **kwargs):
         assert not isinstance(output, (Path, str))
         renders.append(spec)
-        return _REAL_RENDER(spec, output)
+        return _REAL_RENDER(spec, output, **kwargs)
 
     monkeypatch.setattr(renderer, "_load_segment", load)
     monkeypatch.setattr(renderer, "render_transition_clip", render)
