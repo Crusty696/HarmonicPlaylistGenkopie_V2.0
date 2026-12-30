@@ -250,6 +250,7 @@ from hpg_core.resource_limits import filter_library_tracks as apply_resource_lim
 from hpg_core.genres import TECHNO_WORLD, resolve_track_genre
 from hpg_core.ui.display_status import (
     count_heard_transitions,
+    default_transition_ratings_path,
     format_genre_display,
     format_genre_with_source,
     format_search_summary,
@@ -1599,8 +1600,23 @@ class LibraryPanel(QWidget):
                 continue
             path = os.path.normpath(path)
             if os.path.isdir(path):
-                self.set_folder_path(path)
+                if self.set_folder_path(path):
+                    event.acceptProposedAction()
+                else:
+                    event.ignore()
                 break
+
+    @staticmethod
+    def _is_hpg_folder(path):
+        folder = Path(os.path.realpath(path))
+        executable = sys.executable if getattr(sys, "frozen", False) else __file__
+        program = Path(os.path.realpath(executable)).parent
+        return (
+            folder == program or folder in program.parents
+            or (folder / "HarmonicPlaylistGenerator.exe").is_file()
+            or any((base / "main.py").is_file() and (base / "hpg_core" / "caching.py").is_file()
+                   for base in (folder, *folder.parents))
+        )
 
     def set_folder_path(self, path, *, folder_only=False):
         """Programmatically set folder path."""
@@ -1608,6 +1624,20 @@ class LibraryPanel(QWidget):
             if not os.access(path, os.R_OK):
                 self.info_label.setText(f"Keine Leseberechtigung: {path}")
                 return False
+            if self._is_hpg_folder(path):
+                # Die Wartung erhält ihre eigenen Ordner über die Kommandozeile.
+                if sys.argv[1:2] in (["--prepare-library"], ["--verify-library-cache"]):
+                    return False
+                answer = QMessageBox.warning(
+                    self, "HPG-Ordner als Musikordner?",
+                    f"{path}\n\nDieser Pfad umfasst HPG oder gehört zum Projekt. Die Analyse durchsucht auch "
+                    "alle Unterordner und kann dadurch Testdateien erfassen.\n\n"
+                    "Diesen Ordner trotzdem als Musikordner verwenden?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return False
             previous = self.current_folder
             self.current_folder = path
             self.info_label.setText(path)
@@ -4761,6 +4791,23 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         finite_number("target_energy", 0, 100, integer=True)
         finite_number("harmonic_strictness", 1, 10, integer=True)
         finite_number("genre_weight", 0, 100, integer=True)
+        for name in ("bpm_from", "bpm_to"):
+            if type(raw.get(name)) is int:
+                finite_number(name, 0, 300, integer=True)
+        values = raw.get("bpm_values")
+        if isinstance(values, str) and len(values) <= 32767:
+            try:
+                parse_bpm_values(values)
+            except ValueError:
+                pass
+            else:
+                state["bpm_values"] = values
+        genres = raw.get("genre_filter")
+        if isinstance(genres, list):
+            from hpg_core.genres import OTHER_WORLD, PSYTRANCE_WORLD
+            state["genre_filter"] = [
+                genre for genre in (TECHNO_WORLD, PSYTRANCE_WORLD, OTHER_WORLD) if genre in genres
+            ]
         playlist_length = raw.get("playlist_length")
         if type(playlist_length) is int and 0 <= playlist_length <= 1000:
             state["playlist_length"] = playlist_length
@@ -4768,7 +4815,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             state["energy_direction"] = raw["energy_direction"]
         for name in (
             "allow_experimental", "genre_mixing", "ai_enabled",
-            "target_energy_enabled", "verify_audio",
+            "target_energy_enabled", "verify_audio", "three_sets",
         ):
             if isinstance(raw.get(name), bool):
                 state[name] = raw[name]
@@ -4793,10 +4840,15 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             panel.bpm_tolerance_slider.setValue(state["bpm_tolerance"])
         if "playlist_length" in state:
             panel.playlist_length_box.setValue(state["playlist_length"])
+        if "bpm_values" in state:
+            panel.track_filter.bpm_values.setText(state["bpm_values"])
+        panel.track_filter.restore_genres(state.get("genre_filter", []))
         if "energy_direction" in state:
             advanced.energy_direction.setCurrentIndex(advanced.energy_direction.findData(state["energy_direction"]))
         for name, control in (
             ("analysis_workers", panel.analysis_workers_box),
+            ("bpm_from", panel.track_filter.bpm_from),
+            ("bpm_to", panel.track_filter.bpm_to),
             ("peak_position", advanced.peak_position_slider),
             ("target_energy", advanced.target_energy_slider),
             ("harmonic_strictness", advanced.harmonic_strictness),
@@ -4807,6 +4859,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         for name, control in (
             ("allow_experimental", advanced.allow_experimental),
             ("verify_audio", panel.verify_audio_box),
+            ("three_sets", panel.three_sets_box),
             ("genre_mixing", advanced.genre_mixing),
             ("target_energy_enabled", advanced.target_energy_enabled),
         ):
@@ -4838,6 +4891,11 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             panel.playlist_length_box.valueChanged,
             panel.bpm_tolerance_slider.valueChanged,
             panel.verify_audio_box.toggled,
+            panel.three_sets_box.toggled,
+            panel.track_filter.genres_changed,
+            panel.track_filter.bpm_from.valueChanged,
+            panel.track_filter.bpm_to.valueChanged,
+            panel.track_filter.bpm_values.textChanged,
             panel.analysis_workers_box.valueChanged,
             advanced.energy_direction.currentTextChanged,
             advanced.peak_position_slider.valueChanged,
@@ -4866,6 +4924,11 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             "playlist_length": panel.playlist_length_box.value(),
             "bpm_tolerance": panel.bpm_tolerance_slider.value(),
             "verify_audio": panel.verify_audio_box.isChecked(),
+            "three_sets": panel.three_sets_box.isChecked(),
+            "genre_filter": panel.track_filter.persistent_genres(),
+            "bpm_from": panel.track_filter.bpm_from.value(),
+            "bpm_to": panel.track_filter.bpm_to.value(),
+            "bpm_values": panel.track_filter.bpm_values.text(),
             "analysis_workers": panel.analysis_workers_box.value(),
             "energy_direction": advanced.energy_direction.currentData(),
             "peak_position": advanced.peak_position_slider.value(),
@@ -5952,7 +6015,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         except (TypeError, ValueError):
             QMessageBox.warning(self, "Übergang bewerten", "Bewertungsquelle enthält ungültige Werte.")
             return
-        data_path = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)) / "transition_ratings.json"
+        data_path = default_transition_ratings_path()
+        if data_path is None:
+            QMessageBox.warning(self, "Übergang bewerten", "Bewertungsordner ist nicht verfügbar.")
+            return
         from hpg_core.hearing_ratings import TRANSITION_RATINGS_FORMAT, TRANSITION_RATINGS_KEYS
 
         def load_records():
@@ -8980,6 +9046,24 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         event.accept()
 
 
+def _prepare_user_history(app):
+    """Vor dem ersten Fenster alle Starter auf denselben Qt-Datenordner legen."""
+    location = QStandardPaths.StandardLocation.AppDataLocation
+    legacy = QStandardPaths.writableLocation(location)
+    app.setApplicationName("HPG")
+    app.setProperty("hpgHistoryDirectory", None)
+    override = os.environ.get("HPG_PLAYLIST_HISTORY_FILE")
+    if override:
+        # Isolierte Läufe dürfen keine Migration im Benutzerprofil auslösen.
+        app.setProperty("hpgHistoryDirectory", str(Path(override).absolute().parent))
+        return
+    from hpg_core.user_history import migrate_history
+    target = QStandardPaths.writableLocation(location)
+    if not target or Path(target).name != "HPG":
+        raise OSError("Gemeinsamer HPG-Datenordner ist nicht verfügbar.")
+    migrate_history(Path(target).parent, legacy_dir=Path(legacy) if legacy else None)
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--hpg-native-smoke":
         from hpg_core.hearing_smoke import run as native_smoke
@@ -9038,6 +9122,14 @@ if __name__ == "__main__":
         sys.exit(0 if len(smoke_tracks) == len(smoke_paths) else 1)
 
     app = QApplication(sys.argv)
+    try:
+        _prepare_user_history(app)
+    except (OSError, ValueError) as error:
+        logger.exception("Historien konnten nicht zusammengeführt werden")
+        if "--exit-when-done" not in sys.argv:
+            QMessageBox.critical(None, "HPG-Historien", f"Übernahme fehlgeschlagen. "
+                                 f"Die bisherigen Dateien bleiben erhalten.\n{error}")
+        sys.exit(1)
 
     # Globaler EventFilter, um Tooltips unendlich lange anzuzeigen (Kundenwunsch)
     tooltip_filter = ToolTipEventFilter(app)

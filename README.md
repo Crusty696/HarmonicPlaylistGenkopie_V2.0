@@ -1,4 +1,4 @@
-# Harmonic Playlist Generator (HPG) v3.7.2
+# Harmonic Playlist Generator (HPG) v3.7.3
 
 Windows-App auf Basis von PyQt6 zur Vorbereitung harmonischer DJ-Sets.
 HPG analysiert ausgewählte Musik, bewertet Trackpaarungen und Mixpunkte,
@@ -43,6 +43,17 @@ angelegt und den Pins in [requirements.txt](requirements.txt) entsprechend
 eingerichtet; Installationen benötigen im Agentenauftrag eine ausdrückliche Freigabe.
 
 ## Arbeitsablauf
+
+HPG merkt sich die zuletzt verwendeten Filter einschließlich Richtung, BPM und
+Drei-Set-Auswahl. Vor der Verwendung des HPG-Projektordners als Musikquelle
+erscheint eine Rückfrage.
+
+Unter Windows verwenden EXE, Python und Pythonw gemeinsam `%APPDATA%\HPG`.
+Beim ersten Start übernimmt HPG die vorhandenen Playlisthistorien und
+Übergangsbewertungen. Die ursprünglichen Dateien bleiben erhalten. Für gleiche
+Übergänge zählt der höhere bisherige Zähler. Die jüngste Titelliste bestimmt
+die Wiederholungssperre. Die Analysedatenbanken unter `%LOCALAPPDATA%\HPG`
+bleiben davon getrennt.
 
 1. Musikordner auswählen; Originaldateien bleiben am Quellort.
 2. Analysieren oder passende vorhandene Analysen wiederverwenden. Frische

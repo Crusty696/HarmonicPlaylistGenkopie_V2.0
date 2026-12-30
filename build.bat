@@ -2,13 +2,13 @@
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 REM =========================================================
-REM Harmonic Playlist Generator v3.7.2 - Build Script
+REM Harmonic Playlist Generator v3.7.3 - Build Script
 REM One-Click Build: Creates standalone Windows executable
 REM =========================================================
 
 echo.
 echo ========================================================
-echo   Harmonic Playlist Generator v3.7.2 - BUILD SCRIPT
+echo   Harmonic Playlist Generator v3.7.3 - BUILD SCRIPT
 echo ========================================================
 echo.
 

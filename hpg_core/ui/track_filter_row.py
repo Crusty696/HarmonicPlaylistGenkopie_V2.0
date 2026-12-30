@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 
+from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout,
 )
@@ -32,11 +33,14 @@ class TrackFilterRow(_ButtonControl):
     Stelle. Der Knopf nennt die aktiven Filter auch im eingeklappten Zustand.
     """
 
+    genres_changed = pyqtSignal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._buttons: dict[str, QPushButton] = {}
         # Auswahl, die waehrend des Lesens eines neuen Ordners keine Knoepfe hat.
         self._remembered: set[str] = set()
+        self._restored: set[str] = set()
         self._mixed: list[str] = []
         self.toggle = QPushButton()
         self.toggle.setCheckable(True)
@@ -54,6 +58,7 @@ class TrackFilterRow(_ButtonControl):
         bpm.addWidget(QLabel("und/oder feste Werte"))
         self.bpm_values = QLineEdit()
         self.bpm_values.setPlaceholderText("z. B. 140, 145")
+        self.bpm_values.setToolTip("Werte mit Komma oder Leerzeichen trennen. Dezimalpunkt verwenden, z. B. 142.5.")
         self.bpm_values.setAccessibleName("Feste BPM-Werte")
         self.bpm_values.setMaximumWidth(180)
         bpm.addWidget(self.bpm_values)
@@ -122,15 +127,28 @@ class TrackFilterRow(_ButtonControl):
         self.genre_label.setText("Richtung: wird gelesen … (bis dahin alle)")
         self._update_toggle()
 
+    def restore_genres(self, genres: list[str]) -> None:
+        """Die erste Cacheantwort darf eine gespeicherte Richtung nicht abwählen."""
+        self._restored = set(genres)
+
+    def persistent_genres(self) -> list[str]:
+        """Auch während eines Ordnerwechsels die noch ausstehende Wahl sichern."""
+        return sorted(self._restored | self._remembered | set(self.selected_genres()))
+
     def set_tracks(self, tracks, *, same_library: bool = False) -> None:
         """Knoepfe je Richtung bauen; die Auswahl bleibt erhalten.
 
         ``same_library``: dieselbe Sammlung ist nur vollstaendiger bekannt.
         """
-        selected = set(self.selected_genres())
-        keep = selected if same_library else ()
+        previous = self.persistent_genres()
+        selected = set(self.selected_genres()) | self._restored
+        keep = selected.copy() if same_library else self._restored
+        self._restored = set()
         if not same_library:
             selected |= self._remembered
+            if not tracks:
+                # Ohne Cachetreffer ist noch offen, welche Richtungen vorkommen.
+                keep = selected
         self._remembered = set()
         self._clear_buttons()
         self._mixed = mixed_worlds(tracks)
@@ -140,6 +158,7 @@ class TrackFilterRow(_ButtonControl):
             button.setCheckable(True)
             button.setChecked(name in selected)
             button.toggled.connect(self._update_toggle)
+            button.toggled.connect(lambda _checked: self.genres_changed.emit())
             self._grid.addWidget(button, *divmod(index, _COLUMNS))
             self._buttons[name] = button
         self.genre_label.setText(
@@ -147,6 +166,8 @@ class TrackFilterRow(_ButtonControl):
             else "Richtung: erscheint, sobald die Sammlung analysiert ist (bis dahin alle)"
         )
         self._update_toggle()
+        if self.persistent_genres() != previous:
+            self.genres_changed.emit()
 
     def selected_genres(self) -> list[str]:
         return [name for name, button in self._buttons.items() if button.isChecked()]

@@ -160,16 +160,19 @@ def _norm_path(path: object) -> str:
 def default_transition_ratings_path() -> Path | None:
     """Liest den Standardpfad der gespeicherten Uebergangsbewertungen."""
     try:
-        from PyQt6.QtCore import QStandardPaths
+        from PyQt6.QtCore import QCoreApplication, QStandardPaths
 
-        base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+        app = QCoreApplication.instance()
+        base = (app.property("hpgHistoryDirectory") if app else None) or (
+            QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+        )
         if base:
             return Path(base) / "transition_ratings.json"
     except Exception:
         pass
     appdata = os.environ.get("APPDATA", "")
     if appdata:
-        return Path(appdata) / "transition_ratings.json"
+        return Path(appdata) / "HPG" / "transition_ratings.json"
     return None
 
 
