@@ -114,6 +114,7 @@ def shift_cues(cues, offset_ms: float, *, duration: float = float("inf")):
 
 def pick_kick_rich_starts(
     energy, span: float = WINDOW_SECONDS, count: int = BEATGRID_MIN_WINDOWS,
+    *, exclude=(),
 ) -> tuple[float, ...] | None:
     """Waehlt ``count`` ueberlappungsfreie Starts, verteilt ueber den Track.
 
@@ -121,7 +122,8 @@ def pick_kick_rich_starts(
     (``eligible_starts``). ``None``, wenn weniger als ``count`` getrennte
     Fenster existieren; dann bleibt der Track ungemessen statt geraten.
     """
-    eligible = sorted(eligible_starts(energy, span))
+    eligible = sorted(start for start in eligible_starts(energy, span)
+                      if all(abs(start - used) >= span for used in exclude))
     if len(eligible) < count:
         return None
     chosen: list[int] = []
@@ -133,7 +135,16 @@ def pick_kick_rich_starts(
                 chosen.append(start)
                 break
     if len(chosen) != count:
-        return None
+        # Die Quantile können ein passendes Fensterpaar zerschneiden.
+        # Bei gleicher Länge lässt der früheste freie Start maximalen Restplatz.
+        chosen.clear()
+        for start in eligible:
+            if not chosen or start - chosen[-1] >= span:
+                chosen.append(start)
+                if len(chosen) == count:
+                    break
+        if len(chosen) != count:
+            return None
     return tuple(float(start) for start in sorted(chosen))
 
 

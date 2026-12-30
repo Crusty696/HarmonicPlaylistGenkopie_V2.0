@@ -19,6 +19,7 @@ from .downbeat import (
     BEATGRID_MAX_INTERVAL_DEVIATION,
     BEATGRID_MIN_WINDOWS,
     DOWNBEAT_RELIABLE_MIN,
+    EXACT_BEAT_SYNC_TOLERANCE_SECONDS,
 )
 
 _MAX_FIT_ERROR_SECONDS = 0.010   # 95 % aller Modellbeats, ein Modellfeld
@@ -113,7 +114,7 @@ def _model_downbeat(beat_windows, beats, numbers):
     return one, min(share, 0.99)
 
 
-def fit_model_grid(beat_windows, audio, sr) -> ModelGrid | None:
+def fit_model_grid(beat_windows, audio, sr, *, attack_windows=None) -> ModelGrid | None:
     """None, sobald Schlaege oder Takt-Eins unsicher sind oder das Tempo schwankt.
 
     ``audio`` ist das ganze Lied; seine Abschnittswechsel bestimmen die Takt-Eins.
@@ -146,6 +147,16 @@ def fit_model_grid(beat_windows, audio, sr) -> ModelGrid | None:
     error = np.abs(times - (offset + numbers * period))
     if float(np.percentile(error, 95)) > _MAX_FIT_ERROR_SECONDS:
         return None
+    if attack_windows is not None:
+        refined = _fit_attack_times(attack_windows, sr, period, offset)
+        if refined is None:
+            return None
+        period, offset = refined
+        # Dieselben Modellschläge mit denselben Nummern müssen weiter passen.
+        error = np.abs(times - (offset + numbers * period))
+        if (abs(60.0 / period / rough - 1.0) > _MAX_TEMPO_DRIFT
+                or float(np.percentile(error, 95)) > _MAX_FIT_ERROR_SECONDS):
+            return None
     downbeat = (section_downbeat(audio, sr, period, offset)
                 or _model_downbeat(beat_windows, beats, numbers))
     if downbeat is None:
@@ -153,3 +164,40 @@ def fit_model_grid(beat_windows, audio, sr) -> ModelGrid | None:
     one, confidence = downbeat
     anchor = float((offset + one * period) % (4.0 * period))
     return ModelGrid(round(float(60.0 / period), 3), anchor, confidence, len(beats))
+
+
+def _fit_attack_times(windows, sr, period, offset):
+    """Nur eine gemeinsame Gerade durch alle drei gemessenen Anschläge.
+
+    Die Phase der Faltung gilt für die Fenstermitte. Modellzeiten bestimmen
+    die Schlagnummer, niemals die genaue Lage des Anschlags. Die Bestätigung
+    außerhalb dieser Fenster übernimmt der Aufrufer.
+    """
+    from .downbeat import validate_beatgrid_windows
+    from .grid_evidence import MAX_CONSTANT_OFFSET_MS
+
+    if len(windows) != BEATGRID_MIN_WINDOWS:
+        return None
+    measurement = validate_beatgrid_windows(
+        windows, sr, 60. / period, anchor=offset % period,
+        collect_diagnostics=True, phase_method="native_attack_v1")
+    if (measurement.windows_checked != BEATGRID_MIN_WINDOWS
+            or len(measurement.window_diagnostics) != BEATGRID_MIN_WINDOWS):
+        return None
+    indices, attacks = [], []
+    for row in measurement.window_diagnostics:
+        if (row.signed_phase_error_ms is None
+                or not abs(row.signed_phase_error_ms) <= MAX_CONSTANT_OFFSET_MS):
+            return None
+        middle = row.offset_seconds + row.duration_seconds / 2
+        number = round((middle - offset) / period)
+        indices.append(number)
+        attacks.append(offset + number * period + row.signed_phase_error_ms / 1000.)
+    if len(set(indices)) != BEATGRID_MIN_WINDOWS:
+        return None
+    slope, intercept = np.polyfit(indices, attacks, 1)
+    residual = np.abs(np.asarray(attacks) - (intercept + slope * np.asarray(indices)))
+    if (not np.isfinite(residual).all() or abs(slope / period - 1.) > _MAX_TEMPO_DRIFT
+            or max(residual) > EXACT_BEAT_SYNC_TOLERANCE_SECONDS):
+        return None
+    return slope, intercept

@@ -52,6 +52,21 @@ def test_no_windows_for_silence_or_short_tracks():
     assert pick_kick_rich_starts(np.ones(10)) is None
 
 
+def test_exactly_three_windows_fit_only_from_the_first_second():
+    # Die Quantile wählen 1 und 17, danach fehlt eine Sekunde.
+    assert pick_kick_rich_starts(np.ones(48)) == (0.0, 16.0, 32.0)
+    assert pick_kick_rich_starts(np.ones(47)) is None
+
+
+def test_earliest_fallback_skips_weak_seconds():
+    energy = np.r_[np.ones(24), 0.0, np.ones(32)]
+    assert pick_kick_rich_starts(energy) == (0.0, 25.0, 41.0)
+
+
+def test_successful_quantile_selection_is_preserved():
+    assert pick_kick_rich_starts(np.ones(97)) == (4.0, 40.0, 76.0)
+
+
 def test_exact_grid_is_aligned():
     audio = _track()
     starts = kick_rich_starts_for_audio(audio, SR)

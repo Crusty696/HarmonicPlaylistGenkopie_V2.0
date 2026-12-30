@@ -2281,12 +2281,23 @@ def _build_model_grid(file_path, duration, y, sr):
 
     Beatmodelle nur an kickreichen Fenstern; ein gemeinsames Raster wird erst
     uebernommen, wenn die Attack-Messung an denselben Fenstern die 6-ms-Grenze
-    haelt (ein in allen Fenstern gleicher Versatz wird eingerechnet). Sonst
-    None, dann gilt unveraendert der bisherige Audiopfad.
+    haelt (ein in allen Fenstern gleicher Versatz wird eingerechnet).
+    Bei Nachmessung des Tempos müssen auch drei unabhängige Fenster passen.
     """
     from .ai_models.native_evidence_energy import source_energy
     from .grid_evidence import evaluate_grid, pick_kick_rich_starts
     from .model_grid import fit_model_grid
+
+    def read_clips(offsets):
+        clips = []
+        for start in offsets:
+            audio, rate = _load_analysis_audio(
+                file_path, sr=sr, offset=start, duration=_BEATGRID_WINDOW_SECONDS)
+            if rate != sr or len(audio) != round(sr * _BEATGRID_WINDOW_SECONDS):
+                raise ValueError("Unvollständiges Modellraster-Fenster")
+            clips.append((start, np.asarray(audio)))
+        return clips
+
     try:
         energy = source_energy(file_path, duration, y, sr, _load_analysis_audio)
         starts = pick_kick_rich_starts(energy, _BEATGRID_WINDOW_SECONDS)
@@ -2294,28 +2305,38 @@ def _build_model_grid(file_path, duration, y, sr):
             return None
         beat_windows = _collect_beat_windows(file_path, duration, y, sr, window_starts=starts)
         grid = fit_model_grid(beat_windows, y, sr)
-        if grid is None:
+        controls = pick_kick_rich_starts(energy, _BEATGRID_WINDOW_SECONDS, exclude=starts)
+        if grid is None and not controls:
             return None
-        clips, rate = [], None
-        for start in starts:
-            audio, loaded_sr = _load_analysis_audio(
-                file_path, sr=sr, offset=float(start), duration=_BEATGRID_WINDOW_SECONDS)
-            rate = int(loaded_sr)
-            clips.append((float(start), np.asarray(audio)))
-        evidence = evaluate_grid(clips, rate, grid.bpm, grid.anchor_s)
-        if evidence.method != 'native_attack_v1' or evidence.verdict not in {'aligned', 'constant_offset'}:
-            return None
-        anchor = grid.anchor_s
-        if evidence.verdict == 'constant_offset':
-            anchor = (anchor + evidence.offset_ms / 1000.0) % (4 * 60.0 / grid.bpm)
-        details = {}
-        validation = _validate_track_beatgrid(
-            file_path, duration, grid.bpm, anchor, head_audio=y, head_sr=sr,
-            diagnostics=details, window_starts=starts, phase_method='native_attack_v1')
+        clips = read_clips(starts)
+        evidence = evaluate_grid(clips, sr, grid.bpm, grid.anchor_s) if grid else None
+        if (evidence and evidence.method == 'native_attack_v1'
+                and evidence.verdict in {'aligned', 'constant_offset'}):
+            anchor = grid.anchor_s
+            if evidence.verdict == 'constant_offset':
+                anchor = (anchor + evidence.offset_ms / 1000.0) % (4 * 60.0 / grid.bpm)
+        else:
+            if not controls:
+                return None
+            refined = fit_model_grid(beat_windows, y, sr, attack_windows=clips)
+            if refined is None:
+                return None
+            if grid is not None:
+                # Die Feinkorrektur darf keine andere Takt-Eins wählen.
+                bar = 4 * 60. / grid.bpm
+                if abs((refined.anchor_s - grid.anchor_s + bar/2) % bar - bar/2) >= bar/8:
+                    return None
+            grid, anchor = refined, refined.anchor_s
+            clips.extend(read_clips(controls))
+            clips.sort(key=lambda item: item[0])
+        details = {'decode_failures': []}
+        validation = validate_beatgrid_windows(
+            clips, sr, grid.bpm, anchor=anchor, collect_diagnostics=True,
+            phase_method='native_attack_v1')
     except (OSError, RuntimeError, ValueError, sf.LibsndfileError) as error:
         logger.warning('Eigenes Modellraster nicht moeglich: %s', type(error).__name__)
         return None
-    if validation.status != 'verified' or details.get('decode_failures'):
+    if validation.status != 'verified' or validation.windows_checked != len(clips):
         return None
     decision = dict(
         source='audio', method='model_grid', anchor_s=float(anchor),
@@ -2329,6 +2350,41 @@ def _build_model_grid(file_path, duration, y, sr):
         float(anchor), grid.confidence, 'audio', validation, diagnostic, details, decision, None))
 
 
+def _recover_audio_phase(song, sr, bpm):
+    """Drei Bassphasen bestimmen den Kandidaten, drei bleiben zur Kontrolle."""
+    from .grid_evidence import pick_kick_rich_starts, second_energy
+
+    span = _BEATGRID_WINDOW_SECONDS
+    count = 2 * BEATGRID_MIN_WINDOWS
+    if (not math.isfinite(bpm) or bpm <= 0 or sr <= 300 or song is None
+            or len(song) < count * span * sr):
+        return None
+    starts = pick_kick_rich_starts(second_energy(song, sr), span, count)
+    if not starts:
+        return None
+    clips = [(start, song[round(start * sr):round((start + span) * sr)])
+             for start in starts]
+    period = 60. / bpm
+    phases = []
+    for start, clip in clips[:BEATGRID_MIN_WINDOWS]:
+        phase, lock = _beat_phase_from_fold(clip, sr, period)
+        if (phase is None or not math.isfinite(phase)
+                or not BEATGRID_MIN_FOLD_LOCK <= lock <= 1.):
+            return None
+        phases.append((start + phase) % period)
+    # Kreismedian auch bei einem Phasensprung über die Periodengrenze.
+    diffs = (np.asarray(phases) - phases[0] + period/2) % period - period/2
+    candidate = float((phases[0] + np.median(diffs)) % period)
+    for method in ('bass_fold', 'native_attack_v1'):
+        result = validate_beatgrid_windows(
+            clips, sr, bpm, anchor=candidate, collect_diagnostics=True, phase_method=method)
+        if result.status != 'verified' or result.windows_checked != count:
+            return None
+        if method == 'bass_fold':
+            bass = result
+    return candidate, bass
+
+
 def _settle_audio_downbeat(anchor_result, bpm, song, sr):
     """Prueft die geschaetzte Takt-Eins an den Abschnittswechseln des ganzen Lieds.
 
@@ -2337,9 +2393,25 @@ def _settle_audio_downbeat(anchor_result, bpm, song, sr):
     weiter. Rekordbox- und Modellraster kommen unveraendert zurueck.
     """
     anchor, _, source, validation, diagnostic, details, decision, _ = anchor_result
-    if (source != 'audio' or validation.status != 'verified'
-            or decision['method'] not in {'dsp', 'neural_audio'}):
+    if source != 'audio' or decision['method'] not in {'dsp', 'neural_audio'}:
         return anchor_result
+    if validation.status != 'verified':
+        # Kein Ersatz für widersprüchliche Modelle oder eine vorhandene Referenz.
+        neural = decision['neural']
+        if (decision['method'] != 'dsp' or decision.get('reference') is not None
+                or validation.reason != 'missingreference' or details.get('decode_failures')
+                or neural['transient'] or neural['reason'] != 'insufficient_evidence'
+                or diagnostic.get('reason') not in {'fold_alignment', 'incommensurate'}):
+            return anchor_result
+        try:
+            recovered = _recover_audio_phase(song, sr, bpm)
+        except (ValueError, ArithmeticError) as exc:
+            logger.debug('Unvollständige Phasenmessung: %s', exc)
+            return anchor_result
+        if recovered is None:
+            return anchor_result
+        anchor, validation = recovered
+        diagnostic = dict(retry_reason=diagnostic['reason'], phase_seconds=anchor)
     from .model_grid import section_downbeat
     period = 60.0 / bpm
     downbeat = section_downbeat(song, sr, period, anchor)
@@ -3098,6 +3170,12 @@ def _resolve_track_anchor(file_path, duration, bpm, y, sr, rekordbox_grid,
     if not rekordbox_grid and reference is None and not details.get('decode_failures'):
         validation = _check_audio_phase_evidence(
             file_path, duration, bpm, anchor, y, sr, validation)
+    # (0, 0) nach abgebrochener Schätzung ist kein gemessener Taktanfang.
+    # Ein am Ton tatsächlich bestätigter Nullpunkt bleibt für die Taktwahl erhalten.
+    if (anchor == confidence == 0 and diagnostic.get('reason') in
+            {'fold_alignment', 'incommensurate'} and validation.status != 'verified'
+            and not details.get('decode_failures')):
+        validation = BeatgridValidation('unverifiable', 0, -1., 'missingreference')
     neural = dict(reason='no_candidates', transient=bool(details.get('decode_failures') or
         (reference and reference['measurement']['grid']['decode_failures'])), windows=[], candidate_anchor_s=None)
     phase_grid = reference['measurement']['grid'] if reference else None
