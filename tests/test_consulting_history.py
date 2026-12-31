@@ -153,6 +153,8 @@ def test_concurrent_history_meeting_quota_becomes_before(fixed_history, monkeypa
     assert set(map(song_key, window.playlist)) == set(map(song_key, next_tracks))
     assert load_last_songs(history) == tuple(map(song_key, window.playlist))
     assert load_last_songs(history, before=True) == expected
+    assert "7 von 15 Titeln waren schon in der letzten Liste" in status
+    assert "Die letzte Liste hat sich während der Suche geändert." in status
 
 
 @pytest.mark.parametrize("timeout", [False, True], ids=["damaged", "timeout"])

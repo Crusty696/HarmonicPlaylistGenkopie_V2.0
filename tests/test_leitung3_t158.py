@@ -36,3 +36,27 @@ def test_live_target_and_both_progress_bars(qtbot, monkeypatch, resort, target):
     worker.selection_progress.emit(1, None)
     assert window.playlist_panel.live_table.rowCount() == 1
     assert upper.value() == status.progress_bar.value() == 99
+
+
+@pytest.mark.parametrize("length", [0, 3])
+def test_live_target_counts_distinct_songs_after_worker_selection(qtbot, monkeypatch, tmp_path, length):
+    from tests.fixtures.track_factories import make_track
+
+    window = _window(qtbot, monkeypatch)
+    source = [make_track(filePath=str(tmp_path / f"{i}.wav"), fileName=f"{i}.wav", title=title)
+              for i, title in enumerate(("Start", "End", "Alias"))]
+    source[0]._pcm_identity = source[2]._pcm_identity = "ab" * 32
+    window.analyzed_raw_tracks = source
+    window._run_settings = dict(strategy="Harmonic Flow", bpm_tolerance=2., advanced_params={},
+                                playlist_length=length, verify_audio=False, scoring_context={})
+    monkeypatch.setattr(main.PlaylistGenerationWorker, "start", lambda self: None)
+    window.on_ai_worker_finished(ai_completed=False)
+    worker = window.playlist_worker
+    observations = []
+    worker.selection_progress.connect(
+        lambda size, track: observations.append((size, window.status_bar.status_label.text())))
+    monkeypatch.setattr(window, "_on_playlist_generation_done", lambda *_: None)
+    worker.run()
+    assert observations and observations[-1][0] == 2
+    assert "2 von 2 Titeln" in observations[-1][1]
+    assert window.status_bar.progress_bar.value() == 99

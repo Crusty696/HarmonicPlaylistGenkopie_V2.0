@@ -64,16 +64,18 @@ def test_playlist_length_rejects_non_integer_and_out_of_range(value):
         validate_playlist_length(value)
 
 
-def test_all_preserves_existing_track_input_exactly():
+def test_all_selects_one_valid_copy_without_modifying_input():
     first = _track("first")
     duplicate = _track("first")
     invalid = _track("invalid", float("nan"))
 
-    selected, report = select_tracks([first, duplicate, invalid], 0)
+    tracks = [first, duplicate, invalid]
+    selected, report = select_tracks(tracks, 0)
 
-    assert selected == [first, duplicate, invalid]
+    assert selected == [first]
+    assert tracks == [first, duplicate, invalid]
     assert report.requested is None
-    assert report.selected == 3
+    assert report.eligible == report.selected == 1
 
 
 @pytest.mark.parametrize("bad", [True, "120", 10 ** 400, None, float("nan")])
@@ -158,6 +160,11 @@ def test_ranking_refresh_reuses_current_membership_with_fresh_track_objects():
 def test_ranking_refresh_fails_closed_when_a_current_track_is_missing():
     with pytest.raises(ValueError, match="fehlt im aktuellen Analyselauf"):
         retain_membership([_track("a")], [_track("missing")])
+
+
+def test_refresh_retains_repeated_positions_from_one_updated_file():
+    a, b = _track("a"), _track("b")
+    assert retain_membership([a, b], [_track("a"), _track("b"), _track("a")]) == [a, b, a]
 
 
 def test_successful_export_updates_history_atomically(tmp_path):
@@ -264,6 +271,7 @@ def test_possessive_in_the_remix_name_is_ignored(mark):
     ("Song feat. Guest - West Remix (Extended Mix)", "Song feat. Guest - East Remix (Extended Mix)"),
     ("Song", "Song feat. Guest West Remix", "Song feat. Guest East Rework"),
     ("(Dio S Remix)", "(Dio Remix)"),
+    ("Song (feat. X Remix)", "Song", "Song (feat. Y Remix)"),
     ("(feat. Guest)", "(feat. Other)", "Defeat"),
 ])
 def test_different_songs_stay_different(titles):

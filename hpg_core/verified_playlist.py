@@ -30,8 +30,8 @@ from .playlist import (
 )
 from .playlist_results import PlaylistGenerationResult, TrackOccurrence, TransitionPlan
 from .playlist_selection import (
-    _eligible_unique, check_new_songs, check_song_list, direction_fits, required_new,
-    song_key, song_pool, transition_history_key,
+    check_new_songs, check_song_list, direction_fits, required_new,
+    expand_song_keys, song_export_history, song_key, song_pool, transition_history_key,
 )
 from .playlist_search import (
     NETWORK_TRACKS_PER_POSITION, SearchWinner, beam_orders, key_code, key_fault, key_issue, key_issues, key_stats,
@@ -802,6 +802,13 @@ def propose_transition_repair(base, index, action, library, cancel_check=None, *
     suffix = base.occurrences[index + 1:]
     songs = [song_key(track) for track in base.tracks]
     blocked = {*songs, *excluded}
+    if action != "reorder":
+        # Auch ein gespeichertes Set kann einen anderen Titel als die
+        # identische Tonspur in der aktuellen Bibliothek tragen.
+        library = tuple(library)
+        catalog = (*base.tracks, *library)
+        previous = expand_song_keys(catalog, previous)
+        blocked = set(expand_song_keys(catalog, blocked))
     after = len(songs) + 1
     if action == "insert" and previous:
         new_with_bridge = after - sum(song in previous for song in songs)
@@ -1105,13 +1112,20 @@ def generate_verified_set(tracks, length, tolerance, context, choices, cancel_ch
     # nur zwischen denselben, unverändert aufeinanderfolgenden Titeln bleiben.
     retained_issues = key_issues(preferred[1:], settings) if repairing else set()
     predecessor = prefix_tracks[-1] if prefix_tracks else None
-    if start_track is not None:
-        # An anchored repair may start from an existing set with repeated titles.
+    if start_track is not None or (keep_all and not fixed):
+        # Existing sets can deliberately contain the very same file twice.
         pool = [track for track in tracks if is_valid_bpm(getattr(track, "bpm", None))]
     elif previous_songs is not None:
+        previous_songs = expand_song_keys(tracks, previous_songs)
         pool = song_pool(tracks, anchored=length > 1)
+        if history:
+            history = song_export_history(tracks, pool, history)
     else:
-        pool = _eligible_unique(tracks)
+        pool = song_pool(tracks)
+        # Der Aufrufer kann für „Alle“ auch die vollständige Dateizahl
+        # übergeben. Die gewünschte Länge zählt dann verschiedene Songs.
+        if length == len(tracks):
+            length = len(pool)
     if length == 0:
         length = len(pool)
         if not pool:

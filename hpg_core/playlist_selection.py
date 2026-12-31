@@ -20,7 +20,7 @@ from unicodedata import normalize
 
 from .caching import file_lock
 from .genres import resolve_track_genre
-from .models import is_valid_bpm
+from .models import is_nonnegative_finite, is_valid_bpm
 
 HISTORY_VERSION = 1
 MAX_PLAYLIST_LENGTH = 1000
@@ -64,8 +64,8 @@ def _artist_title_key(artist: str, title: str) -> str:
 def song_key(track: object) -> str:
     """Derselbe Song in jeder Datei: Interpret und Titel, sonst der Dateipfad.
 
-    Gemessen an 2524 Titeln: 99 Songs liegen mehrfach vor, meist als MP3 und
-    AIFF. Interpret und Titel erkennen sie alle, eine Dateiprüfsumme nur 6.
+    Für Kopien mit abweichenden Tags prüft song_groups zusätzlich die
+    Identität des dekodierten Tons. Der bisherige Historienschlüssel bleibt lesbar.
     Ein Gast im Titel zählt nicht, wenn er klar bis zur nächsten Klammer reicht,
     ein Besitz-s nicht in einer Klammer, die auf „Mix“ oder „Remix“ endet.
     Sonst bleibt die Schreibweise.
@@ -78,13 +78,57 @@ def song_key(track: object) -> str:
         if name == "artist":
             short = re.sub(_GUEST, " ", text)
         else:
-            short = re.sub(_GUEST + r"(?:(?!\s[-–—]\s)[^()\[\]])*(?=[()\[\]])", " ", text)
+            short = re.sub(_GUEST + r"(?:(?!\s[-–—]\s|\b(?:re)?mix\b)[^()\[\]])*(?=[()\[\]])", " ", text)
             short = re.sub(r"(?<=\w)['’]s\b(?=[^()\[\]]*\b(?:re)?mix\s*[)\]])", "", short)
         names.append(" ".join(re.findall(r"\w+", short) or re.findall(r"\w+", text)))
     if (not all(names) or names[0] in {"unknown", "unknown artist"}
             or names[1] in {"unknown", "unknown title", "unknown track"}):
         return _track_id(track)
     return _artist_title_key(*names)
+
+
+def song_identities(track: object) -> frozenset[str]:
+    """Bisheriger Titelschlüssel und gegebenenfalls der Beleg für identisches PCM."""
+    identities = {song_key(track)}
+    digest = getattr(track, "_pcm_identity", None)
+    if isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        identities.add("pcm:" + digest.lower())
+    return frozenset(identities)
+
+
+def song_groups(tracks: Sequence[object]) -> list[list[object]]:
+    """Verbinde alle Kopien, auch wenn eine Datei zwei bisher getrennte Gruppen verknüpft."""
+    parent = list(range(len(tracks)))
+    first: dict[str, int] = {}
+
+    def root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for index, track in enumerate(tracks):
+        for identity in song_identities(track):
+            left, right = root(index), root(first.setdefault(identity, index))
+            parent[max(left, right)] = min(left, right)
+
+    # Erst nach allen Verknüpfungen sammeln, damit auch bei Gleichstand die
+    # Reihenfolge der Eingabe entscheidet.
+    groups: dict[int, list[object]] = {}
+    for index, track in enumerate(tracks):
+        groups.setdefault(root(index), []).append(track)
+    return list(groups.values())
+
+
+def expand_song_keys(tracks: Sequence[object], keys: Collection[str]) -> frozenset[str]:
+    """Erweitert bekannte Titel um alle Varianten im aktuellen Bestand, nur im Speicher."""
+    expanded = set(keys)
+    if expanded:
+        for group in song_groups(tracks):
+            aliases = {key for track in group for key in song_identities(track)}
+            if not expanded.isdisjoint(aliases):
+                expanded.update(aliases)
+    return frozenset(expanded)
 
 
 def required_new(length: int, available: int = 0) -> int:
@@ -110,11 +154,11 @@ def check_new_songs(length: int, new: int) -> None:
 
 def check_song_list(tracks: Sequence[object], length: int, previous: Collection[str]) -> None:
     """Letzte Kontrolle der fertigen Liste gegen die Regeln für neue Listen."""
-    songs = [song_key(track) for track in tracks]
-    if len(songs) != length or len(set(songs)) != length:
-        raise ValueError(f"Nur {len(set(songs))} von {length} verschiedenen Titeln gefunden.")
+    distinct = len(song_groups(tracks))
+    if len(tracks) != length or distinct != length:
+        raise ValueError(f"Nur {distinct} von {length} verschiedenen Titeln gefunden.")
     if previous:
-        check_new_songs(length, sum(song not in previous for song in songs))
+        check_new_songs(length, sum(song_identities(track).isdisjoint(previous) for track in tracks))
 
 
 def direction_fits(first, second, mode: str) -> bool:
@@ -128,22 +172,63 @@ def direction_fits(first, second, mode: str) -> bool:
     return True
 
 
-def song_pool(tracks: Sequence[object], *, anchored: bool = False) -> list[object]:
-    """Jeden Song einmal, bei Kopien zuerst die Datei mit nutzbarem Taktanker.
+def _usable_anchor(track: object) -> bool:
+    from .pair_candidates import _phrase_points_usable
+
+    try:
+        return _phrase_points_usable(track)
+    except AttributeError:
+        # Die Auswahl akzeptiert auch reine Dateieinträge ohne Analysefelder.
+        if hasattr(track, "bar_position_usage_blocked"):
+            raise
+        return False
+
+
+def _copy_rank(track: object) -> tuple:
+    """Vergleicht vorhandene Messungen, ohne neue Mixpunkte freizugeben."""
+    from .downbeat import BEATGRID_MAX_PHASE_ERROR_SECONDS, BEATGRID_MIN_WINDOWS
+
+    def confidence(field):
+        value = getattr(track, field, None)
+        return value if is_nonnegative_finite(value) and value <= 1 else 0.0
+
+    error = getattr(track, "beatgrid_max_phase_error_ms", None)
+    if not is_nonnegative_finite(error):
+        error = math.inf
+    windows = getattr(track, "beatgrid_windows_checked", 0)
+    measured = (type(windows) is int and windows >= BEATGRID_MIN_WINDOWS
+                and error <= BEATGRID_MAX_PHASE_ERROR_SECONDS * 1000.0)
+    sides = sum(bool(getattr(track, field, None)) for field in ("mix_in_candidates", "mix_out_candidates"))
+    return (
+        _usable_anchor(track), measured, getattr(track, "beatgrid_status", None) == "verified",
+        sides, getattr(track, "outro_covered", False) is True,
+        confidence("downbeat_confidence"), confidence("phrase_confidence"),
+        confidence("key_confidence"), -error,
+    )
+
+
+def song_pool(tracks: Sequence[object], *, anchored: bool = False,
+              catalog: Sequence[object] | None = None) -> list[object]:
+    """Jeden Song einmal, bei Kopien zuerst die am besten belegte nutzbare Datei.
 
     ``anchored`` lässt Titel ohne Taktanker weg; für sie gibt es keinen Übergang.
     """
-    from .pair_candidates import _phrase_points_usable
-
-    songs: dict[str, object] = {}
-    for track in _eligible_unique(tracks):
-        usable = _phrase_points_usable(track)
-        if anchored and not usable:
+    songs = []
+    eligible = _eligible_unique(tracks)
+    # Eine nicht spielbare Kopie kann über Tags mit A und über das
+    # Tonsignal mit B verbunden sein. Nur die Kandidaten dürfen gewinnen.
+    candidates = {id(track) for track in eligible}
+    links = [track for track in (tracks if catalog is None else catalog)
+             if id(track) not in candidates and (
+                 getattr(track, "filePath", None) or getattr(track, "track_id", None))]
+    for connected in song_groups([*eligible, *links]):
+        group = [track for track in connected if id(track) in candidates]
+        if not group:
             continue
-        key = song_key(track)
-        if key not in songs or (usable and not _phrase_points_usable(songs[key])):
-            songs[key] = track
-    return list(songs.values())
+        best = group[0] if len(group) == 1 else max(group, key=_copy_rank)
+        if not anchored or _usable_anchor(best):
+            songs.append(best)
+    return songs
 
 
 def _eligible_unique(tracks: Sequence[object]) -> list[object]:
@@ -171,12 +256,38 @@ def retain_membership(source_tracks: Sequence[object], current_tracks: Sequence[
         matches = available.get(identity)
         if not matches:
             raise ValueError(f"Playlist-Track fehlt im aktuellen Analyselauf: {identity}")
-        retained.append(matches.pop(0))
+        # Eine Datei kann im gespeicherten Set an mehreren Stellen stehen,
+        # auch wenn der aktuelle Lauf sie nur einmal analysiert hat.
+        retained.append(matches.pop(0) if len(matches) > 1 else matches[0])
     return retained
 
 
 def empty_history() -> dict:
     return {"version": HISTORY_VERSION, "last_exported": {}, "last_set": []}
+
+
+def song_export_history(tracks, pool, history):
+    """Übertrage die letzte Exportzeit jeder Kopie nur für die aktuelle Auswahl."""
+    exported = history.get("last_exported", {})
+    last = history.get("last_set", ())
+    if len(pool) == len(tracks) or not (exported or last):
+        return history
+    selected = {_track_id(track) for track in pool}
+    aliases = {}
+    timestamps = dict(exported)
+    for group in song_groups(tracks):
+        if len(group) < 2:
+            continue
+        ids = {_track_id(track) for track in group}
+        representatives = ids & selected
+        if len(representatives) != 1:
+            continue
+        representative = representatives.pop()
+        aliases.update(dict.fromkeys(ids, representative))
+        if not ids.isdisjoint(exported):
+            timestamps[representative] = max(exported.get(key, 0) for key in ids)
+    return {**history, "last_exported": timestamps,
+            "last_set": list(dict.fromkeys(aliases.get(key, key) for key in last))}
 
 
 def validate_history(value: object) -> dict:
@@ -289,7 +400,7 @@ class SongHistoryError(ValueError):
 
 
 @contextmanager
-def checked_song_history(path, tracks, expected):
+def checked_song_history(path, tracks, expected, *, library=()):
     """Die zuletzt gültige Liste bis zur Veröffentlichung gegen andere HPG-Schreiber sichern."""
     with ExitStack() as stack:
         try:
@@ -301,7 +412,7 @@ def checked_song_history(path, tracks, expected):
             raise SongHistoryError(f"Quote neuer Titel nicht prüfbar. Titelliste fehlt: {path}")
         if frozenset(current) != expected:
             try:
-                check_song_list(tracks, len(tracks), frozenset(current))
+                check_song_list(tracks, len(tracks), expand_song_keys(library, current))
             except ValueError as exc:
                 raise SongHistoryError(f"Titelliste geändert. Quote neuer Titel nicht erfüllt. {exc}") from exc
         yield current
@@ -405,14 +516,17 @@ def select_tracks(
     """
     requested = validate_playlist_length(requested)
     if requested is None:
-        return list(tracks), SelectionReport(
-            requested=None, eligible=len(tracks), selected=len(tracks),
+        eligible = song_pool(tracks)
+        return eligible, SelectionReport(
+            requested=None, eligible=len(eligible), selected=len(eligible),
             avoided_previous_set=False,
         )
-    eligible = _eligible_unique(tracks)
+    eligible = song_pool(tracks)
     checked_history = validate_history(history if history is not None else empty_history())
+    checked_history = song_export_history(tracks, eligible, checked_history)
     limit = min(requested, len(eligible))
-    known = [song_key(track) in previous for track in eligible]
+    previous = expand_song_keys(tracks, previous)
+    known = [not song_identities(track).isdisjoint(previous) for track in eligible]
     if any(known):
         check_new_songs(limit, known.count(False))
     old_left = limit - required_new(limit, known.count(False)) if any(known) else limit

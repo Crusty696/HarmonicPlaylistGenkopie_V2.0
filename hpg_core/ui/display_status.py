@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -193,6 +194,7 @@ def load_heard_transition_notes(data_path: Path | None = None) -> dict[tuple[str
     from ..transition_index import rating_source_matches
 
     heard: dict[tuple[str, str, str], int] = {}
+    latest = {}
     for pair_id, record in ratings.items():
         if not isinstance(record, dict):
             continue
@@ -208,7 +210,17 @@ def load_heard_transition_notes(data_path: Path | None = None) -> dict[tuple[str
         to_key = _norm_path(source.get("to_path"))
         plan_key = str(source.get("plan") or "").strip()
         if from_key and to_key and plan_key and plan_key != "None":
-            heard[(from_key, to_key, plan_key)] = note
+            # Verschiedene Renderings desselben Plans haben eigene IDs.
+            # Die JSON-Datei ist nach ID sortiert, nicht nach Bewertungszeit.
+            key = (from_key, to_key, plan_key)
+            try:
+                stamp = datetime.fromisoformat(record.get("rated_at"))
+                stamp = stamp.astimezone(timezone.utc) if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError, OverflowError):
+                stamp = datetime.min.replace(tzinfo=timezone.utc)
+            if key not in latest or stamp >= latest[key]:
+                latest[key] = stamp
+                heard[key] = note
     return heard
 
 

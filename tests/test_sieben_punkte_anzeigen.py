@@ -325,6 +325,24 @@ def test_rated_transition_does_not_claim_unheard(qapp, tmp_path):
     assert "durch Hören bewertet" in notice
 
 
+def test_heard_note_uses_latest_rating_across_renders(tmp_path):
+    from hpg_core.transition_index import transition_rating_id
+    from hpg_core.ui.display_status import load_heard_transition_notes
+
+    records = {}
+    for digest, note, when in [
+        ("a", 2, "2026-12-07T04:45:05+01:00"),
+        ("b", 3, "2026-12-07T05:20:00+02:00"),
+        ("c", 4, "invalid"),
+    ]:
+        source = dict(from_path="a.wav", to_path="b.wav", plan="mix", preview_sha256=digest * 64)
+        records[transition_rating_id(source)] = dict(source=source, note=note, rated_at=when)
+    path = tmp_path / "ratings.json"
+    for order in (records, dict(reversed(records.items()))):
+        path.write_text(json.dumps({"ratings": order}), encoding="utf8")
+        assert list(load_heard_transition_notes(path).values()) == [2]
+
+
 def test_cached_folder_tracks_carries_usability_fields(tmp_path, monkeypatch):
     import sqlite3
     from hpg_core import caching

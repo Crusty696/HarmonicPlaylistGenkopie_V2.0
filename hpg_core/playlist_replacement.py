@@ -15,7 +15,8 @@ from .playlist import (
 from .playlist_results import TrackOccurrence
 from .playlist_search import key_issue, key_issues, key_stats
 from .playlist_selection import (
-    check_new_songs, direction_fits, required_new, song_key, song_pool, transition_history_key,
+    check_new_songs, direction_fits, expand_song_keys, required_new, song_identities,
+    song_key, song_pool, transition_history_key,
 )
 from .theme import MIN_PASSEND_PERCENT
 
@@ -47,12 +48,15 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
 
     old = tuple(song_key(t) for t in base.tracks)
     # Bisherige und schon einmal ausgetauschte Songs kommen nicht zurück.
-    forbidden = set(old).union(excluded)
+    library = tuple(library)
+    catalog = (*base.tracks, *library)
+    forbidden = expand_song_keys(catalog, set(old).union(excluded))
+    previous = expand_song_keys(catalog, previous)
     worlds = {genre_world(t) for t in base.tracks}
     ordinal = max(o.ordinal for o in base.occurrences) + 1
     extras = [TrackOccurrence(base.run_id, ordinal + i, t)
               for i, t in enumerate(song_pool(
-                  [t for t in library if Path(t.filePath).is_file()], anchored=True))
+                  [t for t in library if Path(t.filePath).is_file()], anchored=True, catalog=catalog))
               if song_key(t) not in forbidden and genre_world(t) in worlds]
     known = {item.ordinal for item in extras if song_key(item.track) in previous}
     retained_known = sum(song in previous for i, song in enumerate(old) if i not in slots)
@@ -258,4 +262,5 @@ def replace_positions(base, positions, library, cancel_check=None, *, excluded=(
     proofs = [entry[1] for entry in evidence]
     verified._assert_current_observations(result, proofs)
     shown = [rank(a, b)[0][0] for a, b in zip(result.occurrences, result.occurrences[1:])]
-    return verified.offer_candidates(result, shown), proofs, {old[i] for i in slots}
+    removed = {key for i in slots for key in song_identities(base.tracks[i])}
+    return verified.offer_candidates(result, shown), proofs, set(expand_song_keys(catalog, removed))

@@ -65,7 +65,8 @@ WAYS = [
 
 @pytest.mark.parametrize("last", [False, True])
 def test_every_saved_choice_survives_real_scoring(last):
-    first, second = (make_track(filePath=f"{n}.wav", fileName=n) for n in "ab")
+    # Zwei verschiedene Songs, damit die Suche den gespeicherten Übergang prüft.
+    first, second = (make_track(filePath=f"{n}.wav", fileName=n, title=n) for n in "ab")
     context = resolve_run_scoring_context("Harmonic Flow", {})
     history = {transition_history_key(first, second): 1}
     options = {"transition_history": history} if last else {}

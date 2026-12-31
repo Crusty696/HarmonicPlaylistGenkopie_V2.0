@@ -1533,7 +1533,8 @@ class LibraryPanel(QWidget):
         self.playlist_length_box.setSpecialValueText("Alle")
         self.playlist_length_box.setAccessibleName("Playlist-Länge")
         self.playlist_length_box.setToolTip(
-            "Alle analysierten Titel verwenden oder eine Länge von 1 bis 1000 wählen. "
+            "Jeden Song einmal verwenden oder eine Länge von 1 bis 1000 wählen. "
+            "Bei Kopien zählt die am besten analysierte Datei. Verschiedene Remixe bleiben getrennt. "
             "Bei begrenzter Länge erhalten länger nicht exportierte Titel eine höhere Auswahlchance."
         )
         length_row.addWidget(self.playlist_length_box, 1)
@@ -6070,7 +6071,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 records[pair_id] = {
                     "source": source,
                     "note": "" if note is None else note,
-                    "rated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                    "rated_at": datetime.now().astimezone().isoformat(timespec="microseconds"),
                 }
                 content = json.dumps({"format": TRANSITION_RATINGS_FORMAT, "ratings": records}, ensure_ascii=False, sort_keys=True, indent=2)
                 fd, temp = tempfile.mkstemp(prefix=".transition_ratings_", dir=data_path.parent)
@@ -7390,17 +7391,19 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             def show_selection(size, track):
                 if worker is not self.playlist_worker or self.run_state != RunState.PLAYLIST:
                     return
+                # Erst der Worker kennt die Zahl der nutzbaren Songs ohne Kopien.
+                target = getattr(worker, "selection_target", None) or live_target
                 panel.live_table.setRowCount(size)
-                if live_target:
+                if target:
                     # Ein ersetzter Vorschau-Praefix meldet kleinere Zaehler: der Balken bleibt stehen.
-                    shown_progress[0] = max(shown_progress[0], 80 + 19 * min(size, live_target) / live_target)
+                    shown_progress[0] = max(shown_progress[0], 80 + 19 * min(size, target) / target)
                     self.library_panel.progress_widget.set_progress(shown_progress[0])
                     self.status_bar.set_progress(shown_progress[0])
                 if track is not None:
                     for column, value in enumerate((size, track.title or track.fileName, track.artist, f"{track.bpm:.1f}")):
                         panel.live_table.setItem(size-1, column, QTableWidgetItem(str(value)))
                     panel.live_table.scrollToBottom()
-                self.status_bar.set_status(f"Vorläufige Playlist: {size} von {live_target} Titeln · Übergänge werden geprüft")
+                self.status_bar.set_status(f"Vorläufige Playlist: {size} von {target} Titeln · Übergänge werden geprüft")
             worker.selection_progress.connect(show_selection)
         worker.generation_done.connect(
             lambda result, source=worker:
@@ -7481,7 +7484,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         try:
             fixed = bool(getattr(source_worker, "selection_length", 0))
             guard = checked_song_history(
-                self._last_songs_file(), neues_result.tracks, source_worker.previous_songs
+                self._last_songs_file(), neues_result.tracks, source_worker.previous_songs,
+                library=getattr(source_worker, "tracks", ()),
             ) if fixed else nullcontext()
             with guard as previous:
                 self._check_delivered_audio(neues_result, source_worker)
@@ -7629,15 +7633,17 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 final_message += (
                     f" | Bekannte Übergänge: {repeats}, davon direkt aufeinanderfolgende Paare: {adjacent_repeats}."
                 )
-            before = getattr(source_worker, "previous_songs", None) if fixed else None
-            if before:
-                from hpg_core.playlist_selection import song_key
+            # Ein anderes Fenster kann während der Suche eine Liste veröffentlicht haben.
+            if previous:
+                from hpg_core.playlist_selection import expand_song_keys, song_key
+                before = expand_song_keys(getattr(source_worker, "tracks", ()), previous)
                 repeated = sum(song_key(track) in before for track in neues_result.tracks)
                 if repeated:
-                    rotation_warning += (
-                        f" {repeated} von {len(neues_result.tracks)} Titeln waren schon in der letzten Liste, "
-                        "in der Suchzeit fand sich keine Liste nur aus neuen."
-                    )
+                    rotation_warning += f" {repeated} von {len(neues_result.tracks)} Titeln waren schon in der letzten Liste."
+                    if frozenset(previous) != source_worker.previous_songs:
+                        rotation_warning += " Die letzte Liste hat sich während der Suche geändert."
+                    else:
+                        rotation_warning += " In der Suchzeit fand sich keine Liste nur aus neuen Titeln."
             if collection_confirmed:
                 unconfirmed = self._unconfirmed_music(audio_evidence)
                 final_message += self._unconfirmed_music_note(unconfirmed)

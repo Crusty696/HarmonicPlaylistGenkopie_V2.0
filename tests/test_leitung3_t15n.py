@@ -11,7 +11,7 @@ from tests.test_transition_repair import fake_render_session, make_set
 @pytest.fixture
 def result(tmp_path, monkeypatch):
     monkeypatch.setenv("HPG_TOLERANCES_FILE", str(tmp_path / "tolerances.json"))
-    return make_set(*(make_track(filePath=str(tmp_path / f"{name}.wav"), fileName=name, bpm=126.)
+    return make_set(*(make_track(filePath=str(tmp_path / f"{name}.wav"), fileName=name, title=name, bpm=126.)
                       for name in "ABC"))
 
 

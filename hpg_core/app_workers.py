@@ -812,6 +812,7 @@ class PlaylistGenerationWorker(QThread):
         self.keep_all = keep_all
         self.transition_repeats = (0, 0)
         self.selection_report = None
+        self.selection_target = None
         self.invalid_bpm_excluded = 0
         self.missing_source_excluded = 0
 
@@ -831,7 +832,7 @@ class PlaylistGenerationWorker(QThread):
             from dataclasses import replace
             started = time.monotonic()
             from .playlist_selection import (
-                direction_fits, load_transition_rotation, transition_history_key,
+                check_song_list, direction_fits, load_transition_rotation, song_pool, transition_history_key,
             )
 
             # Auswahl, Sortierung und Audio-Prüfung brauchen denselben Profilstand.
@@ -848,6 +849,7 @@ class PlaylistGenerationWorker(QThread):
                     logger.warning("Übergangsrotation nicht lesbar, Lauf ohne Rotation: %s", exc)
 
             tracks_snapshot = deepcopy(self.tracks)
+            identity_catalog = tracks_snapshot
             if self.verify_audio:
                 # Fehlende Dateien lassen sich nicht rendern.
                 from pathlib import Path
@@ -865,13 +867,14 @@ class PlaylistGenerationWorker(QThread):
                 return
             # Vorauswahl und Audio-Pruefung bauen den Graphen mit einer
             # Teilmenge neu auf. BPM-Ausschluesse am Eingang sichern.
-            valid = [track for track in tracks_snapshot if is_valid_bpm(getattr(track, "bpm", None))]
-            self.invalid_bpm_excluded = len(tracks_snapshot) - len(valid)
+            valid, invalid_tracks = [], []
+            for track in tracks_snapshot:
+                if is_valid_bpm(getattr(track, "bpm", None)):
+                    valid.append(track)
+                else:
+                    invalid_tracks.append(track)
+            self.invalid_bpm_excluded = len(invalid_tracks)
             if self.invalid_bpm_excluded and self.keep_all:
-                invalid_tracks = [
-                    track for track in tracks_snapshot
-                    if not is_valid_bpm(getattr(track, "bpm", None))
-                ]
                 names = ", ".join(t.fileName or t.filePath for t in invalid_tracks[:3])
                 raise ValueError(
                     f"{self.invalid_bpm_excluded} von {len(tracks_snapshot)} Titeln der Playlist "
@@ -879,6 +882,15 @@ class PlaylistGenerationWorker(QThread):
                 )
             if not self.selection_length:
                 from .pair_candidates import _phrase_points_usable
+
+                # „Alle“ zählt Songs. Erst die beste Kopie wählen, damit eine
+                # unbrauchbare Zweitdatei keinen nutzbaren Song sperrt.
+                if not self.keep_all:
+                    pool = song_pool(valid, anchored=False, catalog=identity_catalog)
+                    if len(pool) != len(valid):
+                        # Der Sortierer führt die BPM-Diagnose im Ergebnis mit.
+                        tracks_snapshot = [*pool, *invalid_tracks]
+                    valid = pool
 
                 # Bei „Alle“ muss jeder Titel mindestens einen Nachbarn haben.
                 # Nur abgeschlossene Messungen vorab beurteilen. Das gleiche
@@ -895,10 +907,12 @@ class PlaylistGenerationWorker(QThread):
                             f"Taktanfang unsicher ({len(blocked)} Titel): {names}. "
                             "Wähle eine kürzere Playlist oder passe den Filter an."
                         )
+            self.selection_target = len(valid)
             library = tracks_snapshot
             if self.selection_length and not self.keep_all and valid:
                 from .playlist_selection import (
-                    SelectionReport, empty_history, song_pool, validate_history, validate_playlist_length,
+                    SelectionReport, empty_history, expand_song_keys, song_export_history,
+                    validate_history, validate_playlist_length,
                 )
                 from .playlist_search import seed_order
 
@@ -909,21 +923,26 @@ class PlaylistGenerationWorker(QThread):
                 config = StrategyConfig.from_mapping(self.advanced_params)
                 history = validate_history(self.selection_history if self.selection_history is not None
                                            else empty_history())
+                # Auch Namen verworfener Kopien zählen für die Rotation. Der
+                # geladene Verlauf bleibt für die Prüfung beim Speichern erhalten.
+                previous_songs = expand_song_keys(identity_catalog, self.previous_songs)
                 anchored = min(requested, len(valid)) > 1
-                library = song_pool(valid, anchored=anchored)
+                library = song_pool(valid, anchored=anchored, catalog=identity_catalog)
+                history = song_export_history(identity_catalog, library, history)
                 if not library:
                     raise ValueError(f"Keiner der {len(valid)} Titel hat einen sicheren Taktanfang. "
                                      "Wähle andere Musik oder passe den Filter an.")
                 for track in library:
                     key_to_camelot(track)
                 count = min(requested, len(library))
+                self.selection_target = count
                 settings = {**config.effective_kwargs(mode), **context}
                 preferred = seed_order(library, mode, settings, history)
                 result = generate_verified_set(
                     library, count, self.bpm_tolerance, context, self.candidate_choice_snapshot,
                     self.isInterruptionRequested, history, self.selection_progress.emit, mode=mode,
                     render_audio=self.verify_audio, preferred=preferred,
-                    previous_songs=self.previous_songs, transition_history=transition_history,
+                    previous_songs=previous_songs, transition_history=transition_history,
                     last_order=last_order, audio_diagnostics=self.audio_diagnostics,
                     advanced_params=self.advanced_params, started=started,
                 )
@@ -997,6 +1016,9 @@ class PlaylistGenerationWorker(QThread):
                         "Umsortieren hätte Titel aus der Playlist verloren; "
                         "bisherige Playlist bleibt erhalten."
                     )
+            else:
+                # Auch nach einem alternativen Suchlauf keine Kopie veröffentlichen.
+                check_song_list(result.tracks, len(result.tracks), ())
             if self.verify_audio:
                 self.audio_evidence = audio_evidence_summary(
                     self.audio_diagnostics, max(0, len(result.tracks)-1))

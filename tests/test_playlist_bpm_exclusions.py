@@ -1,6 +1,6 @@
 """BPM-Ausschluesse bleiben auch nach Vorauswahl und Verifikation sichtbar."""
 from contextlib import nullcontext
-from unittest.mock import Mock
+from types import SimpleNamespace
 
 import pytest
 
@@ -59,7 +59,10 @@ def test_bpm_exclusion_survives_selection_and_audio(qtbot, monkeypatch, tmp_path
 def test_legacy_worker_uses_graph_count(qtbot, monkeypatch):
     tracks = [Track("zero.wav", "zero.wav", bpm=0.), Track("valid.wav", "valid.wav", bpm=128.)]
     _, result = _run(monkeypatch, tracks, 0, False)
-    worker = Mock(selection_report=None, selection_length=0, ai_failure="", transition_repeats=None)
+    # Der alte Worker hat keine audio_diagnostics. Ein freier Mock erzeugt
+    # beim Zugriff ein scheinbar vorhandenes, aber nicht messbares Ergebnis.
+    worker = SimpleNamespace(selection_report=None, selection_length=0, ai_failure="",
+                             transition_repeats=None, isRunning=lambda: False)
     state, message = _publish(qtbot, monkeypatch, worker, result)
     assert state == main.RunState.PARTIAL
     assert "1 Titel wegen ung\u00fcltiger BPM" in message

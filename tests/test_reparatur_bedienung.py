@@ -499,7 +499,7 @@ def test_playlist_generation_worker_forwards_keep_all_to_generate_verified_set(t
 
     def fake_verified(*args, **kwargs):
         calls.append(kwargs)
-        return SimpleNamespace(tracks=tuple(tracks))
+        return SimpleNamespace(tracks=tuple(args[0]))
 
     monkeypatch.setattr("hpg_core.verified_playlist.generate_verified_set", fake_verified)
     monkeypatch.setattr("hpg_core.verified_playlist.audio_evidence_summary", lambda *a, **kw: {})
@@ -520,6 +520,7 @@ def test_playlist_generation_worker_forwards_keep_all_to_generate_verified_set(t
         worker.generation_failed.connect(errors.append)
         worker.run()
         assert errors == [] and len(results) == 1
+        assert len(results[0].tracks) == (2 if flag else 1)
 
     assert calls[0].get("keep_all") is True
     assert "keep_all" not in calls[1]

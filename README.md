@@ -5,6 +5,12 @@ HPG analysiert ausgewählte Musik, bewertet Trackpaarungen und Mixpunkte,
 erstellt eine Playlist und macht geplante Übergänge als Vorschau hörbar.
 Die Ergebnisse lassen sich als M3U8 oder Rekordbox-XML exportieren.
 
+Neue Playlists enthalten jeden Song einmal, auch bei der Länge „Alle“.
+HPG erkennt Kopien am normalisierten Interpreten und Titel oder am identischen
+dekodierten Ton. Es bevorzugt die Datei mit der am besten belegten Analyse.
+Unterschiedlich benannte Remixe mit eigenem Ton bleiben getrennt. Beim
+Umsortieren einer bestehenden Liste bleiben alle Einträge erhalten.
+
 **Stand 13.12.2026:** Letzter Commit `98656092` vom 10.12. auf dem lokalen
 Branch `review-gui-zeitlimit` (ohne Upstream). Im Arbeitsbaum liegen
 uncommittete Änderungen an Code und Tests, darunter das neue

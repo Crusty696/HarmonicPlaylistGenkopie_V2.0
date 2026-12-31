@@ -128,6 +128,51 @@ def test_zero_length_means_all_even_if_fixed_history_was_supplied(monkeypatch):
     assert result.key_violations == 1
 
 
+def test_all_collapses_same_pcm_but_explicit_reorder_preserves_files(monkeypatch):
+    tracks = pool(monkeypatch, {"ab": .9, "bc": .9, "ac": .9}, ["8A", "9A", "8A"])
+    tracks["a"]._pcm_identity = tracks["c"]._pcm_identity = "12" * 32
+    tracks["c"].downbeat_confidence = .5
+    tracks["a"].downbeat_confidence = .9
+    assert _generate(tracks, "").tracks == (tracks["a"], tracks["b"])
+    retained = _generate(tracks, "abc", keep_all=True)
+    assert {t.fileName for t in retained.tracks} == set("abc")
+
+
+def test_verified_reorder_keeps_each_occurrence_of_the_same_file(monkeypatch):
+    tracks = pool(monkeypatch, {"ab": .9, "ba": .9}, ["8A", "9A"])
+    tracks["c"] = tracks["a"]
+    retained = _generate(tracks, "abc", keep_all=True)
+    assert retained.tracks == (tracks["a"], tracks["b"], tracks["a"])
+    assert len({o.occurrence_id for o in retained.occurrences}) == 3
+
+
+def test_removed_song_stays_blocked_after_its_bridge_copy_disappears(monkeypatch, rendered):
+    tracks = pool(monkeypatch, {"ab": .9, "bc": .9, "ad": .9, "dc": .9,
+                                "ae": .9, "ec": .9, "af": .9, "fc": .9},
+                  ["8A", "9A"] * 3)
+    a, b, c, d, bridge, alias = tracks.values()
+    bridge.artist = b.artist = "DJ"
+    bridge.title = b.title = "Song"
+    bridge._pcm_identity = alias._pcm_identity = "ca" * 32
+    changed, _, removed = replace_positions(make_set(a, b, c), {1}, [d, bridge])
+    with pytest.raises(ValueError, match="weitere Titel"):
+        replace_positions(changed, {1}, [alias], excluded=removed)
+
+
+@pytest.mark.parametrize("action", ["insert", "positions"])
+def test_copy_of_set_member_cannot_return_with_different_tags(monkeypatch, rendered, action):
+    tracks = pool(monkeypatch, {"ab": .85, "bc": .85, "ad": .99, "dc": .99,
+                                "ae": .8, "ec": .8, "ac": .85},
+                  ["8A", "9A", "8A", "9A", "9A"])
+    a, b, c, duplicate, other = tracks.values()
+    a._pcm_identity = duplicate._pcm_identity = "ab" * 32
+    if action == "positions":
+        result = replace_positions(make_set(a, b, c), {1}, [duplicate, other])[0]
+    else:
+        result = verified.propose_transition_repair(make_set(a, c), 0, action, [duplicate, other])
+    assert result.tracks == (a, other, c)
+
+
 @pytest.mark.parametrize("invalid", [False, True])
 def test_zero_length_empty_pool_preserves_bpm_counts_without_rendering(monkeypatch, invalid):
     monkeypatch.setattr(verified, "_render_session", lambda *_: pytest.fail("Renderer gestartet"))

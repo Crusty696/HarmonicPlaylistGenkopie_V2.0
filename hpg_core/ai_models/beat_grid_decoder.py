@@ -79,7 +79,11 @@ def decode(activations) -> dict:
         return dict(_NO_GRID, grid=[])
     period, offset = pulse
     numbers, stamps, heights = [], [], []
-    for number in range(int((len(salience) - offset) / period) + 1):
+    # Die zyklische Phase kann knapp unter einer vollen Periode liegen.
+    # Dann fällt der vorige Puls nach derselben Rundung wie in _peak_near
+    # noch auf Feld 0 und muss als möglicher Messpunkt berücksichtigt werden.
+    first_number = -1 if round(offset - period) == 0 else 0
+    for number in range(first_number, int((len(salience) - offset) / period) + 1):
         peak = _peak_near(salience, offset + number * period)
         if peak is not None:
             numbers.append(number)

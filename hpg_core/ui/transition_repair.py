@@ -3,7 +3,7 @@
 from PyQt6.QtCore import Qt, QThread
 from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QPlainTextEdit, QVBoxLayout
 
-from ..playlist_selection import song_key
+from ..playlist_selection import song_identities
 from ..verified_playlist import propose_transition_repair
 
 
@@ -41,7 +41,8 @@ class TransitionRepairWorker(QThread):
                 audio_diagnostics=self.proofs,
                 excluded=self.excluded, previous=self.previous, transition_history=self.transition_history)
             if action == "replace":
-                self.removed = {song_key(t) for t in base.tracks} - {song_key(t) for t in self.proposal.tracks}
+                old = {key for t in base.tracks for key in song_identities(t)}
+                self.removed = old - {key for t in self.proposal.tracks for key in song_identities(t)}
         except InterruptedError:
             return
         except Exception as error:
