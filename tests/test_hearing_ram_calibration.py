@@ -14,6 +14,7 @@ from hpg_core import hearing_calibration as calibration
 from hpg_core import transition_renderer as renderer
 from hpg_core.hearing_sources import SourceRenderSink, write_source_manifest
 from hpg_core.models import Track
+from tests.fixtures.hearing_manifest import normalize_manifest_version
 from tests.test_audit_candidate_set import _candidate
 from tools import audit_candidate_set as audit, rate_transitions as rate
 
@@ -119,6 +120,7 @@ def _ram_audit_receipt_content_projection(receipt):
     source_paths = sorted(binding["sources"])
     source_ids = {path: f"$SOURCE_{index + 1}" for index, path in enumerate(source_paths)}
     manifest = json.loads(receipt["manifest_text"])
+    normalize_manifest_version(manifest)
     manifest["algorithm_build"]["sha256"] = "$ALGORITHM_BUILD_SHA256"
     manifest["algorithm_build"]["files"] = "$ALGORITHM_BUILD_FILES"
     for pair in manifest["pairs"]:

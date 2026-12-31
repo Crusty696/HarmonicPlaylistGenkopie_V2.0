@@ -1,6 +1,5 @@
 """Qt muss Vorschau, Bewertung und Titelrotation auf dasselbe Profil lenken."""
 import json
-from pathlib import Path
 
 import pytest
 import main

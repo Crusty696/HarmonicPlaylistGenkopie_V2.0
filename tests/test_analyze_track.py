@@ -880,6 +880,8 @@ def test_voll_pfad_beatgrid_diagnose_sperrt_mixpunkte_nicht(
 
     wav = tmp_path / "voll_grid_mismatch.wav"
     _create_click_wav(str(wav), bpm=128.0, duration=120.0)
+    # Eine messbare Abweichung setzt eine bekannte Takt-Eins voraus.
+    monkeypatch.setattr(analysis, "_estimate_audio_downbeat", lambda *a, **k: (0., .8))
     monkeypatch.setattr(
       analysis,
       "get_rekordbox_importer",

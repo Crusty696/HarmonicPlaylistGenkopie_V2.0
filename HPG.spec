@@ -116,7 +116,8 @@ for _hpg_distribution in _HPG_RUNTIME_DISTRIBUTIONS:
 # tolerances.py / candidate_preferences.py lesen Path(__file__).parent / 'data'
 _hpg_data_dir = os.path.join(SPECPATH, 'hpg_core', 'data')   # SPECPATH: Spec-Verzeichnis, nicht cwd
 datas += [(os.path.join(_hpg_data_dir, f), os.path.join('hpg_core', 'data'))
-          for f in sorted(os.listdir(_hpg_data_dir)) if f.endswith('.json')]
+          for f in sorted(os.listdir(_hpg_data_dir))
+          if f.endswith('.json') or f == 'offbeat_plus_v1.npz']
 
 
 def _hpg_source_datas(spec_root):

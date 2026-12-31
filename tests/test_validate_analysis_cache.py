@@ -376,7 +376,6 @@ def test_normcase_doppelter_trackpfad_ist_bei_sonst_gueltigen_rows_mutationssens
     cache, root, audio = valid_cache
     original_path = str(audio.resolve())
     alternate_path = str(audio.resolve()).upper()
-    original_data = _track_data(audio)
     alternate_data = _track_data(audio)
     alternate_data["filePath"] = alternate_path
     conn = _connect_test_db(cache)

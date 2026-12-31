@@ -2,6 +2,7 @@
   "artifact": "RAM candidate audit receipt full content projection",
   "canonical_json": "UTF-8, sorted keys, compact separators, allow_nan=false",
   "normalization": {
+    "app_version": "checked against APP_VERSION, then projected to the 3.7.2 reference",
     "binding": "set/cache paths normalized; source paths replaced by sorted stable source IDs; source size and SHA256 retained; file inventory retained; algorithm build SHA normalized",
     "manifest_text": "parsed and canonically serialized; source paths and algorithm build SHA normalized",
     "source_manifest_text": "parsed and canonically serialized; source roots/paths normalized; path-dependent candidate manifest and merkmale.csv sizes/SHA values normalized",

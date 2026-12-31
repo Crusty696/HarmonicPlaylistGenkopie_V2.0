@@ -78,6 +78,7 @@ desktop.ini
 *.log
 # Laufzeit-Logs; der Ordner selbst bleibt, weil error_reporter dorthin schreibt
 logs/*.log
+logs/*.log.[0-9]*
 logs/*.json
 
 # Environment

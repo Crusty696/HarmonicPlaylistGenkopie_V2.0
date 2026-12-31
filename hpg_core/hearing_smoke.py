@@ -12,6 +12,23 @@ import tempfile
 from pathlib import Path
 
 
+def _check_offbeat_model():
+    """Signalprobe im ausgelieferten Paket ohne Musikzugriff oder Cache."""
+    import numpy as np
+    from .offbeat_dsp import extract, fs
+    from .offbeat_model import predict
+
+    beat = 60 / 144
+    t = np.arange(round(fs * beat) - 1) / fs
+    kick = .65 * np.sin(2 * np.pi * 54 * t) * np.exp(-t / .06)
+    s = np.maximum(t - beat / 2, 0)
+    bass = .45 * np.sin(2 * np.pi * 55 * s) * np.exp(-s / .08) * np.clip((.09 - s) / .012, 0, 1)
+    features = [extract(np.tile(x.astype("f"), (20, 1)), beat) for x in (kick + bass, kick)]
+    if predict(features) != (2, 0):
+        raise RuntimeError("Offbeat-Modell erkennt die Kontrollsignale nicht.")
+    return True
+
+
 def _probe_parallel_initializer():
     """Task-Eintritt NACH echtem Initializer; kein Beleg vor Cache-Zuweisung."""
     # Vor eigenen Numba-/Librosa-Imports messen, nicht nachtraeglich rekonstruieren.
@@ -177,6 +194,7 @@ def run(report_path):
         prepare.reject()
         fit.reject()
         result["checks"]["native_forms"] = True
+        result["checks"]["offbeat_model"] = _check_offbeat_model()
         result["checks"]["parallel_initializer"] = _check_parallel_initializer()
         if sys.platform == "win32":
             result["checks"]["analysis_runtime"] = _check_analysis_runtime()

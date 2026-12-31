@@ -1,4 +1,4 @@
-﻿"""Nur ein unsicherer Rohcue-Altstand benötigt eine einmalige Neuberechnung."""
+﻿"""Eine Cue-Farbe löst keine Neuanalyse aus. Nur fresh aktualisiert den Altstand."""
 import sqlite3
 from contextlib import closing
 from copy import deepcopy
@@ -58,29 +58,26 @@ def test_targeted_legacy_refresh(legacy_cache, in_rekordbox, tmp_path, monkeypat
         assert not in_rekordbox.analyses  # Auch der separate Audio-Frischpfad bleibt aus.
         return result
 
-    initial = read("only")
-    assert not calls and rows() == before
-    if recolored:
-        assert initial is None
-    else:
+    for policy in ("only", "reuse"):
+        initial = read(policy)
         assert initial is not None and initial.analysis_origin == "cache"
         assert initial.rekordbox_signature == saved.rekordbox_signature
+        assert initial.cue_points == saved.cue_points
+        assert not calls and rows() == before
 
-    first = read("reuse")
-    assert first is not None
-    expected = ["reuse"] if recolored else []
-    assert calls == expected
-    after = rows()
-    assert after[old_key] == before[old_key]
+    expected = ["fresh"] if recolored else []
     if recolored:
+        first = read("fresh")
+        assert first is not None and calls == expected
         assert first.rekordbox_signature == canonical
+        after = rows()
         assert set(after) == set(before) | {new_key}
+        assert all(after[key] == data for key, data in before.items())
 
     for policy in ("reuse", "only"):
         hit = read(policy)
         assert hit is not None and hit.analysis_origin == "cache"
         assert hit.cue_points == saved.cue_points
-        if recolored:
-            assert hit.rekordbox_signature == canonical
+        assert hit.rekordbox_signature == (canonical if recolored else saved.rekordbox_signature)
         assert calls == expected
     assert rows()[old_key] == before[old_key]

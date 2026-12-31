@@ -11,6 +11,7 @@ from hpg_core.hearing_workflow import (
     HearingTargetExistsError, HearingValidationError, PrepareConfig, create_set,
 )
 from hpg_core.transition_renderer import TransitionClipSpec
+from tests.fixtures.hearing_manifest import normalize_manifest_version
 
 
 def _normalize_source_manifest_for_golden(manifest, source_root):
@@ -69,6 +70,7 @@ def _csv_content_projection(directory, source_id_map, track_id_map):
 
 def _normalize_candidate_manifest_for_golden(manifest):
     normalized = json.loads(json.dumps(manifest, allow_nan=False))
+    normalize_manifest_version(normalized)
     normalized["algorithm_build"] = "$ALGORITHM_BUILD"
     for pair in normalized["pairs"]:
         pair["track_a"] = Path(pair["track_a"]).name
@@ -78,6 +80,7 @@ def _normalize_candidate_manifest_for_golden(manifest):
 
 def _normalize_dramaturgy_manifest_for_golden(manifest, track_id_map):
     normalized = json.loads(json.dumps(manifest, allow_nan=False))
+    normalize_manifest_version(normalized)
     normalized["algorithm_build"] = "$ALGORITHM_BUILD"
     normalized["cache"]["size"] = "$CACHE_SIZE"
     normalized["cache"]["sha256"] = "$CACHE_SHA256"

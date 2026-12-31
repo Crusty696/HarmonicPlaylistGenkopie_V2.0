@@ -9,7 +9,7 @@ from PyQt6.QtMultimedia import QMediaPlayer
 from PyQt6.QtWidgets import QDialog
 
 import main
-from hpg_core import caching, playlist_selection, saved_set
+from hpg_core import playlist_selection, saved_set
 from hpg_core.models import Track
 from hpg_core.playlist_selection import retain_membership
 from hpg_core.ui import transition_repair

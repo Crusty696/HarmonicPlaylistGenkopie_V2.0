@@ -448,6 +448,8 @@ class AnalysisWorker(QThread):
         self.scan_count = 0
         self.cache_hits = 0
         self.new_analyses = 0
+        self.offbeat_settings = None
+        self.offbeat_summary = ""
         self.cache_policy = cache_policy
         self.supported_formats = hpg_config.SUPPORTED_AUDIO_EXTENSIONS
         self._should_cancel = False
@@ -753,6 +755,15 @@ class AnalysisWorker(QThread):
             logger.info(f"Feature extraction complete: {len(analyzed_tracks)} tracks successfully analyzed.")
             if self.new_analyses > 0:
                 self._report_rekordbox_coverage(analyzed_tracks)
+            if self.offbeat_settings:
+                from .offbeat import analyze
+                self.offbeat_summary = analyze(
+                    analyzed_tracks, self.offbeat_settings,
+                    lambda: self._should_cancel, self.status_update.emit,
+                )
+                if self._should_cancel:
+                    raise InterruptedError("Offbeat-Analyse abgebrochen")
+                self.status_update.emit(self.offbeat_summary)
             self.phase_changed.emit(1, "completed")
             self.status_update.emit(
                 f"Audioanalyse für {len(analyzed_tracks)} Titel abgeschlossen. Playlist wird vorbereitet …"

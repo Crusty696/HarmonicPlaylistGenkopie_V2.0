@@ -850,7 +850,7 @@ def test_beam_protects_a_wave_when_a_louder_invalid_prefix_competes():
 
 
 def test_beam_keeps_other_starts_and_tempos_when_one_prefix_dominates():
-    from hpg_core.playlist_search import NetworkOption, beam_orders
+    from hpg_core.playlist_search import NetworkOption
 
     tracks = [_track(str(i)) for i in range(11)]
     for i, track in enumerate(tracks):

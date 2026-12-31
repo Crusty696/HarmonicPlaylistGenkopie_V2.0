@@ -2,6 +2,7 @@
   "artifact": "dramaturgie_manifest.json",
   "canonical_json": "UTF-8, sorted keys, compact separators, allow_nan=false",
   "normalization": {
+    "app_version": "checked against APP_VERSION, then projected to the 3.7.2 reference",
     "algorithm_build": "$ALGORITHM_BUILD",
     "cache.size": "$CACHE_SIZE",
     "cache.sha256": "$CACHE_SHA256",

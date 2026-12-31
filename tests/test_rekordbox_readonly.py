@@ -341,7 +341,6 @@ def test_rekordbox_schema_content_id_and_relations(adapter, tmp_path):
 
 
 def test_anlz_junction_escape(adapter, database, monkeypatch, tmp_path):
-    from types import SimpleNamespace
     import subprocess
     path, key, encrypted = database
     root = path.parent / "share"

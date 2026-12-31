@@ -1,17 +1,24 @@
-"""BPM- und Genre-Auswahl fuer die Playlist."""
+"""BPM, Richtung und optionale Offbeat-Auswahl für die Playlist."""
 from __future__ import annotations
 
 import re
 
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
-    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout,
+    QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout,
 )
 
 from ..track_filter import genre_options, mixed_worlds
 from .stepper import _ButtonControl
 
 _COLUMNS = 5
+_OFFBEAT_HELP = (
+    "Die Erkennung untersucht das Bassmuster von Psytrance-Titeln. Sie kann sich irren.\n"
+    "„Aus“ überspringt die Messung. „Nur anzeigen“ lässt die Titelauswahl unverändert.\n"
+    "„Nur Offbeat“ lässt ausschließlich eindeutig erkannte Offbeat-Titel zu. "
+    "Die letzte Option lässt zusätzlich Titel mit wechselndem Bassmuster zu.\n"
+    "Beide Filter schließen unklare Titel aus. Die übrigen Filter bleiben aktiv."
+)
 
 
 def parse_bpm_values(text: str) -> list[float]:
@@ -75,6 +82,41 @@ class TrackFilterRow(_ButtonControl):
         self._grid = QGridLayout()
         self._grid.setSpacing(4)
         layout.addLayout(self._grid)
+
+        offbeat = QHBoxLayout()
+        offbeat.setSpacing(8)
+        label = QLabel("Psytrance-Offbeat (experimentell)")
+        self.offbeat_mode = QComboBox()
+        # Das HPG-Theme zeichnet im Drop-down-Bereich keinen Pfeil.
+        arrow = QLabel("▾")
+        arrow.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        arrow_layout = QHBoxLayout(self.offbeat_mode)
+        arrow_layout.setContentsMargins(0, 0, 8, 0)
+        arrow_layout.addWidget(arrow, alignment=Qt.AlignmentFlag.AlignRight)
+        self.offbeat_mode.setAccessibleName(label.text())
+        self.offbeat_mode.setAccessibleDescription(_OFFBEAT_HELP)
+        label.setBuddy(self.offbeat_mode)
+        label.setToolTip(_OFFBEAT_HELP)
+        self.offbeat_mode.setToolTip(_OFFBEAT_HELP)
+        self.offbeat_mode.addItem("Aus", "off")
+        self.offbeat_mode.addItem("Nur anzeigen", "show")
+        self.offbeat_mode.addItem("Nur Offbeat", "strict")
+        self.offbeat_mode.addItem("Offbeat inkl. gemischter Titel", "mixed")
+        self._offbeat_tracks = []
+        self._offbeat_dialog = None
+        self.offbeat_results = QPushButton("Befunde")
+        self.offbeat_results.setAccessibleName("Offbeat-Befunde anzeigen")
+        self.offbeat_results.setToolTip(
+            "Zeigt die gemessenen Psytrance-Titel und ihre Bassmuster nach einem Lauf mit aktiver Erkennung."
+        )
+        self.offbeat_results.setEnabled(False)
+        self.offbeat_results.clicked.connect(self._show_offbeat_results)
+        self.offbeat_mode.currentIndexChanged.connect(self._offbeat_changed)
+        offbeat.addWidget(label)
+        offbeat.addWidget(self.offbeat_mode)
+        offbeat.addWidget(self.offbeat_results)
+        offbeat.addStretch()
+        layout.addLayout(offbeat)
         self.set_tracks(())
 
     def _spin(self, name):
@@ -92,6 +134,9 @@ class TrackFilterRow(_ButtonControl):
         values = self.bpm_values.text().strip()
         if self.bpm_from.value() or self.bpm_to.value() or values:
             parts.append("BPM")
+        mode = self.offbeat_mode.currentData()
+        if mode != "off":
+            parts.append("Offbeat")
         arrow = "▴" if self.toggle.isChecked() else "▾"
         summary = f": {' + '.join(parts)}" if parts else ""
         self.toggle.setText(f"Filter{summary.replace('&', '&&')} {arrow}")
@@ -102,7 +147,9 @@ class TrackFilterRow(_ButtonControl):
             details.append(f"BPM von {self.bpm_from.value() or 'egal'} bis {self.bpm_to.value() or 'egal'}")
         if values:
             details.append("Feste BPM: " + values)
-        self.toggle.setToolTip("\n".join(details) or "Titel nach BPM und Richtung auswählen")
+        if mode != "off":
+            details.append("Psytrance-Offbeat · " + self.offbeat_mode.currentText())
+        self.toggle.setToolTip("\n".join(details) or "BPM, Richtung und Psytrance-Offbeat auswählen")
 
     def _check_values(self):
         try:
@@ -121,6 +168,7 @@ class TrackFilterRow(_ButtonControl):
 
     def set_loading(self) -> None:
         """Neuer Ordner: keine Genres des alten zeigen, Auswahl merken."""
+        self.set_offbeat_results(())
         self._remembered |= set(self.selected_genres())
         self._mixed = []
         self._clear_buttons()
@@ -130,6 +178,38 @@ class TrackFilterRow(_ButtonControl):
     def restore_genres(self, genres: list[str]) -> None:
         """Die erste Cacheantwort darf eine gespeicherte Richtung nicht abwählen."""
         self._restored = set(genres)
+
+    def restore_offbeat_mode(self, mode: object) -> None:
+        """Alte oder ungültige Einstellungen starten ohne Offbeat-Analyse."""
+        index = self.offbeat_mode.findData(mode) if isinstance(mode, str) else -1
+        self.offbeat_mode.setCurrentIndex(max(0, index))
+
+    def _offbeat_changed(self):
+        active = self.offbeat_mode.currentData() != "off"
+        if not active and self._offbeat_dialog is not None:
+            self._offbeat_dialog.hide()
+        self.offbeat_results.setEnabled(active and bool(self._offbeat_tracks))
+        self._update_toggle()
+
+    def set_offbeat_results(self, tracks) -> None:
+        """Zeige nur die Befunde des aktuellen Laufs, auch für ausgefilterte Titel."""
+        if self._offbeat_dialog is not None:
+            self._offbeat_dialog.close()
+            self._offbeat_dialog.deleteLater()
+            self._offbeat_dialog = None
+        self._offbeat_tracks = [t for t in tracks if getattr(t, "_offbeat_result", None)]
+        self._offbeat_changed()
+
+    def _show_offbeat_results(self):
+        from .offbeat_results import OffbeatResultsDialog
+
+        if not self._offbeat_tracks or self.offbeat_mode.currentData() == "off":
+            return
+        if self._offbeat_dialog is None:
+            self._offbeat_dialog = OffbeatResultsDialog(self._offbeat_tracks, self)
+        self._offbeat_dialog.showNormal()
+        self._offbeat_dialog.raise_()
+        self._offbeat_dialog.activateWindow()
 
     def persistent_genres(self) -> list[str]:
         """Auch während eines Ordnerwechsels die noch ausstehende Wahl sichern."""
@@ -184,9 +264,13 @@ class TrackFilterRow(_ButtonControl):
         low, high = self.bpm_from.value(), self.bpm_to.value()
         if low and high and low > high:
             low, high = high, low
-        return {
+        settings = {
             "genre_filter": self.selected_genres(),
             # Roh weitergeben: geprueft wird beim Start, mit Fehlermeldung.
             "bpm_values": self.bpm_values.text(),
             "bpm_range": (low, high or 999) if low or high else None,
         }
+        mode = self.offbeat_mode.currentData()
+        if mode != "off":
+            settings["offbeat_mode"] = mode
+        return settings

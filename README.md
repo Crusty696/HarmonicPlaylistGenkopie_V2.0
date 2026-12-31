@@ -11,19 +11,9 @@ dekodierten Ton. Es bevorzugt die Datei mit der am besten belegten Analyse.
 Unterschiedlich benannte Remixe mit eigenem Ton bleiben getrennt. Beim
 Umsortieren einer bestehenden Liste bleiben alle Einträge erhalten.
 
-**Stand 13.12.2026:** Letzter Commit `98656092` vom 10.12. auf dem lokalen
-Branch `review-gui-zeitlimit` (ohne Upstream). Im Arbeitsbaum liegen
-uncommittete Änderungen an Code und Tests, darunter das neue
-`hpg_core/track_filter.py` (Auswahl der Sammlung nach BPM und Genre vor der
-Playlist). Der letzte in `docs/` dokumentierte Volltest steht in der
-[Laufstichprobe vom 05.12.](docs/LAUFSTICHPROBE_2026-12-05.md) (nur lokal, nicht
-in git): **6.938 Tests bestanden, 8 übersprungen, 81,61 % Coverage**. Er liegt vor
-den Commits vom 07. bis 10.12. und belegt den aktuellen Stand nicht. Eine
-vollständige manuelle Audio-/Usability-Abnahme ist nicht belegt. Derselbe Bericht
-hält fest: Der Analyselauf brach bei 771 von 2.521 Dateien mit beschädigtem
-Analysepool ab; von 770 Ergebnissen hatten nur 49 ein verifiziertes Beatgrid. Der
-spätere Commit `17a4c6e4` macht die Beat-Erkennung von der Rekordbox-Version
-unabhängig. Ein neuer Lauf dazu ist dort nicht dokumentiert.
+Für den direkten Start unter Windows öffne `HarmonicPlaylistGenerator.exe`
+im Projektordner. Der [Start aus dem Projekt](#start-aus-dem-projekt)
+verwendet die Python-Umgebung. Beide Startwege nutzen dieselben Benutzerdaten.
 
 ## Regeln und Fallen
 
@@ -68,6 +58,34 @@ bleiben davon getrennt.
 4. Geplante Übergänge, Messdiagnosen und hörbare Vorschauen in der App prüfen.
    Nicht jedes Nachbarpaar besitzt automatisch einen zulässigen Übergang.
 5. Playlist und freigegebene Mixpunktdaten exportieren.
+
+### Psytrance-Offbeat (experimentell)
+
+Unter **Filter → Psytrance-Offbeat** den Modus wählen und eine neue Playlist
+erzeugen. HPG merkt sich die Einstellung. Zum Kennenlernen eignet sich
+**Nur anzeigen**. Nach der Messung öffnet **Befunde** die sortierbare Liste
+der untersuchten Dateien mit allen drei Abschnitten, auch für Titel außerhalb
+der fertigen Playlist.
+
+| Modus | Wirkung auf neue Playlists |
+| --- | --- |
+| Aus (Voreinstellung) | Keine zusätzliche Messung oder Einschränkung. |
+| Nur anzeigen | Bassmuster der passenden Psytrance-Titel anzeigen. Die Auswahl bleibt unverändert. |
+| Nur Offbeat | Nur Psytrance mit eindeutigem Offbeat in allen drei Abschnitten. |
+| Offbeat inkl. gemischter Titel | Zusätzlich Titel mit Offbeat und einem weiteren erkannten Muster wie Rolling oder Doppel. |
+
+Beide einschränkenden Modi schließen unklare Befunde aus. Für sie bitte die
+drei Techno-Sets ausschalten. Die üblichen BPM-, Raster- und Übergangsprüfungen
+gelten weiterhin. Das Umsortieren bestehender Sets erhält ihre Titel.
+
+HPG liest je drei getrennte Abschnitte von 16 Sekunden am Quellort. Der
+Modellbereich umfasst auf ganze Werte gerundet 125 bis 151 BPM. Fehlende
+Messungen, unsichere Bassimpulse und ungeeignete Raster bleiben unklar.
+Ein Befund beschreibt die Messstellen. Er ist kein sicheres Stilurteil
+für den gesamten Titel. Der erste Lauf dauert je nach Sammlung länger.
+Vollständige Messungen liegen in einer separaten Datei
+`hpg_cache_v185.offbeat_v1.db` neben dem Analyse-Cache. Änderungen der
+Musikdatei, des Rasters oder des Modells machen den alten Treffer ungültig.
 
 ## Analyse und Vorschau
 

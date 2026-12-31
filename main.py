@@ -247,7 +247,8 @@ from hpg_core.theme import (
 )
 from hpg_core.error_reporter import get_error_reporter
 from hpg_core.resource_limits import filter_library_tracks as apply_resource_limits
-from hpg_core.genres import TECHNO_WORLD, resolve_track_genre
+from hpg_core.genres import PSYTRANCE_WORLD, TECHNO_WORLD, resolve_track_genre
+from hpg_core import offbeat
 from hpg_core.ui.display_status import (
     count_heard_transitions,
     default_transition_ratings_path,
@@ -2473,6 +2474,11 @@ class PlaylistPanel(QWidget):
                 effective_genre, track, contradiction
             )
             genre_sort_key = format_genre_with_source(effective_genre, track)
+            bass = getattr(track, "_offbeat_result", None)
+            if bass:
+                label = offbeat.LABELS[bass[0]]
+                genre_display = f"{genre_display} · {label}"
+                genre_tooltip = f"{genre_tooltip or genre_sort_key}\nPsytrance-Offbeat (experimentell): {label}"
             genre_item = _GenreTableItem(genre_display, genre_sort_key)
             fg_color, bg_color = GENRE_COLORS.get(effective_genre, GENRE_DEFAULT)
             genre_item.setForeground(QColor(fg_color))
@@ -4803,9 +4809,11 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 pass
             else:
                 state["bpm_values"] = values
+        if raw.get("offbeat_mode") in offbeat.MODES:
+            state["offbeat_mode"] = raw["offbeat_mode"]
         genres = raw.get("genre_filter")
         if isinstance(genres, list):
-            from hpg_core.genres import OTHER_WORLD, PSYTRANCE_WORLD
+            from hpg_core.genres import OTHER_WORLD
             state["genre_filter"] = [
                 genre for genre in (TECHNO_WORLD, PSYTRANCE_WORLD, OTHER_WORLD) if genre in genres
             ]
@@ -4844,6 +4852,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         if "bpm_values" in state:
             panel.track_filter.bpm_values.setText(state["bpm_values"])
         panel.track_filter.restore_genres(state.get("genre_filter", []))
+        panel.track_filter.restore_offbeat_mode(state.get("offbeat_mode", "off"))
         if "energy_direction" in state:
             advanced.energy_direction.setCurrentIndex(advanced.energy_direction.findData(state["energy_direction"]))
         for name, control in (
@@ -4897,6 +4906,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             panel.track_filter.bpm_from.valueChanged,
             panel.track_filter.bpm_to.valueChanged,
             panel.track_filter.bpm_values.textChanged,
+            panel.track_filter.offbeat_mode.currentIndexChanged,
             panel.analysis_workers_box.valueChanged,
             advanced.energy_direction.currentTextChanged,
             advanced.peak_position_slider.valueChanged,
@@ -4930,6 +4940,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             "bpm_from": panel.track_filter.bpm_from.value(),
             "bpm_to": panel.track_filter.bpm_to.value(),
             "bpm_values": panel.track_filter.bpm_values.text(),
+            "offbeat_mode": panel.track_filter.offbeat_mode.currentData(),
             "analysis_workers": panel.analysis_workers_box.value(),
             "energy_direction": advanced.energy_direction.currentData(),
             "peak_position": advanced.peak_position_slider.value(),
@@ -5138,6 +5149,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 self._publish_with_settings(result, {})
                 self.mix_tips_panel._loaded_plans = True
                 self.analyzed_raw_tracks = list(result.tracks)
+                self.library_panel.track_filter.set_offbeat_results(())
                 self._repair_library = tuple(result.tracks)
                 self._replacement_excluded.clear()
                 self._replacement_from_cache = True
@@ -6962,11 +6974,17 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             self.status_bar.set_status("Richtungen werden gelesen …")
             return True
         three_sets = generate and self.library_panel.three_sets_box.isChecked()
+        offbeat_mode = settings.get("offbeat_mode", "off") if generate else "off"
+        restrict_bass = offbeat_mode in offbeat.FILTER_MODES
         # Ein BPM-Filter kann die normale Auswahl noch auf eine Richtung eingrenzen.
         message = ""
-        if three_sets and settings.get("genre_filter") and TECHNO_WORLD not in settings["genre_filter"]:
+        if restrict_bass and (three_sets or (
+                settings.get("genre_filter") and PSYTRANCE_WORLD not in settings["genre_filter"])):
+            message = ("Der Offbeat-Filter gilt für Psytrance. Bitte Psytrance wählen und die drei "
+                       "Techno-Sets ausschalten oder den Offbeat-Filter deaktivieren.")
+        elif three_sets and settings.get("genre_filter") and TECHNO_WORLD not in settings["genre_filter"]:
             message = "Für die drei Techno-Sets bitte die Techno-Richtung wählen."
-        elif (generate and not three_sets
+        elif (generate and not three_sets and not restrict_bass
                 and not settings.get("bpm_range") and not settings.get("bpm_values")
                 and (mixed := self.library_panel.track_filter.mixed_worlds())):
             message = mixed_message(mixed)
@@ -7030,6 +7048,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             "bpm_tolerance": bpm_tolerance,
             "advanced_params": advanced_params,
             "genre_filter": settings.get("genre_filter", []),
+            "offbeat_mode": "off" if three_sets else offbeat_mode,
             "bpm_values": bpm_values,
             "bpm_range": settings.get("bpm_range"),
             "ai_enabled": ai_enabled,
@@ -7072,6 +7091,13 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         # Worker erstellen und starten
         self._set_run_state(RunState.AUDIO)
         self.worker = AnalysisWorker(folder_path=settings["folder"], cache_policy=cache_policy)
+        if generate:
+            self.library_panel.track_filter.set_offbeat_results(())
+        if settings["offbeat_mode"] != "off":
+            self.worker.offbeat_settings = {
+                name: deepcopy(settings[name])
+                for name in ("offbeat_mode", "genre_filter", "bpm_range", "bpm_values")
+            }
         self.worker.prepare_only = _library_folders is not None
         if _library_folders is not None:
             self.worker.scan_folders = _library_folders
@@ -7301,9 +7327,14 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         if not preserve_membership:
             generation_tracks = self._filtered_library(settings)
             if not generation_tracks and self.analyzed_raw_tracks:
+                message = "Kein Titel passt zur BPM- und Richtungs-Auswahl."
+                if settings.get("offbeat_mode") in offbeat.FILTER_MODES:
+                    message = ("Kein passender Psytrance-Titel für den Offbeat-Filter. "
+                               "Unter Filter die Befunde ansehen oder „Nur anzeigen“ wählen. "
+                               + settings.get("offbeat_summary", ""))
                 self._finish_run(
                     RunState.ERROR,
-                    "Kein Titel passt zur BPM- und Richtungs-Auswahl.",
+                    message,
                 )
                 return
             self._playlist_selection_report = None
@@ -7649,6 +7680,9 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
                 final_message += self._unconfirmed_music_note(unconfirmed)
             warning = (self._playlist_selection_warning + rotation_warning).strip()
             if not (self._run_settings or {}).get("collection_set_length"):
+                bass_info = (self._run_settings or {}).get("offbeat_summary")
+                if bass_info:
+                    final_message += f" | Psytrance · {bass_info}"
                 if warning:
                     final_message += f" {warning}"
                 self._finish_run(final_state, final_message)
@@ -7925,6 +7959,9 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         # Ctrl+R kann noch das Set eines anderen Ordners verwenden.
         if run_settings.get("folder") == self.library_panel.current_folder:
             self.library_panel.show_analyzed_genres(self.analyzed_raw_tracks)
+            if run_settings.get("offbeat_mode", "off") != "off":
+                self.library_panel.track_filter.set_offbeat_results(self.analyzed_raw_tracks)
+                run_settings["offbeat_summary"] = getattr(source_worker, "offbeat_summary", "")
 
         # Ohne KI kann der Lauf sofort genau einmal final publiziert werden.
         # Mit KI bleibt der vorherige Zustand sichtbar; der neue Lauf wird erst
@@ -8084,11 +8121,12 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         tracks = self.analyzed_raw_tracks
         if settings.get("collection_set_length"):
             tracks = filter_tracks(tracks, genres=(TECHNO_WORLD,))
-        return filter_tracks(
+        candidates = filter_tracks(
             tracks, genres=settings.get("genre_filter", ()),
             bpm_values=settings.get("bpm_values", ()),
             bpm_range=settings.get("bpm_range"),
         )
+        return offbeat.selection(candidates, settings.get("offbeat_mode", "off"))
 
     def _can_replace_marked_tracks(self):
         return (bool(self.playlist) and self.current_generation_result is not None

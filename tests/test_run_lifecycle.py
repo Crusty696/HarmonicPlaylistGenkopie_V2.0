@@ -494,7 +494,7 @@ def test_erneute_playlist_verwendet_neue_uebergaenge_ohne_export(qtbot, monkeypa
   window.library_panel.verify_audio_box.setChecked(False)  # Explicit plan-only fixture
   monkeypatch.setattr(window, "_playlist_history_file", lambda: tmp_path / "exports.json")
   window.analyzed_raw_tracks = [
-    make_track(filePath=f"C:/synthetic/{name}.wav", fileName=name, bpm=126.0)
+    make_track(filePath=f"C:/synthetic/{name}.wav", fileName=name, title=name, bpm=126.0)
     for name in "abcd"
   ]
   history_path = tmp_path / "playlist_transition_history.json"
