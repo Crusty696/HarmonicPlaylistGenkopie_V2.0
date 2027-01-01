@@ -26,7 +26,7 @@ mutagen==1.47.0
 
 # Datenbank (Rekordbox-Import)
 SQLAlchemy==2.0.51 # Direkt importiert in rekordbox_importer.py (joinedload)
-pyrekordbox==0.4.4 # Optional zur Laufzeit: Rekordbox-Datenbank-Import
+pyrekordbox==0.5.0 # Optional zur Laufzeit: Rekordbox-Datenbank-Import
 
 # Signal-Processing
 scipy==1.13.1      # Required for transition_renderer
