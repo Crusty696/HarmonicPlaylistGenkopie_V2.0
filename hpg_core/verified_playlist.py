@@ -555,7 +555,11 @@ def _render_with_evidence(render_clip, clip, plan, first, second):
         for side, track, cue, end in (("a", first, cue_a, end_a), ("b", second, cue_b, end_b)):
             evidence[f"bar_phase_reliable_{side}"] = bool(getattr(spec, f"bar_phase_reliable_{side}", False))
             evidence[f"candidate_scope_{side}"] = _local_candidate_scope(track, cue, end, side)
-            for name, value in _local_origin_status(track, cue, end, source_bound).items():
+            origin = _local_origin_status(track, cue, end, source_bound)
+            if source_bound and pcm_bound:
+                from .audio_origin import local_status
+                origin.update(local_status(track, proof[side], cue, end))
+            for name, value in origin.items():
                 evidence[f"{name}_{side}"] = value
         return response
     ok = _renders_audibly(observe, clip, plan, first, second)

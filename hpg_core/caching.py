@@ -548,6 +548,7 @@ def dict_to_track(d: dict, *, check_feature_producer: bool = True) -> Track:
     """Restore a validated track, checking cache freshness by default."""
     rb_display = d.get("_rb_display") if isinstance(d, dict) else None
     pcm = d.get("_pcm_identity") if isinstance(d, dict) else None
+    origin = d.get("_audio_origin") if isinstance(d, dict) and check_feature_producer else None
     tempo_inputs = d.get("_audio_tempo_inputs") if isinstance(d, dict) else None
     d = validate_track_dict(_snapshot_value(d))
     if check_feature_producer:
@@ -566,6 +567,10 @@ def dict_to_track(d: dict, *, check_feature_producer: bool = True) -> Track:
         if k in ('filePath', 'fileName'):
             continue
         setattr(track, k, v)
+    if origin is not None:
+        from .audio_origin import cached_evidence
+        if cached_evidence(track, origin) is not None:
+            track._audio_origin = _snapshot_value(origin)
     return track
 
 
@@ -1222,6 +1227,8 @@ def merge_cached_ai_metadata(
             original = json.loads(old_json)
             if isinstance(original.get("_pcm_identity"), str):
                 filtered["_pcm_identity"] = original["_pcm_identity"]
+                if isinstance(original.get("_audio_origin"), dict):
+                    filtered["_audio_origin"] = original["_audio_origin"]
             if isinstance(original.get("_audio_tempo_inputs"), dict):
                 filtered["_audio_tempo_inputs"] = original["_audio_tempo_inputs"]
             display = original.get("_rb_display")
@@ -1408,6 +1415,11 @@ def cache_track(cache_key: str, track: Track, *, replace_cancel=None) -> bool:
             # und kein Bestandteil exportierter Sets.
             if isinstance(pcm, str) and len(pcm) == 64:
                 filtered["_pcm_identity"] = pcm
+                origin = getattr(track, "_audio_origin", None)
+                if origin is not None:
+                    from .audio_origin import cached_evidence
+                    if cached_evidence(track, origin) is not None:
+                        filtered["_audio_origin"] = _snapshot_value(origin)
             tempo_inputs = getattr(track, "_audio_tempo_inputs", None)
             if isinstance(tempo_inputs, dict):
                 filtered["_audio_tempo_inputs"] = tempo_inputs

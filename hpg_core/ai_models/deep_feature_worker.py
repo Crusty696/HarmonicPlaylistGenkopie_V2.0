@@ -41,7 +41,9 @@ def generate(request):
     with source_context as source:
         duration = len(source)/source.samplerate
         if request['kind'] == 'embedding':
-            result = _generate_embedding(source, request, duration)
+            from .onnx_engine import embedding_sessions
+            with embedding_sessions():
+                result = _generate_embedding(source, request, duration)
         else:
             raise ValueError('Unknown feature kind')
         result['reader_backend'] = getattr(source, 'backend', 'hpg-libsndfile')

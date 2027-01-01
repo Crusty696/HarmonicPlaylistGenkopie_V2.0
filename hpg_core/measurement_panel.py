@@ -507,6 +507,11 @@ def _deep_summary(track):
 
     duration = getattr(track, "duration", None)
     parts = []
+    if getattr(track, "_audio_origin", None):
+        from .audio_origin import summary
+        observation = summary(track)
+        if observation:
+            parts.append(observation)
     statuses = {"disabled": "deaktiviert", "unavailable": "nicht verfügbar",
                 "unsupported": "nicht unterstützt", "skipped": "übersprungen"}
     for field, label, kind in (

@@ -41,6 +41,7 @@ class ModelGrid:
     anchor_s: float      # erste Takt-Eins ab Trackbeginn
     confidence: float    # Anteil der Takt-Eins-Stimmen, unter 1
     beats_used: int
+    gap_fit: bool = False
 
 
 def section_votes(audio, sr, period, offset):
@@ -114,6 +115,30 @@ def _model_downbeat(beat_windows, beats, numbers):
     return one, min(share, 0.99)
 
 
+def _unique_gap_fit(times, rough):
+    """Resolve integer beat counts over long gaps, never discard a model window."""
+    span = times[-1] - times[0]
+    estimated = span * rough / 60.
+    if not np.isfinite(estimated) or not 1 <= estimated <= 6000:
+        return None
+    # Include the two endpoint residuals when bounding integer counts.
+    radius = int(np.ceil(estimated * _MAX_TEMPO_DRIFT)) + 1
+    candidate = None
+    for count in range(max(1, round(estimated) - radius), round(estimated) + radius + 1):
+        numbers = np.rint((times - times[0]) * count / span)
+        period, offset = np.polyfit(numbers, times, 1)
+        if period <= 0 or abs(60. / period / rough - 1.) > _MAX_TEMPO_DRIFT:
+            continue
+        residual = np.abs(times - (offset + numbers * period))
+        # This extra recovery path needs every beat within one model frame.
+        if not np.all(residual <= _MAX_FIT_ERROR_SECONDS):
+            continue
+        if candidate is not None:
+            return None
+        candidate = period, offset, numbers
+    return candidate
+
+
 def fit_model_grid(beat_windows, audio, sr, *, attack_windows=None) -> ModelGrid | None:
     """None, sobald Schlaege oder Takt-Eins unsicher sind oder das Tempo schwankt.
 
@@ -142,11 +167,16 @@ def fit_model_grid(beat_windows, audio, sr, *, attack_windows=None) -> ModelGrid
     for _ in range(3):
         period, offset = np.polyfit(numbers, times, 1)
         numbers = np.round((times - offset) / period)
-    if period <= 0 or abs(60.0 / period / rough - 1.0) > _MAX_TEMPO_DRIFT:
-        return None
     error = np.abs(times - (offset + numbers * period))
-    if float(np.percentile(error, 95)) > _MAX_FIT_ERROR_SECONDS:
-        return None
+    gap_fit = (period <= 0 or abs(60.0 / period / rough - 1.0) > _MAX_TEMPO_DRIFT
+               or float(np.percentile(error, 95)) > _MAX_FIT_ERROR_SECONDS)
+    if gap_fit:
+        if attack_windows is None or covered != BEATGRID_MIN_WINDOWS:
+            return None
+        unique = _unique_gap_fit(times, rough)
+        if unique is None:
+            return None
+        period, offset, numbers = unique
     if attack_windows is not None:
         refined = _fit_attack_times(attack_windows, sr, period, offset)
         if refined is None:
@@ -155,15 +185,39 @@ def fit_model_grid(beat_windows, audio, sr, *, attack_windows=None) -> ModelGrid
         # Dieselben Modellschläge mit denselben Nummern müssen weiter passen.
         error = np.abs(times - (offset + numbers * period))
         if (abs(60.0 / period / rough - 1.0) > _MAX_TEMPO_DRIFT
-                or float(np.percentile(error, 95)) > _MAX_FIT_ERROR_SECONDS):
+                or float(np.percentile(error, 100 if gap_fit else 95)) > _MAX_FIT_ERROR_SECONDS):
             return None
-    downbeat = (section_downbeat(audio, sr, period, offset)
-                or _model_downbeat(beat_windows, beats, numbers))
+    downbeat = section_downbeat(audio, sr, period, offset)
+    if not gap_fit and downbeat is None:
+        downbeat = _model_downbeat(beat_windows, beats, numbers)
     if downbeat is None:
         return None
     one, confidence = downbeat
     anchor = float((offset + one * period) % (4.0 * period))
-    return ModelGrid(round(float(60.0 / period), 3), anchor, confidence, len(beats))
+    bpm = round(float(60.0 / period), 3)
+    if gap_fit:
+        from .audio_origin import _agrees
+        if not _agrees(beat_windows, bpm, anchor):
+            return None
+    return ModelGrid(bpm, anchor, confidence, len(beats), gap_fit)
+
+
+def common_phase(candidate, period, residuals):
+    """Fit a single phase to three bass and three attack measurements, in seconds."""
+    if (len(residuals) != 2 or any(len(rows) != BEATGRID_MIN_WINDOWS for rows in residuals)
+            or not np.isfinite(period) or period <= 0 or not np.isfinite(candidate)):
+        return None
+    offsets = [v for rows in residuals for v in rows]
+    if any(v is None or not np.isfinite(v) for v in offsets):
+        return None
+    low, high = min(offsets), max(offsets)
+    tolerance = EXACT_BEAT_SYNC_TOLERANCE_SECONDS
+    if high - low > 2 * tolerance:
+        return None
+    if max(abs(low), abs(high)) <= tolerance:
+        return candidate
+    # Minimise the worst residual. Never tune the two detectors separately.
+    return float((candidate + (low + high) / 2) % period)
 
 
 def _fit_attack_times(windows, sr, period, offset):

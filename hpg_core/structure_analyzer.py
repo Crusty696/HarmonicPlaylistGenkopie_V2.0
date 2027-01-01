@@ -339,13 +339,14 @@ def _estimate_phrase_unit_diagnostics(
   bpm: float,
   genre: str = "Unknown",
   anchor: float = 0.0,
+  *, use_prior: bool = True,
 ) -> tuple[int | None, int | None, float | None, float | None]:
   """Returns accepted unit plus raw best-candidate correlation and margin.
 
   The values are diagnostics, not calibrated probabilities. A rejected best
   candidate remains visible while the caller keeps the genre prior.
   """
-  prior = GENRE_PHRASE_UNITS.get(genre, 8)
+  prior = GENRE_PHRASE_UNITS.get(genre, 8) if use_prior else None
   if bpm <= 0:
     return None, None, None, None
 

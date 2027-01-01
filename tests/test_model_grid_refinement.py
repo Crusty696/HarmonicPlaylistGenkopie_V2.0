@@ -94,6 +94,44 @@ def test_missing_anchor_is_not_a_measured_phase_error(monkeypatch, reason):
     assert result[4]["reason"] == reason
 
 
+
+@pytest.mark.parametrize("fault", ["none", "drift", "jitter", "no_section", "one_model"])
+def test_long_gap_has_one_unambiguous_beat_count_only_after_attack_check(monkeypatch, fault):
+    from tests.test_model_grid import _window
+
+    frames = [_window(start, 120., jitter=.029 if fault == "jitter" else 0.)
+              for start in (10., 312., 727.)]
+    for window in frames:
+        for result in window["results"]:
+            result["decoder"]["bpm"] = 121. if fault == "drift" else 120.24
+    # A 0.2% tempo error adds more than one beat across the silent gap.
+    if fault == "one_model":
+        frames[0]["results"].pop()
+    monkeypatch.setattr(model_grid, "section_downbeat", lambda *a: None if fault == "no_section" else (0, .8))
+    monkeypatch.setattr(model_grid, "_fit_attack_times", lambda w, sr, p, o: (p, o))
+    assert model_grid.fit_model_grid(frames, None, 22050) is None
+    fitted = model_grid.fit_model_grid(frames, None, 22050, attack_windows=[1, 2, 3])
+    if fault == "none":
+        assert fitted is not None and fitted.gap_fit and fitted.bpm == 120.
+        assert fitted.anchor_s == pytest.approx(.4)
+    else:
+        assert fitted is None
+
+
+def test_multiple_exact_counts_are_ambiguous():
+    assert model_grid._unique_gap_fit(np.array([0., 250., 500.]), 120.) is None
+
+
+def test_common_phase_uses_only_training_and_never_averages_a_conflict():
+    from hpg_core.model_grid import common_phase
+    assert common_phase(.499, .5, [[-.002, 0., .001], [.007, .008, .007]]) == pytest.approx(.002)
+    assert common_phase(.2, .5, [[0.] * 3, [.0121] * 3]) is None
+    assert common_phase(.2, .5, [[0.] * 3, [None] * 3]) is None
+    assert common_phase(.2, .5, [[0.] * 3, [float("nan")] * 3]) is None
+    assert common_phase(.2, .5, [[0.] * 3, [0.] * 2]) is None
+    assert common_phase(.2, .5, [[.001] * 3, [.002] * 3]) == .2
+
+
 def _missing(reason="insufficient_evidence"):
     decision = dict(method="dsp", reference=None, anchor_s=0., confidence=0.,
                     neural=dict(reason=reason, transient=False))

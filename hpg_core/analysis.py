@@ -2340,6 +2340,11 @@ def _build_model_grid(file_path, duration, y, sr):
             clips.extend(read_clips(controls))
             clips.sort(key=lambda item: item[0])
         details = {'decode_failures': []}
+        if grid.gap_fit:
+            bass = validate_beatgrid_windows(clips, sr, grid.bpm, anchor=anchor, phase_method="bass_fold")
+            if (len(clips) != 2 * BEATGRID_MIN_WINDOWS or bass.status != "verified"
+                    or bass.windows_checked != len(clips)):
+                return None
         validation = validate_beatgrid_windows(
             clips, sr, grid.bpm, anchor=anchor, collect_diagnostics=True,
             phase_method='native_attack_v1')
@@ -2376,7 +2381,8 @@ def _recover_audio_phase(song, sr, bpm):
              for start in starts]
     period = 60. / bpm
     phases = []
-    for start, clip in clips[:BEATGRID_MIN_WINDOWS]:
+    training = clips[::2]
+    for start, clip in training:
         phase, lock = _beat_phase_from_fold(clip, sr, period)
         if (phase is None or not math.isfinite(phase)
                 or not BEATGRID_MIN_FOLD_LOCK <= lock <= 1.):
@@ -2385,7 +2391,22 @@ def _recover_audio_phase(song, sr, bpm):
     # Kreismedian auch bei einem Phasensprung über die Periodengrenze.
     diffs = (np.asarray(phases) - phases[0] + period/2) % period - period/2
     candidate = float((phases[0] + np.median(diffs)) % period)
-    for method in ('bass_fold', 'native_attack_v1'):
+    from .model_grid import common_phase
+
+    # Select the phase without inspecting the three interleaved controls.
+    methods = ('bass_fold', 'native_attack_v1')
+    residuals = []
+    for method in methods:
+        measured = validate_beatgrid_windows(
+            training, sr, bpm, anchor=candidate, collect_diagnostics=True, phase_method=method)
+        if measured.windows_checked != BEATGRID_MIN_WINDOWS:
+            return None
+        residuals.append([None if row.signed_phase_error_ms is None else row.signed_phase_error_ms / 1000.
+                          for row in measured.window_diagnostics])
+    candidate = common_phase(candidate, period, residuals)
+    if candidate is None:
+        return None
+    for method in methods:
         result = validate_beatgrid_windows(
             clips, sr, bpm, anchor=candidate, collect_diagnostics=True, phase_method=method)
         if result.status != 'verified' or result.windows_checked != count:
@@ -2768,30 +2789,27 @@ def _confirm_rekordbox_bar_rotation(
     while expected_anchor >= bar:
         expected_anchor -= bar
 
-    windows_by_start = {
-        float(window["start_s"]): window
-        for window in beat_windows if type(window) is dict
-        and type(window.get("start_s")) in (int, float)
-    }
-    records = []
     comparisons = comparison.get("windows", [])
     if (len(comparisons) != 6
             or any(row.get("status") != "measured" for row in comparisons)):
         return _unknown_bar_audio_confirmation("incomplete_model_evidence")
 
-    if independent_windows:
-        if len(windows_by_start) != BEATGRID_MIN_WINDOWS:
-            return _unknown_bar_audio_confirmation("incomplete_model_evidence")
-        targets = [
-            (model_id, window)
-            for window in beat_windows
-            for model_id in ("model7", "model8")
-        ]
-    else:
-        targets = [
-            (row["model_id"], windows_by_start.get(float(row["start_s"])))
-            for row in comparisons
-        ]
+    return _measure_bar_windows(bpm, expected_anchor, beat_windows)
+
+
+def _measure_bar_windows(bpm, expected_anchor, beat_windows):
+    """Validate a fixed bar hypothesis against three retained, independent clips."""
+    from .measurement_contract import _complete_model_windows
+    bar = 240. / bpm
+    if (len(beat_windows) != BEATGRID_MIN_WINDOWS
+            or any(type(w) is not dict or type(w.get("start_s")) not in (int, float)
+                   or not math.isfinite(w["start_s"]) or w["start_s"] < 0
+                   or w.get("duration_s") != _BEATGRID_WINDOW_SECONDS for w in beat_windows)
+            or not _complete_model_windows({(m, w["start_s"]) for m in ("model7", "model8")
+                                            for w in beat_windows}, disjoint=True)):
+        return _unknown_bar_audio_confirmation("incomplete_model_evidence")
+    records = []
+    targets = [(model, w) for w in beat_windows for model in ("model7", "model8")]
 
     confirmed_audio_windows = {}
     for model_id, source_window in targets:
@@ -2823,34 +2841,11 @@ def _confirm_rekordbox_bar_rotation(
 
         width = float(source_window["duration_s"])
         try:
-            rate = int(sr)
-            first = int(start * rate)
-            count = int(width * rate)
-            retained_audio = (source_window.get("_audio")
-                              if independent_windows and type(source_window) is dict else None)
-            if isinstance(retained_audio, np.ndarray):
-                rate = 44100
-                count = int(width * rate)
-            if (isinstance(retained_audio, np.ndarray)
-                    and retained_audio.ndim == 1 and len(retained_audio) == count):
-                audio = retained_audio
-                audio_start = start
-            elif rate > 0 and y is not None and len(y) >= first + count:
-                audio = np.asarray(y)[first:first + count]
-                audio_start = first / rate
-            else:
-                rate = 44100
-                audio, loaded_rate = _load_analysis_audio(
-                    file_path, sr=rate, offset=start, duration=width,
-                    res_type="soxr_hq",
-                )
-                if loaded_rate != rate:
-                    raise ValueError("source_rate")
-                audio = np.asarray(audio)
-                audio_start = start
-                count = int(width * rate)
-            if (audio.ndim != 1 or len(audio) != count
-                    or not np.isfinite(audio).all()):
+            rate = 44100
+            audio_start = start
+            audio = source_window.get("_audio")
+            if (not isinstance(audio, np.ndarray) or audio.ndim != 1
+                    or len(audio) != int(width * rate) or not np.isfinite(audio).all()):
                 raise ValueError("incomplete_audio_window")
             events = [
                 dict(time_s=event["time_s"] - audio_start,
@@ -2876,13 +2871,10 @@ def _confirm_rekordbox_bar_rotation(
                 record.update(status="rejected", reason="audio_phase_conflict")
             else:
                 record.update(status="confirmed", reason="measured")
-                if independent_windows:
-                    if not isinstance(retained_audio, np.ndarray):
-                        raise ValueError("independent_audio_missing")
-                    confirmed_audio_windows[start] = retained_audio
+                confirmed_audio_windows[start] = audio
         except Exception as error:
             record.update(status="error", reason="audio_error")
-            logger.warning("Rekordbox-Taktkandidat %.3fs: %s", start, type(error).__name__)
+            logger.warning("Taktkandidat %.3fs: %s", start, type(error).__name__)
 
     if len(records) != 6 or any(row["status"] != "confirmed" for row in records):
         reason = next((row["reason"] for row in records if row["status"] != "confirmed"),
@@ -2892,19 +2884,12 @@ def _confirm_rekordbox_bar_rotation(
 
     final_details = {}
     try:
-        if independent_windows:
-            final = validate_beatgrid_windows(
-                sorted(confirmed_audio_windows.items()), 44100, bpm,
-                anchor=expected_anchor,
-                collect_diagnostics=True,
-            )
-        else:
-            final = _validate_track_beatgrid(
-                file_path, duration, bpm, expected_anchor, head_audio=y,
-                head_sr=sr, diagnostics=final_details,
-            )
+        final = validate_beatgrid_windows(
+            sorted(confirmed_audio_windows.items()), 44100, bpm,
+            anchor=expected_anchor, collect_diagnostics=True,
+        )
     except Exception as error:
-        logger.warning("Rekordbox-Taktkandidat-Gesamtgrid: %s", type(error).__name__)
+        logger.warning("Taktkandidat-Gesamtgrid: %s", type(error).__name__)
         return dict(status="error", reason="final_grid_error",
                     expected_anchor_s=expected_anchor, final_grid_status="unknown",
                     windows=records)
@@ -2915,13 +2900,12 @@ def _confirm_rekordbox_bar_rotation(
     confirmation = dict(status="audio_confirmed", reason="measured",
                         expected_anchor_s=expected_anchor,
                         final_grid_status=final.status, windows=records)
-    if independent_windows:
-        confirmation["_final_validation"] = final
-        confirmation["_final_details"] = final_details
-        confirmation["_final_downbeat"] = dict(
-            reason="external_alignment", stage="external_alignment",
-            beats_detected=0, beats_used=0,
-        )
+    confirmation["_final_validation"] = final
+    confirmation["_final_details"] = final_details
+    confirmation["_final_downbeat"] = dict(
+        reason="external_alignment", stage="external_alignment",
+        beats_detected=0, beats_used=0,
+    )
     return confirmation
 
 
@@ -4381,6 +4365,8 @@ def _analyze_rekordbox_path(
     )
 
     track._pcm_identity = pcm_proof.get("_pcm_identity")
+    from .audio_origin import attach as attach_audio_origin
+    attach_audio_origin(track, y_fenster, sr)
     _bind_rb_display(track, rekordbox_data)
     return _finalize_analyzed_track(
         track, cache_key=cache_key, cache_policy=cache_policy,
@@ -4983,6 +4969,8 @@ def _analyze_audio_path(
         )
 
         track._pcm_identity = pcm_proof.get("_pcm_identity")
+        from .audio_origin import attach as attach_audio_origin
+        attach_audio_origin(track, y_fenster, sr)
         track._audio_tempo_inputs = {"bpm": tag_bpm, "genre": genre_id3}
         _bind_rb_display(track, rekordbox_data)
         return _finalize_analyzed_track(

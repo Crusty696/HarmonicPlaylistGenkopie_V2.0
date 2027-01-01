@@ -63,6 +63,35 @@ def runtime(monkeypatch, tmp_path):
     engine.clear_model_cache()
 
 
+
+@pytest.mark.parametrize("first", [True, False])
+def test_fallback_and_explicit_cpu_do_not_share_provenance(runtime, monkeypatch, first):
+    monkeypatch.setattr(engine.directml_device, "choose_device_id", lambda: None)
+    variants = {k: engine.get_model(runtime.path, prefer_directml=k) for k in (first, not first)}
+    assert variants[False] is not variants[True]
+    assert variants[False].describe()["fallback_reason"] is None
+    assert variants[True].describe()["requested_providers"][0] == "DmlExecutionProvider"
+    assert variants[True].describe()["session_providers"] == ["CPUExecutionProvider"]
+    assert variants[True].describe()["fallback_reason"] == "No suitable discrete DirectML adapter"
+
+
+def test_embedding_scope_reuses_five_models_then_restores_limit(runtime):
+    paths = [runtime.path.with_name(f"model-{i}.onnx") for i in range(5)]
+    for p in paths:
+        p.write_bytes(b"model")
+    with pytest.raises(ValueError, match="abort"):
+        with engine.embedding_sessions():
+            for _ in range(3):
+                for p in paths:
+                    engine.get_model(p)
+            assert len(runtime.created) == 5
+            raise ValueError("abort")
+    assert len(engine._CACHE) <= 2
+    for p in paths:
+        engine.get_model(p)
+    assert len(engine._CACHE) == 2
+
+
 def test_missing_runtime(runtime, monkeypatch):
     monkeypatch.setitem(sys.modules, 'onnxruntime', None)
     with pytest.raises(engine.ModelUnavailableError):

@@ -32,6 +32,26 @@
 > Aktueller Auftrag und `docs/PROJECT_KNOWLEDGE.md` gehen alten
 > Fortsetzungsbefehlen vor.
 
+## Arbeitsstand 01.01.2027 · HPG 3.7.3 ohne Rekordbox
+
+Ausgangspunkt ist 553fc037. Die Installation von Rekordbox und der entfernte native Prozess sind keine Voraussetzungen. Ausgangsanalysen bleiben erhalten. Für unabhängige Vergleiche gilt die Aufteilung nach PCM-Identität vor der Auswertung. Die 57 bereits untersuchten Pfade sind eine bekannte Fehlergruppe und kein unabhängiger Qualitätsnachweis.
+
+| Anforderung | Zuständigkeit und erlaubte Dateien | Ziel und Ablösekriterium | Regression und technischer Nachweis | Unabhängige Qualität und offene Punkte |
+| --- | --- | --- | --- | --- |
+| Fehlende Phase | Analyse, hpg_core/analysis.py, model_grid.py | Gemeinsamer Offset aus drei Fenstern, drei weitere zur Kontrolle. Beide Verfahren müssen in allen sechs Fenstern bis 6 ms passen. Abschnittsvotum bleibt Pflicht. | tests/test_model_grid_refinement.py, Positivsignal, fehlende Fenster, Attack-Konflikt, Ausreißer | 57 Kandidaten und Kontrollen, keine neu gesperrte Kontrolle. Kein Prozentziel ohne externe Taktmarken. |
+| Takt und Phrasen | Analyse und Cache, hpg_core/audio_origin.py, analysis.py, structure_analyzer.py, caching.py, measurement_panel.py | Getrennte Belege für Takt, Periode und Grenze. Keine Übernahme bei Widerspruch. Keine Umdeutung als Rekordbox-Referenz. | tests/test_audio_origin.py, unabhängige Fenster, Rotation, fehlender Nachweis, Cache-Rundlauf | Keine Freigabe der Negativkontrollen. Persönliche Hörrichtigkeit bleibt ohne unabhängige Labels offen. |
+| Übergänge | Renderprüfung, hpg_core/verified_playlist.py mit vorhandener Anzeige in main.py | Quell- und PCM-Bindung, Einsatz und Ende getrennt. Unbestätigte Harmonie bleibt unbestätigt. | tests/test_audio_origin.py, gespeicherte und frische Pläne mit Originalmusik | Keine Bestätigung allein aus BPM oder Genre. 2 BPM, 6 ms und Harmoniegrenzen bleiben erhalten. |
+| GPU und Modellcache | Laufzeit, hpg_core/ai_models/onnx_engine.py und deep_feature_worker.py | Fünf Sessions pro Embedding-Auftrag, sonst zwei. CPU-Wunsch und Rückfall getrennt halten. | tests/test_onnx_engine.py, zwei 29-s-Fenster mit identischem PCM, CPU und DirectML getrennt profilieren | Embedding und Energie maximal 0,0001 absolute Abweichung, Kosinus mindestens 0,999999. UMAP nur Diagnose. Kein Wechsel der Voreinstellung. |
+
+### Gegenproben und Grenzen am 01.01.2027
+
+- Der Vergleich der isolierten Phasenkorrektur umfasste 74 Dateipfade mit 73 unterschiedlichen PCM-Inhalten. 57 problematische Dateien entsprachen 56 Aufnahmen. Die beiden Gruppen mit je 28 Aufnahmen überschnitten sich nicht. Sieben Dateien boten zu wenige getrennte Fenster, 20 zu wenige verwertbare Phasenmessungen, 29 zu große Abweichungen. Eine bestand die Phase ohne klare Eins. In dieser Gruppe ergab sich keine neue vollständige Bestätigung.
+- Bei fünf Kontrollen und zwölf Vergleichstiteln erhielten drei weitere Dateien eine passende Phase mit Abschnittsvotum. Beim Vergleichstitel mit gesichertem Taktanfang betrug die Differenz 3,82 ms. Ein weiterer Vergleich belegte nur die Phase mit 2,32 ms Abstand. Diese kleine Auswahl liefert keine Trefferquote. Vergleichszeiten waren keine Eingabe der Korrektur, die BPM waren vorgegeben.
+- Lange Abstände können beim Runden der Schlagzahl eine Mehrdeutigkeit erzeugen. Die neue Zählung erfordert eine einzige passende Lösung, alle Modellschläge innerhalb eines Modellframes, Übereinstimmung der Modelle mit den Abschnittswechseln sowie sechs getrennte Fenster mit höchstens 6 ms Fehler für Bass und Anschlag. Der Nachweis der Zählung erfolgt separat vom Phasenvergleich.
+- Bei der Prüfung der bestehenden Audioanalysen blieben nach Eingangsprüfungen 45 Titel für zusätzliche Taktmessungen. Bei 22 fehlte die Übereinstimmung in den Kontrollfenstern, bei neun war der Taktanfang zu schwach, bei sechs fehlte das Abschnittsvotum, vier hatten zu wenige weitere Fenster und vier einen Phasenkonflikt. Damit ist die positive Taktbestätigung bisher nur mit kontrollierten Testdaten belegt.
+- Der optionale SQLite-Zusatzbefund ist an die Analyse und die ausgewerteten Modellfenster gebunden. Alte Datensätze bleiben lesbar. Erst eine Neuanalyse liefert den Zusatzbefund. Ein geladenes Set allein liefert keinen solchen Beleg. Eine beobachtete Wiederholung in beiden Hälften ist ohne bestätigte Eins kein Beleg für einen konkreten Übergang.
+- Die GPU-Gegenprobe nutzte zwei identische 29-Sekunden-Ausschnitte auf CPU und RX 7800 XT. Das Profil zeigte 158 DirectML-Ereignisse und 14 CPU-Ereignisse auf dem GPU-Pfad. Fünf Modelle wurden je Durchlauf jeweils einmal geladen. Der maximale absolute Embedding-Abstand betrug 0,000000626. Die Profilzeiten von rund 0,63 s für CPU und 1,28 s für DirectML belegen für diesen Versuch keinen Geschwindigkeitsvorteil der GPU.
+
 ## Historischer Plan und datierte Umsetzung bis 16.10.2026
 
 > **Stand 16.10.2026: Umsetzung beauftragt und technisch integriert; keine vollständige Produkt- oder musikalische Abnahme.** Der folgende Vorbereitungstext ist historisch. Aktuelle Nachweise und Grenzen stehen am Dokumentende. Nutzerauftrag umfasst inzwischen native Beat-/Takt-/Phrasenverarbeitung, Stems, Embeddings und Produktanbindung. Keine Stem-Wiederholung, keine Wiederholung gültiger Tests und kein EXE-Build vor Funktionsnachweisen.

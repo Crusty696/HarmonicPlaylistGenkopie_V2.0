@@ -1,10 +1,11 @@
 """Begrenzte, prozesslokale ONNX-Sessions mit explizitem CPU-Fallback.
 
-Der LRU hält höchstens zwei Wrapper. Extern gehaltene Wrapper zählen nicht zu
+Der LRU hält zwei Wrapper, im isolierten Embedding-Auftrag höchstens fünf. Extern gehaltene Wrapper zählen nicht zu
 diesem Limit. Harte Timeouts benötigen eine äußere Prozessgrenze. Registrierte
 Provider belegen keine GPU-Ausführung. Aufrufer dürfen Eingaben während run()
 nicht verändern; die Laufzeit erhält eine private Kopie ohne Typkonvertierung.
 """
+from contextlib import contextmanager
 from collections import OrderedDict
 from collections.abc import Mapping
 import hashlib
@@ -150,7 +151,7 @@ class OnnxModel:
         self._ort = ort
         self._device_id = device_id
         self._available = list(ort.get_available_providers())
-        self._requested = ['DmlExecutionProvider', 'CPUExecutionProvider'] if prefer_directml else ['CPUExecutionProvider']
+        self._requested = ['DmlExecutionProvider', 'CPUExecutionProvider'] if prefer_directml or selection_reason else ['CPUExecutionProvider']
         self._fallback_reason = selection_reason
         self._terminal_error = None
         dml = prefer_directml and 'DmlExecutionProvider' in self._available
@@ -264,6 +265,23 @@ class OnnxModel:
             return outputs
 
 
+_scope = threading.local()
+
+
+@contextmanager
+def embedding_sessions():
+    """Keep CNN, energy and the three projection sessions for one worker job."""
+    previous = getattr(_scope, "limit", 2)
+    _scope.limit = 5
+    try:
+        yield
+    finally:
+        _scope.limit = previous
+        with _CACHE_LOCK:
+            while len(_CACHE) > previous:
+                _CACHE.popitem(last=False)
+
+
 def clear_model_cache():
     """Entfernt Cache-Referenzen; extern gehaltene Wrapper bleiben verwendbar."""
     global _CACHE_PID
@@ -279,10 +297,13 @@ def get_model(path, *, prefer_directml=True, device_id=None):
         raise ModelInputError('device_id must be a nonnegative integer')
     selection_reason = None
     if device_id is None and prefer_directml:
-        device_id = directml_device.choose_device_id()
+        try:
+            device_id = directml_device.choose_device_id()
+        except OSError:
+            selection_reason = 'DirectML adapter enumeration failed'
         if device_id is None:
             prefer_directml = False
-            selection_reason = 'No suitable discrete DirectML adapter'
+            selection_reason = selection_reason or 'No suitable discrete DirectML adapter'
     if device_id is None:
         device_id = 0
     with _CACHE_LOCK:
@@ -293,7 +314,7 @@ def get_model(path, *, prefer_directml=True, device_id=None):
         except (OSError, ValueError, TypeError) as exc:
             raise ModelUnavailableError(f'Invalid model path: {exc}') from exc
         identity = _identity(resolved)
-        key = (os.getpid(), *identity, bool(prefer_directml), device_id)
+        key = (os.getpid(), *identity, bool(prefer_directml), device_id, selection_reason)
         for stale in list(_CACHE):
             if stale[1] == str(resolved) and stale[1:5] != identity:
                 del _CACHE[stale]
@@ -307,6 +328,6 @@ def get_model(path, *, prefer_directml=True, device_id=None):
         model = OnnxModel(resolved, identity, ort, prefer_directml, device_id,
                           selection_reason)
         _CACHE[key] = model
-        while len(_CACHE) > 2:
+        while len(_CACHE) > getattr(_scope, "limit", 2):
             _CACHE.popitem(last=False)
         return model
