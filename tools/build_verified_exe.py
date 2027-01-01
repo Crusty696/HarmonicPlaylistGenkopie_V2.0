@@ -16,6 +16,18 @@ def _digest(path):
         return hashlib.file_digest(stream, "sha256").digest()
 
 
+def _build_environment(stage):
+    env = dict(os.environ, PYINSTALLER_CONFIG_DIR=str(stage / "pyinstaller"))
+    if sys.platform == "win32":
+        # PyInstaller imports Qt before ONNX in isolated children. Set up the
+        # loader there only, leaving the app, smoke test and parent untouched.
+        support = Path(__file__).resolve().with_name("pyinstaller_support")
+        if not (support / "sitecustomize.py").is_file():
+            raise RuntimeError("PyInstaller-Laufzeitvorbereitung fehlt")
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(support), env.get("PYTHONPATH"))))
+    return env
+
+
 def build_and_publish(root):
     root = root.resolve(strict=True)
     target = root / EXE
@@ -28,7 +40,7 @@ def build_and_publish(root):
             [sys.executable, "-m", "PyInstaller", "--clean", "--noconfirm",
              "--workpath", str(stage / "work"), "--distpath", str(output), "HPG.spec"],
             cwd=root, check=True,
-            env=dict(os.environ, PYINSTALLER_CONFIG_DIR=str(stage / "pyinstaller")),
+            env=_build_environment(stage),
         )
         candidate = output / EXE
         if not candidate.is_file() or candidate.is_symlink() or not candidate.stat().st_size:

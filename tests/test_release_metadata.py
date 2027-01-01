@@ -103,6 +103,37 @@ def test_pyinstaller_excludes_old_qt_vc_runtime_copies():
   assert namespace["_without_qt_vc_runtime"](binaries) == binaries[-2:]
 
 
+def test_isolated_collector_imports_onnx_after_qt(tmp_path):
+  """Reproduce PyInstaller's Qt-first import order in a real isolated child."""
+  import os
+  import subprocess
+  import sys
+  from tools import build_verified_exe as builder
+  if sys.platform != "win32":
+    pytest.skip("Windows loader and DirectML only")
+  previous = os.environ.get("PYTHONPATH")
+  env = builder._build_environment(tmp_path)
+  assert os.environ.get("PYTHONPATH") == previous
+  if previous:
+    assert env["PYTHONPATH"].endswith(os.pathsep + previous)
+  probe = """
+from PyInstaller import isolated
+from PyInstaller.config import CONF
+CONF.setdefault("pathex", [])
+def check():
+    import ctypes, os
+    from PyQt6 import QtCore
+    import onnxruntime
+    dll = ctypes.WinDLL("msvcp140.dll")
+    buf = ctypes.create_unicode_buffer(2048)
+    assert ctypes.windll.kernel32.GetModuleFileNameW(ctypes.c_void_p(dll._handle), buf, len(buf))
+    assert os.path.samefile(buf.value, os.path.join(os.environ["SystemRoot"], "System32", "msvcp140.dll"))
+    return QtCore.QT_VERSION_STR, onnxruntime.__version__
+assert all(isolated.call(check))
+"""
+  subprocess.run([sys.executable, "-c", probe], env=env, cwd=tmp_path, check=True, timeout=90)
+
+
 def test_pyinstaller_bundles_hpg_core_data_json():
   """tolerances.py / candidate_preferences.py lesen Path(__file__).parent / 'data';
   der gefrorene Build muss hpg_core/data/*.json mitbringen."""

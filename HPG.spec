@@ -140,6 +140,13 @@ icon_file = 'icon.ico'
 if not os.path.exists(icon_file):
     icon_file = None
 
+# Numba ships an optional TBB extension even in environments without TBB.
+# Keep the OpenMP and workqueue backends and include TBB only when available.
+from ctypes.util import find_library
+_hpg_excludes = []
+if sys.platform == 'win32' and not find_library('tbb12'):
+    _hpg_excludes.append('numba.np.ufunc.tbbpool')
+
 a = Analysis(
     ['main.py'],
     pathex=[],
@@ -149,7 +156,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=_hpg_excludes,
     # Numba braucht echte Quelldateien fuer die JIT-Cache-Lokatoren von librosa.
     module_collection_mode={'librosa': 'py'},
     win_no_prefer_redirects=False,
