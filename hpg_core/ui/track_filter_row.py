@@ -119,6 +119,13 @@ class TrackFilterRow(_ButtonControl):
         layout.addLayout(offbeat)
         self.set_tracks(())
 
+    def set_compact(self, compact: bool) -> None:
+        """Bei geöffneten Einstellungen Platz für die Bedienelemente lassen."""
+        self.layout().setSpacing(0 if compact else 4)
+        style = "padding: 2px 8px; min-height: 20px;" if compact else ""
+        for field in (self.bpm_from, self.bpm_to, self.bpm_values, self.offbeat_mode):
+            field.setStyleSheet(style)
+
     def _spin(self, name):
         box = QSpinBox()
         box.setRange(0, 300)

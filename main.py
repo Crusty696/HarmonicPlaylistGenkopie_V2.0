@@ -1977,10 +1977,21 @@ class PlaylistPanel(QWidget):
                     layout.setContentsMargins(8, margin, 8, margin)
                     layout.setSpacing(0 if compact else 4)
                     library.layout().setSpacing(0 if compact else 5)
-                    library.track_filter.layout().setSpacing(0 if compact else 4)
+                    library.track_filter.set_compact(compact)
                     settings = library.settings_scroll.layout()
                     settings.setContentsMargins(4, margin // 2, 4, margin // 2)
                     settings.setVerticalSpacing(0 if compact else -1)
+                    # Sonst reserviert der Stapel auch den Platz der inaktiven
+                    # Seiten und Qt staucht stattdessen die Einstellungszeilen.
+                    table_height = 0
+                    if compact:
+                        table_height = max(
+                            self.empty_playlist_label.minimumSizeHint().height(),
+                            self.table.horizontalHeader().sizeHint().height()
+                            + self.table.verticalHeader().defaultSectionSize()
+                            + 2 * self.table.frameWidth(),
+                        )
+                    self._table_stack.setMinimumHeight(table_height)
         return handled
 
     def __init__(self, parent=None):
@@ -2051,7 +2062,7 @@ class PlaylistPanel(QWidget):
         self.empty_playlist_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_playlist_label.setWordWrap(True)
         self.empty_playlist_label.setStyleSheet(
-            f"color: {COLORS['text_secondary']}; padding: 24px;"
+            f"color: {COLORS['text_secondary']}; padding: 2px 24px;"
         )
         self._table_stack.addWidget(self.empty_playlist_label)
         self._table_stack.setCurrentWidget(self.empty_playlist_label)
