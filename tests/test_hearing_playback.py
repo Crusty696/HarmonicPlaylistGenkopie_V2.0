@@ -50,7 +50,37 @@ def test_audio_worker_cancel_before_start_never_spawns(qtbot, monkeypatch):
     assert results == []
 
 
-def test_audio_worker_real_spawn_renders_only_to_memory(tmp_path, qtbot):
+@pytest.fixture(scope="module")
+def render_seed():
+    """Build the real app's private seed once, outside the per-clip deadline."""
+    import multiprocessing
+    import tempfile
+    from hpg_core import jit_cache
+
+    with tempfile.TemporaryDirectory(prefix="hpg-playback-") as root:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("HPG_JIT_ROOT", root)
+            process = multiprocessing.get_context("spawn").Process(
+                target=jit_cache._prepare_seed, args=(root,), daemon=True)
+            process.start()
+            try:
+                process.join(timeout=120)
+                assert process.exitcode == 0
+                assert (Path(root) / "ready").is_dir()
+            finally:
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=5)
+                process.close()
+        yield root
+
+
+@pytest.fixture
+def prepared_playback(render_seed, monkeypatch):
+    monkeypatch.setenv("HPG_JIT_ROOT", render_seed)
+
+
+def test_audio_worker_real_spawn_renders_only_to_memory(tmp_path, qtbot, prepared_playback):
     import hashlib
     from dataclasses import asdict
     from hpg_core.transition_renderer import TransitionClipSpec
@@ -82,7 +112,7 @@ def test_audio_worker_real_spawn_renders_only_to_memory(tmp_path, qtbot):
         assert worker.wait(5000)
 
 
-def test_preflight_child_accepts_only_actual_render_and_classifies_beat_sync(tmp_path):
+def test_preflight_child_accepts_only_actual_render_and_classifies_beat_sync(tmp_path, prepared_playback):
     import hashlib
     from hpg_core.transition_renderer import TransitionClipSpec
     from hpg_core.hearing_playback import preflight_renderability

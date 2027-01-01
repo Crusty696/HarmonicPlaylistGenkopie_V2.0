@@ -47,10 +47,16 @@ def _run_maintenance():
     # Nur den aktuellen CLI-Zweig samt sys.exit(app.exec()) ausführen.
     # Der übrige Bootstrap würde den Cache und native Dienste initialisieren.
     tree = ast.parse(Path(main.__file__).read_text(encoding="utf-8-sig"))
-    startup = next(node for node in tree.body if isinstance(node, ast.If)
-                   and ast.unparse(node.test) == "__name__ == '__main__'")
-    index = next(i for i, node in enumerate(startup.body) if isinstance(node, ast.If)
-                 and "--prepare-library" in ast.unparse(node.test))
+    # A separate __main__ guard initializes the private JIT directory.
+    # Select the unique CLI branch, independent of the order of those guards.
+    (startup, index), = [
+        (guard, i)
+        for guard in tree.body if isinstance(guard, ast.If)
+        and ast.unparse(guard.test) == "__name__ == '__main__'"
+        for i, node in enumerate(guard.body) if isinstance(node, ast.If)
+        and "--prepare-library" in ast.unparse(node.test)
+        and "--verify-library-cache" in ast.unparse(node.test)
+    ]
     cli = ast.Module(body=startup.body[index:], type_ignores=[])
     main.ParallelAnalyzer = Pool
     main.MainWindow.check_dependencies_and_warn = lambda self: None
