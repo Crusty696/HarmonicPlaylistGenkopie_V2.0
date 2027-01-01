@@ -19,8 +19,9 @@ verwendet die Python-Umgebung. Beide Startwege nutzen dieselben Benutzerdaten.
 
 - Arbeitsregeln: [AGENTS.md](AGENTS.md). Originalmusik nur am Quellort lesen;
   Hörbewertungen, Datenbanken und Caches schützen.
-- `build.bat` installiert die Abhängigkeiten aus `requirements.txt`, löscht
-  `build/` und `dist/` und ersetzt die EXE im Projektordner.
+- `build.bat` installiert die Abhängigkeiten aus `requirements.txt` und baut
+  die EXE in einem eigenen temporären Ordner. Erst nach erfolgreichem Starttest
+  ersetzt es die EXE im Projektordner. `build/` und `dist/` bleiben erhalten.
 - Ein Tag `v*.*.*` auf GitHub löst den Release-Workflow aus. Der manuell
   startbare Workflow `auto-merge-all-prs.yml` mergt offene PRs, die seine
   Prüfungen bestehen, und löscht deren Branches.

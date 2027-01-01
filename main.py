@@ -181,6 +181,10 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 
+if __name__ == "__main__":
+    from hpg_core.jit_cache import ensure_private_jit_cache
+    ensure_private_jit_cache()
+
 from hpg_core.transition_renderer import TransitionClipSpec, _source_state
 from hpg_core.ui.playlist_columns import PLAYLIST_COLUMNS, PlaylistColumn
 from hpg_core.ui.track_details import playlist_track_details
@@ -2640,6 +2644,20 @@ class PlaylistPanel(QWidget):
             except RuntimeError:
                 pass
 
+    def _restore_after_move(self):
+        """Nur nach erfolgreicher Rückkehr zur alten Ansicht die neue Reihenfolge melden."""
+        missing_snapshot = self._reorder_table_snapshot is None
+        try:
+            self._restore_reorder_table_snapshot()
+        except Exception as exc:
+            if missing_snapshot and self.sender() is None:
+                raise
+            self._reorder_rollback_failed = True
+            logger.exception("Ursprüngliche Tabelle konnte nicht wiederhergestellt werden")
+            self.reorder_failed.emit(str(exc))
+            return False
+        return True
+
     def _on_rows_moved(self, *args):
         """Drag-and-Drop Reorder Handler."""
         if not self.playlist:
@@ -2667,7 +2685,8 @@ class PlaylistPanel(QWidget):
                 len(requested) != len(expected) or set(requested) != set(expected)
             ):
                 invalid_message = "Umsortierung ist keine exakte Occurrence-Permutation"
-            self._restore_reorder_table_snapshot()
+            if not self._restore_after_move():
+                return
             if invalid_message:
                 self.reorder_failed.emit(invalid_message)
                 return
@@ -2689,7 +2708,8 @@ class PlaylistPanel(QWidget):
                 track = track_by_id.get(row_id)
                 if track:
                     reordered_playlist.append(track)
-        self._restore_reorder_table_snapshot()
+        if not self._restore_after_move():
+            return
         try:
             neue_quality = calculate_playlist_quality(
                 reordered_playlist, self.bpm_tolerance, self.scoring_context
@@ -2845,7 +2865,6 @@ class MixTipsPanel(QWidget):
         # Kandidatentabellen je Karte; Guard gegen Signal-Echo beim Fuellen
         self._kandidaten_tabellen: dict[int, QTableWidget] = {}
         self._candidate_choices_enabled = True
-        self._tabelle_fuellt = False
         self.init_ui()
 
     def init_ui(self):
@@ -3331,37 +3350,33 @@ class MixTipsPanel(QWidget):
             f"QHeaderView::section {{ background-color: {COLORS['bg_input']}; "
             f"color: {COLORS['text_secondary']}; border: 0px; padding: 2px 4px; }}"
         )
-        self._tabelle_fuellt = True
-        try:
-            for zeile, k in enumerate(kandidaten):
-                schema_out = (k.get("out_a", {}).get("schema") or [""])[0]
-                schema_in = (k.get("in_b", {}).get("schema") or [""])[0]
-                werte = (
-                    str(k.get("rang", zeile + 1)),
-                    "",
-                    f"{float(k.get('t_out', 0.0)):.1f} s",
-                    f"{float(k.get('t_in', 0.0)):.1f} s",
-                    f"{int(k.get('blend_bars', 0))} Takte",
-                    f"{schema_out} \u2192 {schema_in}",
-                    f"{float(k.get('score', 0.0)):.2f}",
-                    kandidat_teilwerte_kurz(k.get("teilwerte") or {}),
-                    str(k.get("begruendung", "")),
+        for zeile, k in enumerate(kandidaten):
+            schema_out = (k.get("out_a", {}).get("schema") or [""])[0]
+            schema_in = (k.get("in_b", {}).get("schema") or [""])[0]
+            werte = (
+                str(k.get("rang", zeile + 1)),
+                "",
+                f"{float(k.get('t_out', 0.0)):.1f} s",
+                f"{float(k.get('t_in', 0.0)):.1f} s",
+                f"{int(k.get('blend_bars', 0))} Takte",
+                f"{schema_out} \u2192 {schema_in}",
+                f"{float(k.get('score', 0.0)):.2f}",
+                kandidat_teilwerte_kurz(k.get("teilwerte") or {}),
+                str(k.get("begruendung", "")),
+            )
+            for spalte, text in enumerate(werte):
+                item = QTableWidgetItem(text)
+                item.setData(
+                    Qt.ItemDataRole.UserRole,
+                    k.get("candidate_key", int(k.get("rang", zeile + 1))),
                 )
-                for spalte, text in enumerate(werte):
-                    item = QTableWidgetItem(text)
-                    item.setData(
-                        Qt.ItemDataRole.UserRole,
-                        k.get("candidate_key", int(k.get("rang", zeile + 1))),
-                    )
-                    item.setToolTip(str(k.get("begruendung", "")))
-                    tabelle.setItem(zeile, spalte, item)
-                if int(k.get("rang", zeile + 1)) == aktiv:
-                    active_item = tabelle.item(zeile, 0)
-                    self._active_candidate_keys[card_index] = active_item.data(Qt.ItemDataRole.UserRole)
-                    active_item.setText(f"{active_item.text()} ✓")
-                    tabelle.selectRow(zeile)
-        finally:
-            self._tabelle_fuellt = False
+                item.setToolTip(str(k.get("begruendung", "")))
+                tabelle.setItem(zeile, spalte, item)
+            if int(k.get("rang", zeile + 1)) == aktiv:
+                active_item = tabelle.item(zeile, 0)
+                self._active_candidate_keys[card_index] = active_item.data(Qt.ItemDataRole.UserRole)
+                active_item.setText(f"{active_item.text()} ✓")
+                tabelle.selectRow(zeile)
         tabelle.resizeColumnsToContents()
         tabelle.horizontalHeader().setStretchLastSection(True)
         zeilen_hoehe = tabelle.verticalHeader().defaultSectionSize()
@@ -3741,7 +3756,10 @@ class MixTipsPanel(QWidget):
         worker.finished.connect(
             lambda source=worker: self._on_preview_worker_finished(source)
         )
-        worker.start()
+        error = MainWindow._worker_start_error(worker)
+        if error is not None:
+            self._on_clip_error(index, f"Vorschau konnte nicht starten: {error}", worker)
+            self._on_preview_worker_finished(worker)
 
     def cancel_previews(self) -> None:
         """Bricht den aktiven Render ab und setzt alle wartenden Karten zurueck."""
@@ -7103,6 +7121,9 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         self._set_run_state(RunState.AUDIO)
         self.worker = AnalysisWorker(folder_path=settings["folder"], cache_policy=cache_policy)
         if generate:
+            if settings["verify_audio"]:
+                from hpg_core.jit_cache import start_render_warmup
+                start_render_warmup()
             self.library_panel.track_filter.set_offbeat_results(())
         if settings["offbeat_mode"] != "off":
             self.worker.offbeat_settings = {
@@ -7390,7 +7411,7 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             if recent:
                 history["last_set"] = self._last_generated_ids
             try:
-                previous_songs = load_last_songs(self._last_songs_file())
+                previous_songs = load_last_songs(self._last_songs_file(), include_pcm=True)
             except (OSError, ValueError) as exc:
                 self._finish_run(
                     RunState.ERROR,
@@ -7820,8 +7841,8 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
             lines.append("")
             lines.append(
                 f"• {coverage.without_analysis} Titel stehen in der "
-                f"Sammlung, sind dort aber nicht analysiert. In Rekordbox "
-                f"analysieren, Rekordbox schliessen, Lauf wiederholen."
+                "Sammlung, sind dort aber nicht analysiert. HPG kann diese "
+                "Titel unabhängig von Rekordbox analysieren."
             )
             for name in coverage.examples_without_analysis:
                 lines.append(f"    – {name}")
@@ -8703,18 +8724,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         """
         if replacing is not None and (self._replacement_from_cache or self._published_all_tracks):
             return
-        from hpg_core.playlist_selection import load_last_songs, record_last_songs, song_key
+        from hpg_core.playlist_selection import record_last_songs
         try:
-            path = self._last_songs_file()
-            known, before = (), ()
-            if replacing is not None:
-                known = load_last_songs(path)
-                if not {song_key(track) for track in replacing} <= set(known):
-                    return
-                before = load_last_songs(path, before=True)
-            else:
-                before = load_last_songs(path) if locked_previous is None else locked_previous
-            record_last_songs(path, tracks, keep=known, before=before,
+            record_last_songs(self._last_songs_file(), tracks, replacing=replacing,
+                              before=locked_previous,
                               _lock_held=locked_previous is not None)
         except (OSError, ValueError, TimeoutError) as exc:
             self._playlist_selection_warning += (
@@ -8725,10 +8738,10 @@ class MainWindow(ResultPublicationMixin, QMainWindow):
         """Songs der Liste vor dieser. Leer bei geladenen Sets, dort gibt es keine."""
         if self._replacement_from_cache or self._published_all_tracks:
             return frozenset()
-        from hpg_core.playlist_selection import load_last_songs, song_key
-        path = self._last_songs_file()
-        if {song_key(track) for track in tracks} <= set(load_last_songs(path)):
-            return frozenset(load_last_songs(path, before=True))
+        from hpg_core.playlist_selection import load_song_history, song_key
+        current, before = load_song_history(self._last_songs_file())
+        if {song_key(track) for track in tracks} <= set(current):
+            return frozenset(before)
         return frozenset()
 
     def _transition_history_file(self) -> Path:

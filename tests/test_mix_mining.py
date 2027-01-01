@@ -99,9 +99,12 @@ class TestBaueErgebnis:
         assert set(gewichte.keys()) == {
             "groove_weight", "bass_weight", "timbre_weight", "mood_weight",
         }
-        assert gewichte["groove_weight"] == pytest.approx(
-            gewichte["groove_weight"]
-        )
+        # Alle fuenf Faktoren trennen perfekt und teilen sich 0.30 gleich;
+        # bass_weight buendelt sub_delta und punch_delta.
+        assert gewichte == pytest.approx({
+            "groove_weight": 0.06, "bass_weight": 0.12,
+            "timbre_weight": 0.06, "mood_weight": 0.06,
+        })
         summe = sum(gewichte.values())
         assert summe == pytest.approx(0.30, abs=1e-9)
         assert "toleranzen" in ergebnis

@@ -12,6 +12,7 @@ Aufbau eines gerenderten Clips:
 """
 
 import hashlib
+import io
 import os
 import logging
 import math
@@ -23,6 +24,7 @@ from scipy.signal import butter, correlate, correlation_lags, sosfiltfilt
 import librosa
 
 from .config import METER, SUPPORTED_AUDIO_EXTENSIONS
+from .jit_cache import ensure_private_jit_cache
 from .downbeat import (
     EXACT_BEAT_SYNC_TOLERANCE_SECONDS,
 )
@@ -131,7 +133,27 @@ class TransitionCoverageError(TransitionRejectedError):
 
 
 class TransitionSourceError(RuntimeError):
-    """Eine Quelldatei konnte für den Übergang nicht gelesen werden."""
+    """Eine Quelldatei fehlt, hat sich geändert oder wäre das Schreibziel."""
+
+
+def _protect_sources(spec, output):
+    """Auch relative Namen, Hardlinks und geöffnete Quelldateien erkennen."""
+    if isinstance(output, io.BytesIO):
+        return
+    if isinstance(output, (str, bytes, os.PathLike)):
+        target = os.path.normcase(os.path.realpath(os.fsdecode(output)))
+        for source in (spec.track_a_path, spec.track_b_path):
+            if target == os.path.normcase(os.path.realpath(os.fsdecode(source))):
+                raise TransitionSourceError("Ausgabeziel ist eine Quelldatei des Übergangs.")
+        try:
+            target_stat = os.stat(output)
+        except FileNotFoundError:
+            return
+    else:
+        target_stat = os.fstat(output if isinstance(output, int) else output.fileno())
+    for source in (spec.track_a_path, spec.track_b_path):
+        if os.path.samestat(target_stat, os.stat(source)):
+            raise TransitionSourceError("Ausgabeziel ist eine Quelldatei des Übergangs.")
 
 
 _LOCAL_TONAL_CACHE = {}
@@ -146,6 +168,7 @@ def _measure_local_key(audio, sr):
     boosting raw confidence. Cache only small evidence keyed by exact PCM,
     never a track title, stale cache key or an audio sample array.
     """
+    ensure_private_jit_cache()
     from hashlib import sha256
     from .analysis import get_key_with_confidence, key_confidence_score
     from .models import CAMELOT_MAP, camelot_relation_score
@@ -271,6 +294,8 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str, *, diagno
     Gibt den output_path zurueck.
     """
     validate_transition_clip_spec(spec)
+    _protect_sources(spec, output_path)
+    ensure_private_jit_cache()
     if weighted_harmony_scope not in ("off", "unconfirmed"):
         raise ValueError("Unbekannter Umfang der gewichteten Harmonie-Diagnose")
     if weighted_harmony_scope != "off" and diagnostics is None:
@@ -648,7 +673,8 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str, *, diagno
             if before is not None and current != before:
                 raise TransitionSourceError("Audioquelle waehrend Uebergangsmessung geaendert oder nicht mehr verfuegbar")
 
-    # Als 16-bit PCM WAV exportieren
+    # Das Ziel kann während der Audiomessung ausgetauscht worden sein.
+    _protect_sources(spec, output_path)
     sf.write(output_path, mixed.astype(np.float32), samplerate=sr, subtype='PCM_16')
     if local_proof is not None:
         a_after = _source_state(spec.track_a_path)
@@ -661,7 +687,6 @@ def render_transition_clip(spec: TransitionClipSpec, output_path: str, *, diagno
             source_state_before is not None and source_state_before == a_after
             and source_b_before is not None and source_b_before == b_after
             else "unconfirmed")
-    if local_proof is not None:
         local_proof["technical_audio_gate_passed"] = bool(phase_evidence and (harmony_windows or hard_cut))
         diagnostics["local_proof"] = local_proof
     return output_path
@@ -802,15 +827,17 @@ def _synchronize_and_verify_kicks(
     if preserve_cue and max(abs(value) for value in measured_before) > KICK_SYNC_MAX_ERROR_SECONDS:
         raise BeatSyncError('Geplanter Mix-In verfehlt die Kickphase um mehr als 6 ms')
     correction_frames = 0 if preserve_cue else int(round(float(np.median(measured_before)) * sr))
-    corrected = _shift_segment(segment_b, correction_frames)
-    corrected = _ensure_len(corrected, len(segment_b))
-    after = _kick_lags_across_overlap(ref_segment, corrected, sr, bpm, cf_frames)
-    if len(after) != 3 or any(value is None for value in after):
-        raise BeatSyncError(
-            "Kickphase nach Korrektur nicht in allen Regionen messbar; "
-            f"nach Korrektur: {_fehlende_kickregionen(after)}"
-        )
-    measured_after = [float(value) for value in after if value is not None]
+    corrected = segment_b
+    measured_after = measured_before
+    if correction_frames:
+        corrected = _ensure_len(_shift_segment(segment_b, correction_frames), len(segment_b))
+        after = _kick_lags_across_overlap(ref_segment, corrected, sr, bpm, cf_frames)
+        if len(after) != 3 or any(value is None for value in after):
+            raise BeatSyncError(
+                "Kickphase nach Korrektur nicht in allen Regionen messbar; "
+                f"nach Korrektur: {_fehlende_kickregionen(after)}"
+            )
+        measured_after = [float(value) for value in after]
     if max(abs(value) for value in measured_after) > KICK_SYNC_MAX_ERROR_SECONDS:
         raise BeatSyncError(
             "Kickphasen driften nach Korrektur um mehr als 6 ms auseinander"

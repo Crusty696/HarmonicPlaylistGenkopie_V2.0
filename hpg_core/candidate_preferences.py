@@ -23,17 +23,11 @@ from pathlib import Path
 from .caching import file_lock
 from .file_signature import file_signature as _dateisignatur
 from .genres import CANONICAL_GENRES
+from .json_validation import (
+    json_object_without_duplicates as _json_object_without_duplicates,
+)
 
 logger = logging.getLogger(__name__)
-
-
-def _json_object_without_duplicates(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"Doppelter JSON-Schluessel: {key!r}")
-        result[key] = value
-    return result
 
 GEWICHT_SCHLUESSEL = tuple(
     f"kandidaten_{f}_weight" for f in (

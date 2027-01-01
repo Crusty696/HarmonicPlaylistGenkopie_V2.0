@@ -88,6 +88,20 @@ def test_fresh_worker_proves_source_and_quality(library, degraded, transient):
     assert track._analysis_cache_key == caching.generate_cache_key(path, SUFFIX)
 
 
+def test_first_external_bpm_before_commit_preserves_old_analysis(library, api, monkeypatch):
+    path = library.paths[0]
+    old = _rows()
+    signature = library.reader.get_track_signature(path) + SUFFIX
+    track = _track(path, signature)
+    track.analysis_mode = "librosa_full_or_tail"
+    track._audio_tempo_inputs = {"bpm": None, "genre": "Techno"}
+    result = _finish(track)
+    monkeypatch.setattr(analysis, "read_collection_metadata", lambda _: {"bpm": 142.})
+    with pytest.raises(ValueError, match="Analysedaten"):
+        api._replace(path, result, "", Event())
+    assert _rows() == old
+
+
 def test_changes_are_read_only_and_explain_add_remove_and_cues(library, api):
     a, b, c = library.paths
     before = _rows()

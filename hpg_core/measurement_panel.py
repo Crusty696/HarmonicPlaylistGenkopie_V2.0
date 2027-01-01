@@ -156,8 +156,7 @@ def _anchor_summary(diagnostic, bar_position_status="unknown"):
     }.get(path_match, "Zuordnungsart unbekannt")
     if anchor["method"] in {"model_audio_rotation", "model_audio_phase_offset"}:
         provenance = (
-            "Der aktive Anker wurde nach Bestätigung durch beide Modelle, sechs "
-            "disjunkte Audiofenster und das verifizierte Gesamtgrid korrigiert. "
+            "HPG hat den bestätigten Audioanker übernommen. "
             + (
                 "Die Taktposition blieb unverändert; nur der konstante Zeitversatz "
                 "wurde korrigiert. "
@@ -343,6 +342,11 @@ def _bar_position_summary(diagnostic):
         return "Taktpositionsvergleich: unbekannt (ältere Diagnose)."
     status = comparison["status"]
     rotation = comparison["rotation_beats"]
+    confirmation = comparison["audio_confirmation"]
+    adopted = (
+        anchor.get("method") in {"model_audio_rotation", "model_audio_phase_offset"}
+        and confirmation["status"] == "audio_confirmed"
+    )
     if status == "aligned":
         if comparison.get("reason") == "offset_compensated":
             result = (
@@ -352,6 +356,9 @@ def _bar_position_summary(diagnostic):
             )
         else:
             result = "Modellpositionen stimmen mit Rekordbox überein."
+    elif status == "candidate_rotation" and adopted:
+        unit = "Beat" if rotation == 1 else "Beats"
+        result = f"Taktposition um {rotation} {unit} gegenüber Rekordbox korrigiert."
     elif status == "candidate_rotation":
         result = (
             f"Modellkandidat: {rotation} Beat(s) gegenüber Rekordbox rotiert. "
@@ -361,26 +368,23 @@ def _bar_position_summary(diagnostic):
         if comparison.get("reason") == "offset_compensated":
             result += (
                 " Der Positionsvergleich berücksichtigt den separat gemessenen "
-                "konstanten Zeitversatz; Ankerkorrektur und Audio-Bestätigung "
-                "bleiben aus."
+                "konstanten Zeitversatz."
             )
     elif status == "conflict":
         result = "Modellpositionen widersprechen sich."
     else:
         result = f"Taktpositionsvergleich unbekannt: {_code(comparison['reason'])}."
-    confirmation = comparison["audio_confirmation"]
-    if confirmation["status"] == "audio_confirmed":
-        if comparison.get("reason") == "offset_compensated":
-            audio = (
-                " Die drei separaten Bestätigungsfenster je Modell und das "
-                "Gesamtgrid bestanden; der aktive Anker verwendet die bestätigte "
-                "Audio-Taktposition, die Rekordbox-Rohticks bleiben unverändert."
-            )
-        else:
-            audio = (
-                " Zusätzliche DSP-Prüfung in sechs Modellfenstern und Gesamtgridprüfung "
-                "bestanden; aktive Rekordbox-Entscheidung bleibt unverändert."
-            )
+    if adopted:
+        audio = (
+            " Bestätigt durch drei getrennte Audiofenster je Modell und das Gesamtgrid. "
+            "Der aktive Anker verwendet die bestätigte Audio-Taktposition. "
+            "Die Rekordbox-Rohticks bleiben unverändert."
+        )
+    elif confirmation["status"] == "audio_confirmed":
+        audio = (
+            " Zusätzliche DSP-Prüfung in sechs Modellfenstern und Gesamtgridprüfung "
+            "bestanden. Keine Korrektur im aktiven Anker übernommen."
+        )
     elif confirmation["status"] in {"rejected", "error"}:
         audio = (
             f" Zusätzliche DSP-Prüfung nicht bestätigt: {_code(confirmation['reason'])}; "

@@ -5,6 +5,7 @@ Unit-Tests fuer hpg_core/transition_renderer.py.
 Verwenden synthetische Numpy-Arrays — kein echtes Audiomaterial noetig.
 """
 
+import io
 import os
 import sys
 import types
@@ -24,6 +25,7 @@ from hpg_core.transition_renderer import (
     KICK_SYNC_MAX_ERROR_SECONDS,
     SUPPORTED_TRANSITION_TYPES,
     TransitionClipSpec,
+    TransitionSourceError,
     _align_beat_phase,
     _apply_compressor,
     _apply_eq_crossfade,
@@ -77,6 +79,25 @@ def _make_stereo_signal(frames: int, sr: int = 44100,
     t = np.linspace(0, frames / sr, frames, endpoint=False, dtype=np.float32)
     wave = (np.sin(2 * np.pi * freq * t) * 0.5).astype(np.float32)
     return np.stack([wave, wave], axis=1)
+
+
+def _render_and_check_peak(spec, output, monkeypatch):
+    """PCM_16 begrenzt beim Schreiben. Deshalb zuerst die echten Floats prüfen."""
+    original_write = sf.write
+    peaks = []
+
+    def checked_write(path, data, **kwargs):
+        assert np.isfinite(data).all()
+        peak = float(np.max(np.abs(data)))
+        assert 0.0 < peak <= 1.0, f"Peak vor PCM-16: {peak}"
+        peaks.append(peak)
+        return original_write(path, data, **kwargs)
+
+    monkeypatch.setattr(sf, "write", checked_write)
+    render_transition_clip(spec, output)
+    [peak] = peaks
+    data, _ = sf.read(output, dtype="float32")
+    assert float(np.max(np.abs(data))) == pytest.approx(peak, abs=1 / 32768)
 
 
 def test_final_loudness_matches_solo_decks_and_recovers_blend_dip():
@@ -343,6 +364,24 @@ class TestStrictKickSynchronitaet:
         )
         assert len(corrected) == len(delayed)
 
+    @pytest.mark.parametrize("preserve", [True, False])
+    def test_unverschobene_kicks_einmal_messen_und_lueckenlos_pruefen(self, monkeypatch, preserve):
+        initial = Mock(return_value=(0., 0., 0.))
+        local = Mock(return_value=(0., 1.))
+        monkeypatch.setattr("hpg_core.transition_renderer._kick_lags_across_overlap", initial)
+        monkeypatch.setattr("hpg_core.transition_renderer._relative_kick_lag", local)
+        signal = _make_stereo_signal(12000, sr=1000)
+        evidence = {}
+        actual = _synchronize_and_verify_kicks(
+            signal, signal, 1000, 120., len(signal),
+            preserve_cue=preserve, phase_evidence=evidence,
+        )
+        initial.assert_called_once()
+        np.testing.assert_array_equal(actual, signal)
+        assert evidence["correction_frames"] == 0
+        assert local.call_count == len(evidence["windows"]) >= 3
+        assert evidence["windows"][-1]["start_frame"] + evidence["window_frames"] == len(signal)
+
     def test_drift_nach_korrektur_wird_abgelehnt(self, monkeypatch):
         measurements = iter([
             [0.020, 0.020, 0.020],
@@ -403,7 +442,7 @@ class TestStrictKickSynchronitaet:
         calls = []
         def measure(*_args):
             calls.append(True)
-            return [0.0, 0.0, 0.0] if len(calls) == 1 else [0.0, None, 0.0]
+            return [0.02, 0.02, 0.02] if len(calls) == 1 else [0.0, None, 0.0]
         monkeypatch.setattr("hpg_core.transition_renderer._kick_lags_across_overlap", measure)
 
         with pytest.raises(BeatSyncError, match="nach Korrektur: Mitte"):
@@ -1102,6 +1141,63 @@ class TestLoadSegment:
 # Tests: render_transition_clip (Integration)
 # ---------------------------------------------------------------------------
 
+@pytest.fixture
+def protected_sources(tmp_path, monkeypatch):
+    a, b = tmp_path / "a.wav", tmp_path / "b.wav"
+    a.write_bytes(b"Deck A")
+    b.write_bytes(b"Deck B")
+    monkeypatch.setattr(
+        "hpg_core.transition_renderer._load_segment",
+        lambda path, start, duration, sr: _make_stereo_signal(round(duration * sr), sr),
+    )
+    spec = TransitionClipSpec(str(a), str(b), 1., 0., 2., target_sr=44100,
+                              pre_roll_sec=0., post_roll_sec=0., normalize_rms=False)
+    yield spec
+    assert a.read_bytes() == b"Deck A"
+    assert b.read_bytes() == b"Deck B"
+
+
+@pytest.mark.parametrize("kind", ["a", "b", "relative", "hardlink", "late"])
+def test_output_alias_never_reaches_writer(protected_sources, tmp_path, monkeypatch, kind):
+    spec = protected_sources
+    output = tmp_path / "clip.wav"
+    if kind in ("a", "b"):
+        output = tmp_path / f"{kind}.wav"
+    elif kind == "relative":
+        monkeypatch.chdir(tmp_path)
+        output = "./a.wav"
+    elif kind == "hardlink":
+        os.link(spec.track_b_path, output)
+    else:
+        def change_target(audio):
+            os.link(spec.track_a_path, output)
+            return audio
+        monkeypatch.setattr("hpg_core.transition_renderer._apply_soft_limiter", change_target)
+
+    writer = Mock()
+    monkeypatch.setattr(sf, "write", writer)
+    with pytest.raises(TransitionSourceError, match="Quelldatei"):
+        render_transition_clip(spec, output, keep_cue=True)
+    writer.assert_not_called()
+
+
+def test_separate_wav_and_memory_output_match(protected_sources, tmp_path):
+    output = tmp_path / "clip.wav"
+    output.write_bytes(b"older clip")
+    assert render_transition_clip(protected_sources, output, keep_cue=True) == output
+    buffer = io.BytesIO()
+    buffer.name = "preview.wav"
+    assert render_transition_clip(protected_sources, buffer, keep_cue=True) is buffer
+    assert buffer.getvalue() == output.read_bytes()
+    assert sf.info(output).frames == 88200
+
+
+def test_open_source_handle_is_rejected(protected_sources):
+    with open(protected_sources.track_a_path, "r+b") as handle:
+        with pytest.raises(TransitionSourceError, match="Quelldatei"):
+            render_transition_clip(protected_sources, handle)
+
+
 class TestRenderTransitionClip:
     @pytest.mark.parametrize(
         ("bpm_a", "bpm_b"), ((140.0, 70.0), (70.0, 140.0))
@@ -1223,8 +1319,8 @@ class TestRenderTransitionClip:
         assert info.channels == 2
         assert info.samplerate == 44100
 
-    def test_soft_limiter_verhindert_clipping(self, tmp_path):
-        """Peak-Amplitude im Output soll <= 0.95 sein."""
+    def test_soft_limiter_verhindert_clipping(self, tmp_path, monkeypatch):
+        """Der Limiter muss auch bei einer tatsächlich übersteuerten Blende wirken."""
         path_a = str(tmp_path / "loud_a.wav")
         path_b = str(tmp_path / "loud_b.wav")
         out_path = str(tmp_path / "limited.wav")
@@ -1247,13 +1343,12 @@ class TestRenderTransitionClip:
             transition_type = "bass_swap",  # Bass-Dopplung kann > 1.0 ergeben
             pre_roll_sec    = 5.0,
             post_roll_sec   = 5.0,
+            normalize_rms   = False,
         )
-        render_transition_clip(spec, out_path)
-
-        # Output laden und Peak pruefen
-        data, _ = sf.read(out_path, dtype='float32')
-        peak = np.max(np.abs(data))
-        assert peak <= 1.0, f"Clipping im Output: Peak = {peak:.3f}"
+        limiter = Mock(wraps=_apply_soft_limiter)
+        monkeypatch.setattr("hpg_core.transition_renderer._apply_soft_limiter", limiter)
+        _render_and_check_peak(spec, out_path, monkeypatch)
+        assert np.max(np.abs(limiter.call_args.args[0])) > 1.0
 
     def test_kurzer_track_mit_nullpadding(self, tmp_path):
         """Track kuerzer als pre_roll_sec soll mit Stille aufgefuellt werden."""
@@ -1752,7 +1847,7 @@ class TestRenderTransitionClipMitNormalisierung:
         info = sf.info(out_path)
         assert info.channels == 2
 
-    def test_peak_nach_normalisierung_kein_clipping(self, tmp_path):
+    def test_peak_nach_normalisierung_kein_clipping(self, tmp_path, monkeypatch):
         """Vollstaendige Pipeline mit Normalisierung soll Peak <= 1.0 liefern."""
         # Zwei gleich laute Tracks — kein extremer Lautheitssprung erwartet
         path_a = str(tmp_path / "a.wav")
@@ -1771,11 +1866,7 @@ class TestRenderTransitionClipMitNormalisierung:
             transition_type="bass_swap",
             normalize_rms=True,
         )
-        render_transition_clip(spec, out_path)
-
-        data, _ = sf.read(out_path, dtype='float32')
-        peak = float(np.max(np.abs(data)))
-        assert peak <= 1.0, f"Clipping nach Normalisierung: Peak = {peak:.3f}"
+        _render_and_check_peak(spec, out_path, monkeypatch)
 
     def test_level_mix_loudness_konstante_lautstaerke(self):
         """Befund 1 & Anforderung David: Der Leveler haelt das Signal konstant auf target_db

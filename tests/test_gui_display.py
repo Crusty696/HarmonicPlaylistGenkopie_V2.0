@@ -1,121 +1,82 @@
 """
-Tests fuer GUI-Anzeigeformate (kein Qt noetig).
-Prueft Format-Strings fuer Mix-Points, BPM, Duration.
+Tests fuer GUI-Anzeigeformate.
+Prueft die Produktionsformatierer und die Zellen der Playlist-Tabelle.
 """
+import pytest
+
+import main
+from hpg_core.ui.playlist_columns import PlaylistColumn
+from hpg_core.ui.transition_display import (
+  format_mix_point_display,
+  format_seconds_centiseconds,
+)
+from tests.fixtures.track_factories import make_track
 
 
-def format_time(seconds: float) -> str:
-  """Formatiert Sekunden als mm:ss (wie in main.py Zeile 658-659)."""
-  if seconds is None or seconds < 0:
-    return "0:00"
-  mins = int(seconds) // 60
-  secs = int(seconds) % 60
-  return f"{mins}:{secs:02d}"
-
-
-def format_mix_point(seconds: float, bars: int) -> str:
-  """Formatiert Mix-Point als 'mm:ss (N bars)'."""
-  time_str = format_time(seconds)
-  return f"{time_str} ({bars} bars)"
-
-
-def format_bpm(bpm: float) -> str:
-  """Formatiert BPM mit 1 Dezimalstelle."""
-  return f"{bpm:.1f}"
-
-
-def format_duration(seconds: float) -> str:
-  """Formatiert Dauer als m:ss."""
-  return format_time(seconds)
+def _spaltentexte(qtbot, tracks, spalte):
+  """Fuellt die echte Playlist-Tabelle und liest eine Spalte aus."""
+  panel = main.PlaylistPanel()
+  qtbot.addWidget(panel)
+  panel.set_playlist_data(tracks, {}, transition_recommendations=[])
+  return [panel.table.item(zeile, spalte).text() for zeile in range(len(tracks))]
 
 
 class TestTimeFormatting:
-  """Zeitformat mm:ss."""
+  """Zeitformat MM:SS.ss."""
 
-  def test_zero_seconds(self):
-    assert format_time(0) == "0:00"
+  @pytest.mark.parametrize("seconds,expected", [
+    (0, "00:00.00"),
+    (30, "00:30.00"),
+    (60, "01:00.00"),
+    (93, "01:33.00"),
+    (270, "04:30.00"),
+    (367.25, "06:07.25"),
+    (3600, "60:00.00"),
+    (-5, "-00:05.00"),
+  ])
+  def test_seconds(self, seconds, expected):
+    assert format_seconds_centiseconds(seconds) == expected
 
-  def test_30_seconds(self):
-    assert format_time(30) == "0:30"
-
-  def test_60_seconds(self):
-    assert format_time(60) == "1:00"
-
-  def test_93_seconds(self):
-    """1:33 = 93 Sekunden."""
-    assert format_time(93) == "1:33"
-
-  def test_270_seconds(self):
-    """4:30 = 270 Sekunden."""
-    assert format_time(270) == "4:30"
-
-  def test_367_seconds(self):
-    """6:07 = 367 Sekunden."""
-    assert format_time(367) == "6:07"
-
-  def test_negative_seconds(self):
-    """Negative Sekunden = 0:00."""
-    assert format_time(-5) == "0:00"
-
-  def test_none_seconds(self):
-    """None = 0:00."""
-    assert format_time(None) == "0:00"
-
-  def test_large_value(self):
-    """3600 Sekunden = 60:00."""
-    assert format_time(3600) == "60:00"
+  @pytest.mark.parametrize("seconds", [float("nan"), float("inf"), float("-inf")])
+  def test_non_finite_seconds_are_rejected(self, seconds):
+    with pytest.raises(ValueError, match="endlich"):
+      format_seconds_centiseconds(seconds)
 
 
 class TestMixPointFormatting:
   """Mix-Point Anzeigeformat."""
 
-  def test_mix_in_format(self):
-    """Mix-In Format: '1:33 (50 bars)'."""
-    result = format_mix_point(93.0, 50)
-    assert result == "1:33 (50 bars)"
+  @pytest.mark.parametrize("seconds,bars,expected", [
+    (93.0, 50, "01:33.00 (50 bars)"),
+    (270.0, 144, "04:30.00 (144 bars)"),
+    (0.0, 0, "00:00.00 (0 bars)"),
+    (-1.0, 0, "--:-- (- bars)"),
+  ])
+  def test_mix_point(self, seconds, bars, expected):
+    assert format_mix_point_display(seconds, bars) == expected
 
-  def test_mix_out_format(self):
-    """Mix-Out Format: '4:30 (144 bars)'."""
-    result = format_mix_point(270.0, 144)
-    assert result == "4:30 (144 bars)"
-
-  def test_zero_bars(self):
-    """0 Bars."""
-    result = format_mix_point(0.0, 0)
-    assert result == "0:00 (0 bars)"
-
-
-class TestBPMFormatting:
-  """BPM-Anzeige."""
-
-  def test_128_bpm(self):
-    assert format_bpm(128.0) == "128.0"
-
-  def test_128_5_bpm(self):
-    assert format_bpm(128.5) == "128.5"
-
-  def test_174_bpm(self):
-    assert format_bpm(174.0) == "174.0"
-
-  def test_rounding(self):
-    """128.45 -> 128.4 (1 Dezimalstelle)."""
-    assert format_bpm(128.45) in ("128.4", "128.5")  # Python rounding
-
-  def test_zero_bpm(self):
-    assert format_bpm(0.0) == "0.0"
+  def test_table_items_derive_bars_from_time_and_bpm(self, qtbot):
+    """Taktzahl folgt Zeit und BPM, nicht den gespeicherten Taktwerten."""
+    track = make_track(
+      bpm=128.0, mix_in_point=93.0, mix_out_point=270.0,
+      mix_in_bars=1, mix_out_bars=2,
+    )
+    mix_in, mix_out = main._mixpunkt_items(0, track, [])
+    assert mix_in.text() == "01:33.00 (50 bars)"
+    assert mix_out.text().startswith("04:30.00 (144 bars)")
 
 
-class TestDurationFormatting:
-  """Track-Dauer Anzeige."""
+class TestPlaylistTableFormatting:
+  """BPM und Dauer in der Playlist-Tabelle."""
 
-  def test_5_minutes(self):
-    """300s = 5:00."""
-    assert format_duration(300) == "5:00"
+  def test_bpm_column_has_one_decimal(self, qtbot):
+    werte = {128.0: "128.0", 128.5: "128.5", 174.0: "174.0",
+             127.96: "128.0", 128.44: "128.4", 0.0: "0.0"}
+    tracks = [make_track(filePath=f"/test/{bpm}.mp3", bpm=bpm) for bpm in werte]
+    assert _spaltentexte(qtbot, tracks, PlaylistColumn.BPM) == list(werte.values())
 
-  def test_6_min_7_sec(self):
-    """367s = 6:07."""
-    assert format_duration(367) == "6:07"
-
-  def test_3_min_30_sec(self):
-    """210s = 3:30."""
-    assert format_duration(210) == "3:30"
+  def test_duration_column_truncates_to_whole_seconds(self, qtbot):
+    werte = {300.0: "5:00", 367.0: "6:07", 210.0: "3:30",
+             59.9: "0:59", 3600.0: "60:00"}
+    tracks = [make_track(filePath=f"/test/{dauer}.mp3", duration=dauer) for dauer in werte]
+    assert _spaltentexte(qtbot, tracks, PlaylistColumn.DURATION) == list(werte.values())

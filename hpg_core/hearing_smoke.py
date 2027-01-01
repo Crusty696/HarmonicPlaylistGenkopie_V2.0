@@ -51,11 +51,16 @@ def _probe_parallel_initializer():
 def _probe_analysis_runtime():
     """Laedt die Modell-Laufzeiten wie die echte Analyse, in einem eigenen Prozess."""
     from .ai_models import beat_predictor, cue_service
+    from .jit_cache import check_render_pitch
     missing = sorted(name for name, version in cue_service._runtime_versions().items() if version is None)
     if missing:
         raise RuntimeError("Paketversionen fehlen: " + ", ".join(missing))
+    # The RAM smoke uses a non-strict transition and never reaches pitch
+    # interpolation. Exercise that native code here, inside a spawned child.
+    local_key = check_render_pitch()
     return {"tensorflow": beat_predictor._tensorflow().__version__,
             "onnxruntime": importlib.import_module("onnxruntime").__version__,
+            "local_key": local_key,
             "analysis_fingerprint": cue_service.core_fingerprint()}
 
 

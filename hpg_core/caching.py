@@ -529,6 +529,21 @@ def _invalidate_stale_features(d: dict) -> None:
             feature_fingerprint or '0'*64, 'unavailable', 'stale_feature_producer')
 
 
+def _discard_legacy_section_averages(data):
+    """Der alte Schnellweg kopierte bei höchstens 1 s die fünf Trackwerte."""
+    if data.get("analysis_mode") != "rekordbox_fast_tail":
+        return
+    fields = ("avg_bass", "avg_mids", "avg_highs", "percussive_ratio", "spectral_flatness")
+    for section in data.get("sections", ()):
+        if (section["label"] == "unanalysed" or section.get("analysis_status") == "unanalysed"
+                or section["end_time"] - section["start_time"] > 1.0
+                or "sub_energy" in section or "bass_punch" in section):
+            continue
+        if all(k in section and k in data and section[k] == data[k] for k in fields):
+            for key in fields:
+                del section[key]
+
+
 def dict_to_track(d: dict, *, check_feature_producer: bool = True) -> Track:
     """Restore a validated track, checking cache freshness by default."""
     rb_display = d.get("_rb_display") if isinstance(d, dict) else None
@@ -537,6 +552,7 @@ def dict_to_track(d: dict, *, check_feature_producer: bool = True) -> Track:
     d = validate_track_dict(_snapshot_value(d))
     if check_feature_producer:
         _invalidate_stale_features(d)
+        _discard_legacy_section_averages(d)
     filePath = d['filePath']
     fileName = d['fileName']
     track = Track(filePath=filePath, fileName=fileName)
@@ -690,17 +706,25 @@ def audio_content_identity(file_path: str) -> str | None:
         return None
 
 
-def saved_measurements_match(signature, metadata):
+def saved_measurements_match(signature, metadata, *, audio_tempo=False):
     """Die gespeicherte Tempoquelle bestimmt, ob externe BPM und Tonart zählen."""
     from .mix_analyser_metadata import metadata_signature
 
     source = signature.partition("|neural:")[0].partition("|mixnames:")[0]
     digest = source.partition("|")[0]
-    # Ein verworfenes RB-Raster ändert den Modus, aber nicht die damals
-    # benutzte Tempoquelle. Nur eine gespeicherte mixdb-Bindung zählt.
-    if digest and "|mixdb:" not in source:
+    # Auch ohne RB-Tempo kann eine RB-Signatur vorliegen. Dann ist bereits
+    # die erste externe Messung relevant. Der Modus allein ist kein Beleg:
+    # ein verworfenes RB-Raster kann ihn trotz genutztem RB-Tempo ändern.
+    if digest and not audio_tempo and "|mixdb:" not in source:
         return True
     return source == digest + metadata_signature(metadata)
+
+
+def saved_track_measurements_match(track, metadata):
+    return saved_measurements_match(
+        track.rekordbox_signature, metadata,
+        audio_tempo=isinstance(getattr(track, "_audio_tempo_inputs", None), dict),
+    )
 
 
 def update_display_names(track, record, metadata, values=None):
@@ -749,12 +773,14 @@ def cached_folder_tracks(folder: str, *, folder_only: bool = False) -> list | No
                 " json_extract(data, '$.beatgrid_max_phase_error_ms'),"
                 " json_extract(data, '$.first_phrase'), json_extract(data, '$.phrase_confidence'),"
                 " json_extract(data, '$.bar_position_status'),"
-                " json_array_length(json_extract(data, '$.phrases')),"
+                " json_array_length(data, '$.phrases'),"
                 " json_extract(data, '$.phrase_grid[0]'),"
                 " json_extract(data, '$.measurement_diagnostics.anchor'),"
                 " json_extract(data, '$.measurement_diagnostics.bar_position'),"
-                " json_extract(data, '$.native_beat_analysis'), json_extract(data, '$.artist'), filepath"
-                " FROM cache WHERE CASE WHEN version = ? THEN json_valid(data) ELSE 0 END"
+                " json_extract(data, '$.native_beat_analysis'), json_extract(data, '$.artist'), filepath,"
+                " json_type(data, '$._audio_tempo_inputs')"
+                " FROM cache WHERE CASE WHEN version = ? AND json_valid(data)"
+                " THEN coalesce(json_type(data, '$.phrases'), 'array') = 'array' ELSE 0 END"
                 " ORDER BY rowid",
                 (CACHE_VERSION,),
             ).fetchall()
@@ -790,6 +816,7 @@ def cached_folder_tracks(folder: str, *, folder_only: bool = False) -> list | No
         first_downbeat, downbeat_conf, bg_windows, bg_max_err,
         first_phrase, phrase_conf, bar_pos_status,
         phrases_len, first_phrase_grid, anchor_raw, bar_pos_raw, native_beat_raw, artist, stored_path,
+        tempo_inputs_type,
     ) in rows:
         if not (isinstance(path, str) and isinstance(detected, str) and isinstance(tag, str)
                 and isinstance(bpm, (int, float)) and math.isfinite(bpm) and bpm >= 0):
@@ -822,7 +849,7 @@ def cached_folder_tracks(folder: str, *, folder_only: bool = False) -> list | No
                 from .mix_analyser_metadata import read_collection_metadata
                 metadata_seen[identity] = read_collection_metadata(path)
             external = metadata_seen[identity]
-            if not saved_measurements_match(signature or "", external):
+            if not saved_measurements_match(signature or "", external, audio_tempo=tempo_inputs_type == "object"):
                 continue
             diag = {}
             if isinstance(anchor_raw, str):
@@ -1292,7 +1319,7 @@ def _archive_previous_analysis(conn, key, path):
                 old = dict_to_track(json.loads(payload))
                 if (old.filePath == stored_path and previous.endswith("-source-" + old.rekordbox_signature)
                         and not needs_refiner_repair(old.native_beat_analysis)
-                        and saved_measurements_match(old.rekordbox_signature, metadata)):
+                        and saved_track_measurements_match(old, metadata)):
                     ai = old.ai_metadata
             except (ValueError, TypeError, KeyError, OverflowError):
                 pass  # Ungültige Altzeilen nur archivieren.

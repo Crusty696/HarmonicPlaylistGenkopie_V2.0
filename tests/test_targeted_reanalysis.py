@@ -76,6 +76,30 @@ def test_changed_bpm_tag_must_not_be_proved_by_old_result(titel, monkeypatch, lo
     assert analysis.analyze_track(path, cache_policy="only") is None
 
 
+@pytest.mark.parametrize("titel", [None, 128.], indirect=True)
+def test_first_external_tempo_only_invalidates_audio_tempo(titel, monkeypatch):
+    from hpg_core import mix_analyser_metadata
+
+    path = str(titel.path)
+    monkeypatch.delenv("HPG_DISABLE_REKORDBOX", raising=False)
+    monkeypatch.setattr(analysis, "read_collection_metadata", lambda _: {"bpm": 141.})
+    monkeypatch.setattr(mix_analyser_metadata, "read_collection_metadata", analysis.read_collection_metadata)
+    fresh = Mock(return_value=None)
+    monkeypatch.setattr(analysis, "_analyze_audio_path", fresh)
+    only = analysis.analyze_track(path, cache_policy="only")
+    fresh.assert_not_called()
+    preview = caching.cached_folder_tracks(str(titel.path.parent))
+    reused = analysis.analyze_track(path)
+    if titel.record.bpm:
+        assert only.bpm == reused.bpm == 127.5
+        assert [t.bpm for t in preview] == [127.5]
+        fresh.assert_not_called()
+    else:
+        assert only is None and reused is None
+        assert preview == []
+        fresh.assert_called_once()
+
+
 @pytest.mark.parametrize("titel", [None], indirect=True)
 @pytest.mark.parametrize("new_bpm", [128., 140., None])
 def test_offline_external_tempo_is_still_bound(titel, monkeypatch, new_bpm):

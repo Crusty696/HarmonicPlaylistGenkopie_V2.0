@@ -79,6 +79,24 @@ def test_mp3_reuse_defers_count_and_preserves_limit(tmp_path, monkeypatch, hit, 
     assert fresh.call_count == int(not hit and seconds == 30.)
 
 
+def test_legacy_short_section_track_averages_are_hidden_only_on_cache_read(tmp_path):
+    fields = dict(avg_bass=20., avg_mids=30., avg_highs=50., percussive_ratio=.5, spectral_flatness=.6)
+    track = Track(filePath=str(tmp_path / "song.wav"), fileName="song.wav", duration=10., bpm=120.,
+                  analysis_mode="rekordbox_fast_tail", **fields)
+    track.sections = [
+        dict(TrackSection("intro", 0., .5, 0, 1, 20.).to_dict(), **fields),
+        dict(TrackSection("main", .5, 9.5, 1, 4, 60.).to_dict(), **fields),
+        dict(TrackSection("outro", 9.5, 10., 4, 5, 20.).to_dict(), **fields),
+    ]
+    track.sections[-1]["percussive_ratio"] = .1
+    payload = caching.track_to_dict(track)
+    cached = caching.dict_to_track(payload)
+    assert fields.keys().isdisjoint(cached.sections[0])
+    assert cached.sections[1:] == track.sections[1:]
+    assert cached.avg_bass == 20. and payload["sections"][0]["avg_bass"] == 20.
+    assert caching.dict_to_track(payload, check_feature_producer=False).sections == track.sections
+
+
 def test_digest_reuse_and_same_mtime_change(tmp_path, monkeypatch):
     path = tmp_path / "sample"
     path.write_bytes(b"one")

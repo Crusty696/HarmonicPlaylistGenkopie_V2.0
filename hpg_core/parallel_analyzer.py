@@ -344,7 +344,6 @@ class ParallelAnalyzer:
         total_files = len(file_paths)
         analyzed_tracks = [None] * total_files  # Pre-allocate result list
         finished_count = 0
-        completed_count = 0
 
         worker_count = (
             min(self.max_workers, total_files)
@@ -533,7 +532,6 @@ class ParallelAnalyzer:
                                         batch_results[idx] = track
                                         finished_count += 1
                                         if _is_successful_analysis_result(track):
-                                            completed_count += 1
                                             action = "Aus Analyse-Cache geladen" if getattr(track, "analysis_origin", None) == "cache" else "Neu analysiert"
                                             status_msg = f"{action}: {os.path.basename(file_path)}"
                                         else:
@@ -692,7 +690,6 @@ class ParallelAnalyzer:
                                     if time.monotonic() >= deadline:
                                         raise TimeoutError()
                                 if _is_successful_analysis_result(track):
-                                    completed_count += 1
                                     action = "Aus Analyse-Cache geladen" if getattr(track, "analysis_origin", None) == "cache" else "Neu analysiert"
                                     status_msg = f"{action} (Wiederherstellung): {os.path.basename(file_path)}"
                                 else:

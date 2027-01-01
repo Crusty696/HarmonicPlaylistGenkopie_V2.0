@@ -20,6 +20,20 @@ def make_track(path, signature=""):
                  rekordbox_signature=signature)
 
 
+def test_bad_phrase_value_cannot_hide_other_tracks(tmp_path, monkeypatch):
+    isolate(tmp_path, monkeypatch)
+    good, bad = tmp_path / "good.wav", tmp_path / "bad.wav"
+    for path in (good, bad):
+        path.write_bytes(b"data")
+        assert caching.cache_track(caching.generate_cache_key(str(path)), make_track(path))
+    with sqlite3.connect(caching.CACHE_FILE) as db:
+        db.execute("UPDATE cache SET data=json_set(data, '$.phrases', 'not JSON') "
+                   "WHERE filepath=?", (str(bad),))
+    tracks = caching.cached_folder_tracks(str(tmp_path))
+    assert tracks is not None
+    assert [track.filePath for track in tracks] == [str(good)]
+
+
 def test_restored_mtime_does_not_reuse_old_audio(tmp_path, monkeypatch):
     isolate(tmp_path, monkeypatch)
     audio = tmp_path / "audio.wav"

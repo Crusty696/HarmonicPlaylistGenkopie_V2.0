@@ -31,6 +31,22 @@ def _lookup(path, size):
     return importer, record
 
 
+@pytest.mark.parametrize("db_id,tag", [("---", "..."), ("___", "___"), ("--", "--")])
+def test_punctuation_only_isrc_cannot_override_contradictory_tags(tmp_path, db_id, tag):
+    path = tmp_path / "fixture.wav"
+    _write_fixture(path, "Other Track", artist="Other Artist", isrc=tag)
+    importer, record = _lookup(path, path.stat().st_size)
+    record.isrc = db_id
+    assert importer.get_track_data(str(path)) is None
+    assert importer._identity_verdict(record, {"isrc": tag}) is None
+    assert importer._identity_verdict(
+        record, {"isrc": tag, "artist": record.artist, "title": record.title}
+    ) is True
+    source = dict(file_size=record.file_size, duration=record.duration, isrc=db_id,
+                  artist=record.artist, title=record.title)
+    assert not importer._identity_matches(record, source)
+
+
 @pytest.mark.parametrize("title,isrc,seconds,accepted", [
     ("Sun feat. Anne-Marie (Original Mix)", None, 1, True),
     ("Sun feat. Guest—Club Remix", None, 1, False),

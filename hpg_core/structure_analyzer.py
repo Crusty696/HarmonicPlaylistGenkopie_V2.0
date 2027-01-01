@@ -395,7 +395,7 @@ def _estimate_phrase_unit_diagnostics(
   best_raw_score = scores[best_unit]
   if len(ranked) < 2:
     return None, best_unit, best_raw_score, None
-  second_score = ranked[1][1] if len(ranked) > 1 else -1.0
+  second_score = ranked[1][1]
   margin = best_score - second_score
   if best_raw_score < PHRASE_ESTIMATE_MIN_SCORE:
     return None, best_unit, best_raw_score, margin
@@ -745,13 +745,9 @@ def _calculate_rms_and_phrase_boundaries(
     times = librosa.frames_to_time(np.arange(len(rms)), sr=sr, hop_length=HOP_LENGTH)
 
     mean_rms = np.mean(rms)
-    # Erster Punkt mit >40% RMS-Durchschnitt (Beat-Einstieg)
-    intro_idx = np.where(rms > mean_rms * 0.40)[0]
-    # Letzter Punkt mit >40% RMS-Durchschnitt (Outro-Start)
-    outro_idx = np.where(rms > mean_rms * 0.40)[0]
-
-    rms_intro_end = times[intro_idx[0]] if intro_idx.size > 0 else intro_len_sec
-    rms_outro_start = times[outro_idx[-1]] if outro_idx.size > 0 else (duration - outro_len_sec)
+    active = np.flatnonzero(rms > mean_rms * 0.40)
+    rms_intro_end = times[active[0]] if active.size else intro_len_sec
+    rms_outro_start = times[active[-1]] if active.size else (duration - outro_len_sec)
 
     # Plausibilitaetssicherung
     if rms_intro_end > duration * 0.35:

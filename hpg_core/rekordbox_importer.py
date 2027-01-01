@@ -571,6 +571,12 @@ class RekordboxImporter:
         a, b = normalized(left), normalized(right)
         return bool(a and b) and (a == b or matches_with_extras(right, a) or matches_with_extras(left, b))
 
+    @staticmethod
+    def _normalized_isrc(value):
+        if not isinstance(value, str) or not any(ch.isalnum() for ch in value):
+            return ""
+        return re.sub(r"\W", "", value).casefold()
+
     @classmethod
     def _identity_verdict(cls, data, source) -> Optional[bool]:
         """True belegt dieselbe Aufnahme, False widerspricht, None ist offen."""
@@ -578,8 +584,10 @@ class RekordboxImporter:
                  for field in ("isrc", "title", "artist")}
         isrc = pairs.pop("isrc")
         if all(isrc):
-            left, right = (re.sub(r"\W", "", value).casefold() for value in isrc)
-            return left == right
+            left, right = map(cls._normalized_isrc, isrc)
+            # Two separator-only tags cannot establish identity. Check names instead.
+            if left or right:
+                return left == right
         names = [cls._names_agree(*pair, artist=pairs["artist"][0], is_title=field == "title")
                  for field, pair in pairs.items() if all(pair)]
         if not all(names):
@@ -597,7 +605,7 @@ class RekordboxImporter:
 
     @staticmethod
     def _identity_matches(data, source):
-        if not source:
+        if not source or not RekordboxImporter._normalized_isrc(source.get("isrc")):
             return False
         try:
             db_duration = round(float(data.duration))

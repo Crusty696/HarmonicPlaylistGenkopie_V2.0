@@ -11,6 +11,30 @@ import pytest
 from hpg_core import downbeat
 
 
+def test_audio_confirmation_requires_both_models_at_three_disjoint_starts():
+  from copy import deepcopy
+  from hpg_core.measurement_contract import _validate_bar_audio_confirmation
+
+  valid = dict(
+      status="audio_confirmed", reason="measured", expected_anchor_s=0.75, final_grid_status="verified",
+      windows=[dict(model_id=model, start_s=start, status="confirmed", reason="measured",
+                    anchor_s=start + .75, confidence=.9, phase_error_ms=6.)
+               for model in ("model7", "model8") for start in (34.24, 2.24, 18.24)])
+  _validate_bar_audio_confirmation(valid)
+  for models, starts, phase in [
+      ("777777", (0, 16, 32, 48, 64, 80), 1.),
+      ("777888", (0, 16, 32, 0, 16, 48), 1.),
+      ("777888", (0, 16, 32, 0, 16, 16), 1.),
+      ("777888", (0, 15.999, 32, 0, 15.999, 32), 1.),
+      ("777888", (0, 16, 32, 0, 16, 32), 6.1),
+  ]:
+    invalid = deepcopy(valid)
+    for row, model, start in zip(invalid["windows"], models, starts, strict=True):
+      row.update(model_id="model" + model, start_s=start, anchor_s=start + .75, phase_error_ms=phase)
+    with pytest.raises(ValueError):
+      _validate_bar_audio_confirmation(invalid)
+
+
 def _controlled_estimator(monkeypatch):
   # Kontrollierte DSP-Ausgaben machen den ausgefuehrten Zweig eindeutig.
   tracker = Mock(return_value=(120.0, np.arange(32)))

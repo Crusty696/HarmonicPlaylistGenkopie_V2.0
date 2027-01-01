@@ -275,7 +275,7 @@ class TestFilenameParsingDJFormats:
     artist, title = parse_filename_for_metadata(
       "C:\\Users\\DJ\\Music\\Artist - Track.mp3"
     )
-    assert artist is not None or artist is None  # Kein Crash
+    assert (artist, title) == ("Artist", "Track")
 
   def test_various_extensions(self):
     """Verschiedene Audio-Formate."""

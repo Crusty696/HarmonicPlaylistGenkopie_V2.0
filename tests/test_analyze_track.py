@@ -1429,6 +1429,23 @@ class TestMerkmalsfenster:
       assert getattr(kurzer_kopf, merkmal) == getattr(ganz, merkmal), merkmal
 
   @pytest.mark.parametrize("pfad", ["rekordbox_fast", "librosa_voll"])
+  def test_uncovered_sections_do_not_inherit_track_measurements(
+    self, monkeypatch, wandel_wav, pfad
+  ):
+    from hpg_core import analysis
+
+    monkeypatch.delenv("HPG_DISABLE_REKORDBOX", raising=False)
+    original = analysis._section_audio_slice
+    def unavailable(section, windows, sr, cache):
+      return original(section, [], sr, cache)
+    monkeypatch.setattr(analysis, "_section_audio_slice", unavailable)
+    track = self._lauf(monkeypatch, wandel_wav, pfad, 30)
+    assert track and track.sections
+    assert track.analysis_mode.startswith("rekordbox" if pfad == "rekordbox_fast" else "librosa")
+    fields = {"avg_bass", "avg_mids", "avg_highs", "percussive_ratio", "spectral_flatness"}
+    assert all(fields.isdisjoint(section) for section in track.sections)
+
+  @pytest.mark.parametrize("pfad", ["rekordbox_fast", "librosa_voll"])
   def test_sektionen_jenseits_des_fensters_bleiben_gemessen(
     self, monkeypatch, wandel_wav, pfad
   ):

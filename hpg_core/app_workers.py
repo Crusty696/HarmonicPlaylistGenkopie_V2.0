@@ -1207,7 +1207,7 @@ class TransitionRenderWorker(QThread):
                     self._error_reporter().log_error(
                         "transition_render_crash", str(pool_err), {"clip": i}
                     )
-                    self.clip_error.emit(i, "Format-Absturz (Datei beschaedigt)")
+                    self.clip_error.emit(i, f"Vorschau fehlgeschlagen: {pool_err}")
                 except TimeoutError:
                     # L7-Fix: kein doppelter _terminate_executor — der finally-Block
                     # unten raeumt den Executor ohnehin ab.

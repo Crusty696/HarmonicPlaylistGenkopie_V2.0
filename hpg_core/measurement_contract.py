@@ -1,9 +1,11 @@
 """Expliziter Diagnosevertrag; keine Rekonstruktion fehlender Messursachen."""
 from copy import deepcopy
 from dataclasses import asdict
+from decimal import Decimal
 import math
 
 
+BEATGRID_WINDOW_SECONDS = 16.0
 DOWNBEAT_FIELDS = frozenset({
     "reason", "stage", "beats_detected", "beats_used", "grid_ibi_seconds",
     "bar_confidence", "fold_lock", "phase_seconds", "loud_max", "error_type",
@@ -264,6 +266,20 @@ BAR_POSITION_WINDOW_STATUSES = frozenset({
 })
 
 
+def _complete_model_windows(pairs, *, disjoint=False):
+    """Each of the three start times must have a vote from both models."""
+    starts = {start for _, start in pairs}
+    if len(starts) != 3 or pairs != {
+        (model, start) for model in ('model7', 'model8') for start in starts
+    }:
+        return False
+    if not disjoint:
+        return True
+    # Use the stored decimal times: 2.24 + 16.0 rounds above 18.24 in binary.
+    first, middle, last = sorted(Decimal(str(start)) for start in starts)
+    return min(middle - first, last - middle) >= BEATGRID_WINDOW_SECONDS
+
+
 def _validate_bar_position_comparison(value):
     required = {'status', 'reason', 'rotation_beats', 'windows', 'audio_confirmation'}
     if (type(value) is not dict or set(value) != required
@@ -315,17 +331,9 @@ def _validate_bar_position_comparison(value):
         if row['status'] == 'conflict' and len(row['rotation_candidates']) < 2:
             _error()
     if value['status'] in {'aligned', 'candidate_rotation'}:
-        model_ids = {row['model_id'] for row in rows}
-        starts = {row['start_s'] for row in rows}
-        expected_pairs = {
-            (model_id, start_s)
-            for model_id in ('model7', 'model8')
-            for start_s in starts
-        }
         if (value['reason'] not in {'measured', 'offset_compensated'} or len(rows) != 6
                 or any(row['status'] != 'measured' for row in rows)
-                or model_ids != {'model7', 'model8'} or len(starts) != 3
-                or seen != expected_pairs
+                or not _complete_model_windows(seen)
                 or len(measured_rotations) != 1 or rotation != next(iter(measured_rotations))
                 or (value['status'] == 'aligned') != (rotation == 0)):
             _error()
@@ -386,7 +394,9 @@ def _validate_bar_audio_confirmation(value):
     if value['status'] == 'audio_confirmed':
         from .downbeat import DOWNBEAT_RELIABLE_MIN
         if (value['reason'] != 'measured' or len(value['windows']) != 6
+                or not _complete_model_windows(seen, disjoint=True)
                 or any(row['status'] != 'confirmed'
+                       or row['reason'] != 'measured'
                        or row['confidence'] < DOWNBEAT_RELIABLE_MIN
                        or row['phase_error_ms'] > 6.0 for row in value['windows'])
                 or value['expected_anchor_s'] is None

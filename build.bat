@@ -106,47 +106,17 @@ if errorlevel 1 (
 echo [SUCCESS] PyInstaller ready
 echo.
 
-REM Clean previous builds
-echo [5/6] Cleaning previous builds...
-if exist "build\" rmdir /s /q build
-if exist "dist\" rmdir /s /q dist
-echo [SUCCESS] Cleaned
-echo.
-
-REM Build executable
-echo [6/6] Building executable (this may take 2-5 minutes)...
-echo [INFO] Please wait...
-"!PYTHON_EXE!" -m PyInstaller --clean --noconfirm HPG.spec
+echo [5/6] Preparing private build directory...
+echo [6/6] Building and verifying executable (this may take several minutes)...
+"!PYTHON_EXE!" tools\build_verified_exe.py
 if errorlevel 1 (
-    echo.
-    echo [ERROR] Build failed! Check error messages above.
+    echo [ERROR] Build or runtime check failed.
     exit /b 1
 )
-echo.
-echo [SUCCESS] Build complete!
-echo.
-
-REM Move executable to root
-echo [INFO] Finalizing...
-if exist "dist\HarmonicPlaylistGenerator.exe" (
-    move /y "dist\HarmonicPlaylistGenerator.exe" "HarmonicPlaylistGenerator.exe" >nul
-    if errorlevel 1 (
-        echo [ERROR] Could not publish the new executable; move failed.
-        exit /b 1
-    )
-    if not exist "HarmonicPlaylistGenerator.exe" (
-        echo [ERROR] Executable move reported success but the root executable is missing.
-        exit /b 1
-    )
-    echo [SUCCESS] Executable: HarmonicPlaylistGenerator.exe
-) else (
-    echo [ERROR] Executable not found in dist folder!
+if not exist "HarmonicPlaylistGenerator.exe" (
+    echo [ERROR] Executable missing.
     exit /b 1
 )
-
-REM Clean up build artifacts
-rmdir /s /q build >nul 2>&1
-rmdir /s /q dist >nul 2>&1
 
 echo.
 echo ========================================================
@@ -154,7 +124,7 @@ echo   BUILD SUCCESSFUL!
 echo ========================================================
 echo.
 echo   Executable: HarmonicPlaylistGenerator.exe
-echo   Size: ~300-500 MB (includes all dependencies)
+for %%F in ("HarmonicPlaylistGenerator.exe") do echo   Size: %%~zF bytes
 echo.
 echo   Next steps:
 echo   1. Test: Run HarmonicPlaylistGenerator.exe

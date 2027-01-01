@@ -8,6 +8,7 @@ HINWEIS: Rekordbox6Database existiert NICHT im Modul-Namespace wenn pyrekordbox
 nicht installiert ist → create=True bei allen Patches erforderlich.
 """
 import os
+from types import SimpleNamespace
 import pytest
 from unittest.mock import patch
 import hpg_core.rekordbox_importer as rb_module
@@ -16,6 +17,18 @@ from hpg_core.rekordbox_importer import (
   RekordboxTrackData,
   get_rekordbox_importer,
 )
+
+
+@pytest.fixture(autouse=True)
+def isolated_importer_modules(monkeypatch):
+  """Keep simulated file stats and tags out of pytest and other readers."""
+  local_os = SimpleNamespace(**vars(os))
+  local_os.environ = dict(os.environ)
+  # The fixtures exercise an enabled fake database even during offline runs.
+  local_os.environ.pop("HPG_DISABLE_REKORDBOX", None)
+  monkeypatch.setattr(rb_module, "os", local_os)
+  monkeypatch.setattr(rb_module, "mutagen", SimpleNamespace(**vars(rb_module.mutagen)))
+  monkeypatch.setattr(rb_module, "Rekordbox6Database", FakeDatabase, raising=False)
 
 
 class TestReadStatus:
@@ -1030,7 +1043,6 @@ class TestGetTrackData:
     assert imp.get_track_signature(other_path) == ""
 
   def test_volume_rebind_requires_unique_path_and_all_direct_identity_fields(self, monkeypatch):
-    from types import SimpleNamespace
     content = FakeContent(folder_path=r"D:\Music\Album", filename="track.aiff",
                           length=323, title="Never Die", artist_name="4i20, Mandragora")
     content.FileSize = 57237600
@@ -1042,6 +1054,8 @@ class TestGetTrackData:
     monkeypatch.setattr(rb_module.mutagen, "File", lambda *_a, **_k: SimpleNamespace(
         info=SimpleNamespace(length=324.0), tags=tags))
 
+    assert rb_module.os.stat is not os.stat
+    assert os.stat(__file__, follow_symlinks=True).st_size == os.path.getsize(__file__)
     data = imp.get_track_data(r"F:\Music\Album\track.aiff")
     assert data is not None
     assert data.path_match == "volume_rebind"
@@ -1056,7 +1070,6 @@ class TestGetTrackData:
       ("ArtistName", "wrong"), ("Length", 325),
   ])
   def test_volume_rebind_rejects_missing_or_conflicting_identity(self, monkeypatch, field, value):
-    from types import SimpleNamespace
     content = FakeContent(folder_path=r"D:\Music\Album", filename="track.aiff",
                           length=323, title="Never Die", artist_name="4i20, Mandragora")
     content.FileSize, content.ISRC = 57237600, "GBKQU1572232"
@@ -1069,7 +1082,6 @@ class TestGetTrackData:
     assert imp.get_track_data(r"F:\Music\Album\track.aiff") is None
 
   def test_volume_rebind_accepts_one_second_shorter_source(self, monkeypatch):
-    from types import SimpleNamespace
     content = FakeContent(folder_path=r"D:\Music\Album", filename="track.aiff",
                           length=323, title="Never Die", artist_name="4i20, Mandragora")
     content.FileSize, content.ISRC = 57237600, "GBKQU1572232"
@@ -1081,7 +1093,6 @@ class TestGetTrackData:
     assert imp.get_track_data(r"F:\Music\Album\track.aiff").path_match == "volume_rebind"
 
   def test_volume_rebind_rejects_missing_source_tag(self, monkeypatch):
-    from types import SimpleNamespace
     content = FakeContent(folder_path=r"D:\Music\Album", filename="track.aiff",
                           length=323, title="Never Die", artist_name="4i20, Mandragora")
     content.FileSize, content.ISRC = 57237600, "GBKQU1572232"
@@ -1101,7 +1112,6 @@ class TestGetTrackData:
     assert data.path_match == "exact_path"
 
   def test_volume_rebind_rejects_ambiguous_same_relative_paths(self, monkeypatch):
-    from types import SimpleNamespace
     records = []
     for drive in ("D:", "E:"):
       item = FakeContent(folder_path=drive + r"\Music\Album", filename="track.aiff",
@@ -1458,7 +1468,6 @@ class TestSummarizeCoverage:
 # ─── Tests: get_phrases (PSSI) ───────────────────────────────────────────────
 
 def test_get_phrases_liest_ext_und_dat_ueber_read_anlz_files(monkeypatch):
-  from types import SimpleNamespace
   import numpy as np
 
   imp = RekordboxImporter.__new__(RekordboxImporter)
@@ -1505,7 +1514,6 @@ def test_get_phrases_liest_ext_und_dat_ueber_read_anlz_files(monkeypatch):
 
 
 def test_get_phrases_memo_trennt_effektive_dauern(monkeypatch):
-  from types import SimpleNamespace
   from hpg_core import rekordbox_phrases
 
   imp = RekordboxImporter.__new__(RekordboxImporter)
@@ -1534,7 +1542,6 @@ def test_get_phrases_memo_trennt_effektive_dauern(monkeypatch):
 def test_get_phrases_memo_ist_tief_von_quelle_und_rueckgaben_getrennt(
   monkeypatch
 ):
-  from types import SimpleNamespace
   from hpg_core import rekordbox_phrases
 
   imp = RekordboxImporter.__new__(RekordboxImporter)
@@ -1580,7 +1587,6 @@ def test_get_phrases_memo_ist_tief_von_quelle_und_rueckgaben_getrennt(
 
 
 def test_get_phrases_positiver_override_gewinnt_gegen_rb_dauer(monkeypatch):
-  from types import SimpleNamespace
   from hpg_core import rekordbox_phrases
 
   imp = RekordboxImporter.__new__(RekordboxImporter)
@@ -1608,7 +1614,6 @@ def test_get_phrases_positiver_override_gewinnt_gegen_rb_dauer(monkeypatch):
 def test_get_phrases_ungueltige_dauer_faellt_auf_rb_dauer_zurueck(
   monkeypatch, override
 ):
-  from types import SimpleNamespace
   from hpg_core import rekordbox_phrases
 
   imp = RekordboxImporter.__new__(RekordboxImporter)
@@ -1643,7 +1648,6 @@ def test_get_phrases_ungueltige_dauer_faellt_auf_rb_dauer_zurueck(
 def test_get_phrases_beide_dauern_ungueltig_verwendet_exakt_null(
   monkeypatch, override, rb_duration
 ):
-  from types import SimpleNamespace
   from hpg_core import rekordbox_phrases
 
   imp = RekordboxImporter.__new__(RekordboxImporter)

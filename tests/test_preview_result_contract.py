@@ -83,9 +83,43 @@ def test_current_error_is_counted_once_per_signal(window):
     panel._render_worker = None
 
 
+def test_preview_start_failure_releases_active_run(window, monkeypatch):
+    panel = window.mix_tips_panel
+    panel._preview_transitions[0] = SimpleNamespace()
+    panel._preview_batch_active = True
+    panel._preview_queue.append(0)
+
+    def fail_start(worker):
+        raise RuntimeError("Start verweigert")
+
+    monkeypatch.setattr(main.TransitionRenderWorker, "start", fail_start)
+    panel._start_next_preview()
+    assert panel._render_worker is None
+    assert not panel._render_workers and not panel._preview_queue
+    assert panel._preview_batch_failures == 1
+    assert window.run_state == main.RunState.ERROR
+    assert not window._run_is_active()
+
+
+def test_failed_reorder_restore_is_reported_and_not_published(window, monkeypatch):
+    from unittest.mock import Mock
+    from hpg_core.models import Track
+    panel = window.playlist_panel
+    panel.set_playlist_data([Track(filePath="C:/a.wav", fileName="a.wav", bpm=130.)], {})
+    panel._reorder_table_snapshot = object()
+    errors, successes = [], []
+    panel.reorder_failed.connect(errors.append)
+    panel.playlist_reordered.connect(successes.append)
+    monkeypatch.setattr(panel, "_restore_reorder_table_snapshot",
+                        Mock(side_effect=RuntimeError("Tabelle nicht verfügbar")))
+    panel._on_rows_moved()
+    assert not successes and errors == ["Tabelle nicht verfügbar"]
+    assert "Wiederherstellung der Tabelle fehlgeschlagen" in window.status_bar.status_label.text()
+
+
 @pytest.mark.parametrize("exception_type,category,message", [
     (BeatSyncError, "transition_render_rejected", "Vorschau abgelehnt: Testfehler"),
-    (RuntimeError, "transition_render_crash", "Format-Absturz (Datei beschaedigt)"),
+    (RuntimeError, "transition_render_crash", "Vorschau fehlgeschlagen: Testfehler"),
 ])
 def test_worker_exception_dispatch(qtbot, tmp_path, monkeypatch,
                                    exception_type, category, message):

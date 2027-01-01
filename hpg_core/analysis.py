@@ -25,7 +25,7 @@ from .track_metadata import (
 from .caching import (
     VALID_ANALYSIS_MODES,
     cache_track,
-    saved_measurements_match,
+    saved_track_measurements_match,
     update_display_names,
     generate_cache_key,
     get_cached_track,
@@ -76,7 +76,10 @@ from .downbeat import (
 )
 from .genre_classifier import classify_genre, match_id3_genre
 from .grid_evidence import shift_cues, shift_phrases
-from .measurement_contract import DOWNBEAT_REASONS, GRID_REASONS, measurement_snapshot
+from .measurement_contract import (
+    BEATGRID_WINDOW_SECONDS as _BEATGRID_WINDOW_SECONDS,
+    DOWNBEAT_REASONS, GRID_REASONS, measurement_snapshot,
+)
 from .ai_models import cue_service
 from contextlib import nullcontext
 from .genres import GENRE_PROFILES
@@ -114,7 +117,6 @@ from .tempo_refinement import TEMPO_TRAINING_SECONDS, estimate_fine_tempo
 
 logger = logging.getLogger(__name__)
 
-_BEATGRID_WINDOW_SECONDS = 16.0
 ID3_BPM_FACTOR_CANDIDATES = (
     0.5,
     2.0 / 3.0,
@@ -1687,6 +1689,14 @@ def _section_features(audio, sr, cache, sample_range):
     if len(audio) >= BASS_KENNWERTE_MIN_SEC * sr:
         fields['sub_energy'], fields['bass_punch'] = bass_kennwerte(audio, sr)
     return fields
+
+
+def _measure_sections(sections, structure, audio, sr, cache):
+    """Beide Analysewege ergänzen ausschließlich am Abschnitt gemessene Werte."""
+    windows = getattr(structure, "_section_audio_windows", [(0.0, audio, cache)])
+    for section in sections:
+        segment, local_cache, sample_range = _section_audio_slice(section, windows, sr, cache)
+        section.update(_section_features(segment, sr, local_cache, sample_range))
 
 
 def _kandidaten_berechnen(
@@ -3614,7 +3624,7 @@ def _reuse_saved_analysis(file_path, producer, external_metadata, *, read_only):
                 or needs_refiner_repair(track.native_beat_analysis)):
             continue
         signature = track.rekordbox_signature
-        if not saved_measurements_match(signature, external_metadata):
+        if not saved_track_measurements_match(track, external_metadata):
             continue
         if same_file:
             return track
@@ -3783,7 +3793,7 @@ def analyze_track(file_path: str, *, cache_policy: str = "reuse",
         # oder explizit bestätigte Analyse derselben Datei verdrängen.
         if cached_track is not None and (
                 getattr(cached_track, "_rb_observed", None)
-                or not saved_measurements_match(cached_track.rekordbox_signature, external_metadata)):
+                or not saved_track_measurements_match(cached_track, external_metadata)):
             cached_track = None
     if cache_policy != "fresh" and cached_track is None:
         cached_track = _reuse_saved_analysis(
@@ -4239,35 +4249,7 @@ def _analyze_rekordbox_path(
             feature_cache=cache_fenster, sections=section_dicts,
         )
 
-        # Update each section with detailed frequency and rhythm data
-        updated_sections = []
-        section_audio_windows = getattr(
-            structure, '_section_audio_windows', [(0.0, y, feature_cache)]
-        )
-        for sec_dict in section_dicts:
-            y_seg, section_cache, sample_range = _section_audio_slice(
-                sec_dict, section_audio_windows, sr, feature_cache,
-            )
-
-            if len(y_seg) > sr:
-                sec_dict.update(_section_features(y_seg, sr, section_cache, sample_range))
-            elif sec_dict.get("label") != "unanalysed":
-                # Audit-Fix 2026-07-21: Sektion liegt ausserhalb des geladenen
-                # Audiofensters (Fast-Path 360s / Full 600s) oder ist zu kurz.
-                # Vorher wurden hier harte 0.0-Platzhalter geschrieben, die den
-                # sinnvollen Track-Level-Fallback in dj_brain
-                # (out_sec_data.get('avg_bass', track_a.avg_bass)) UEBERSCHRIEBEN —
-                # genau am kritischen Mix-Out langer Tracks. Jetzt erben diese
-                # Sektionen die Track-weiten Kennwerte statt Bass=0 vorzutaeuschen.
-                sec_dict['avg_bass'] = sec_dict.get('avg_bass', avg_b)
-                sec_dict['avg_mids'] = avg_m
-                sec_dict['avg_highs'] = avg_h
-                sec_dict['percussive_ratio'] = track_pr
-                sec_dict['spectral_flatness'] = track_sf
-
-            updated_sections.append(sec_dict)
-
-        section_dicts = updated_sections
+        _measure_sections(section_dicts, structure, y, sr, feature_cache)
 
     except Exception as e:
         logger.warning(f"Erweiterte Analyse fehlgeschlagen: {e}")
@@ -4867,18 +4849,7 @@ def _analyze_audio_path(
             # dem Merkmalsfenster, nicht aus dem vollen Signal (D8).
             timbre_fp = generate_timbre_fingerprint(y_fenster, sr, cache_fenster)
 
-            updated_sections = []
-            section_audio_windows = getattr(
-                structure, '_section_audio_windows', [(0.0, y, feature_cache)]
-            )
-            for sec_dict in section_dicts:
-                y_seg, section_cache, sample_range = _section_audio_slice(
-                    sec_dict, section_audio_windows, sr, feature_cache,
-                )
-
-                sec_dict.update(_section_features(y_seg, sr, section_cache, sample_range))
-                updated_sections.append(sec_dict)
-            section_dicts = updated_sections
+            _measure_sections(section_dicts, structure, y, sr, feature_cache)
 
             avg_b, avg_m, avg_h = analyze_frequency_bands(y_fenster, sr, cache_fenster)
             track_pr, track_sf = analyze_rhythm_complexity(y_fenster, sr, cache_fenster)

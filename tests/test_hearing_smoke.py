@@ -137,6 +137,8 @@ def test_source_smoke_actual_qt_spawn_ram_dsp_from_unrelated_directory(tmp_path)
     assert run.returncode == 0, (run.stdout, run.stderr, report_details)
     result = json.loads(report_details)
     assert result["ok"] is True, result
+    if sys.platform == "win32":
+        assert result["checks"]["analysis_runtime"]["local_key"] == "11B"
     assert result["checks"]["spawn_ram_render"] == {
         "frames": 16000, "samplerate": 8000, "channels": 2,
         "new_disk_audio": False, "sources_unchanged": True,

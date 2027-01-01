@@ -22,6 +22,63 @@ PCM_A = "ab12" * 16
 PCM_B = "cdef" * 16
 
 
+def test_history_recognizes_pcm_when_previous_folder_is_missing(tmp_path):
+    path = tmp_path / "last.json"
+    old = _song("old/a.wav", "Old", PCM_A)
+    other = _song("new/b.wav", "New", PCM_A)
+    record_last_songs(path, [old])
+    with pytest.raises(SongHistoryError, match="Quote neuer Titel"):
+        with checked_song_history(path, [other], frozenset(), library=[other]):
+            pytest.fail("Kopie trotz identischem Ton als neu anerkannt")
+    assert load_last_songs(path) == (song_key(old),)
+    with checked_song_history(path, [_song("new/d.wav", "Different", PCM_B)],
+                              frozenset(), library=[other]) as previous:
+        assert "pcm:" + PCM_A in previous
+
+
+def test_replacement_cannot_overwrite_another_publication(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from hpg_core import playlist_selection as ps
+    path = tmp_path / "last.json"
+    old, new, concurrent = [_song(x + ".wav", x) for x in "abc"]
+    record_last_songs(path, [old])
+    original = ps.file_lock
+
+    @contextmanager
+    def concurrent_publication(*args, **kwargs):
+        with original(*args, **kwargs):
+            record_last_songs(path, [concurrent], _lock_held=True)
+            yield
+
+    monkeypatch.setattr(ps, "file_lock", concurrent_publication)
+    record_last_songs(path, [new], replacing=[old])
+    assert load_last_songs(path) == (song_key(concurrent),)
+
+
+def test_replacement_retains_pcm_of_removed_track_and_previous_list(tmp_path):
+    from hpg_core.playlist_selection import load_song_history
+    path = tmp_path / "last.json"
+    first = _song("a.wav", "First", PCM_A)
+    second = _song("b.wav", "Second", PCM_B)
+    third = _song("c.wav", "Third")
+    record_last_songs(path, [first])
+    record_last_songs(path, [second], before=None)
+    record_last_songs(path, [third], replacing=[second])
+    current, previous = load_song_history(path)
+    assert set(current) == {song_key(second), song_key(third), "pcm:" + PCM_B}
+    assert set(previous) == {song_key(first), "pcm:" + PCM_A}
+    assert load_last_songs(path, before=True) == (song_key(first),)
+
+
+def test_unreadable_pcm_history_is_not_replaced(tmp_path):
+    path = tmp_path / "last.json"
+    malformed = '{"version":1,"songs":["x"],"songs_pcm":["pcm:invalid"]}'
+    path.write_text(malformed, encoding="utf8")
+    with pytest.raises(ValueError, match="nicht lesbar"):
+        record_last_songs(path, [_song("a.wav")])
+    assert path.read_text(encoding="utf8") == malformed
+
+
 def _song(filename, title="Orbit", pcm=None, **measurements):
     fields = dict(beatgrid_source="audio", beatgrid_status="verified",
                   beatgrid_windows_checked=3, beatgrid_max_phase_error_ms=3.0,

@@ -179,7 +179,7 @@ def test_schema3_zeigt_konstanten_versatz_mit_vorzeichen_und_beweisgrenze(qtbot)
     assert dialog.window_table.horizontalHeaderItem(5).text() == "Signierter Phasenfehler (Audio minus Grid, ms)"
 
 
-def test_schema5_zeigt_rekordbox_taktrotation_als_unbestaetigten_modellkandidaten(qtbot):
+def rotation_diagnosis():
     data = phase_offset_diagnosis()
     data["version"] = 5
     data["anchor"] = anchor_diagnosis()["anchor"]
@@ -205,11 +205,43 @@ def test_schema5_zeigt_rekordbox_taktrotation_als_unbestaetigten_modellkandidate
         },
     }
 
-    dialog = make(qtbot, [track(data)])
+    return data
 
+
+def test_schema5_zeigt_rekordbox_taktrotation_als_unbestaetigten_modellkandidaten(qtbot):
+    dialog = make(qtbot, [track(rotation_diagnosis())])
     assert "Modellkandidat: 1 Beat(s) gegenüber Rekordbox rotiert" in dialog.detail_label.text()
+    assert "Vorsorgliche Sperre" in dialog.detail_label.text()
     assert "Zusätzliche DSP-Prüfung in sechs Modellfenstern und Gesamtgridprüfung bestanden" in dialog.detail_label.text()
     assert "Keine unabhängige musikalische Ground Truth" in dialog.detail_label.text()
+
+
+@pytest.mark.parametrize("offset", [True, False])
+def test_adopted_rotation_shows_active_audio_anchor_without_candidate_lock(qtbot, offset):
+    data = rotation_diagnosis()
+    anchor = data["anchor"]
+    anchor.update(method="model_audio_rotation", anchor_s=.75)
+    anchor["neural"].update(reason="bar_rotation_adopted", candidate_anchor_s=.75)
+    reference = anchor_diagnosis(method="rekordbox")["anchor"]["reference"]
+    reference["path_match"] = "exact_path"
+    anchor["reference"] = reference
+    if offset:
+        reference["measurement"] = phase_offset_diagnosis()
+        anchor["bar_position_comparison"]["reason"] = "offset_compensated"
+    for index, row in enumerate(anchor["bar_position_comparison"]["audio_confirmation"]["windows"]):
+        row["start_s"] = 100. + (index // 2) * 16.
+        row["anchor_s"] += row["start_s"]
+    data["grid"].update(status="verified", reason="verified",
+                        phase_pattern="unknown", phase_center_ms=None,
+                        max_phase_error_ms=1., window_diagnostics=[])
+    dialog = make(qtbot, [track(data)])
+    detail = dialog.detail_label.text()
+    assert "Taktposition um 1 Beat gegenüber Rekordbox korrigiert" in detail
+    assert "drei getrennte Audiofenster je Modell" in detail
+    assert "Vorsorgliche Sperre" not in detail
+    assert "bleiben aus" not in detail
+    assert "aktive Rekordbox-Entscheidung bleibt unverändert" not in detail
+    assert "Rekordbox-PSSI und Rekordbox-Render-Sync bleiben gesperrt" in detail
 
 
 def test_modellfenster_zeigen_ursache_und_zeit_ohne_freie_fehlertexte(qtbot):

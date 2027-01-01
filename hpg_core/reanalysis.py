@@ -176,8 +176,7 @@ def _replace(path, track, status, cancel, previous=None):
     key = getattr(track, "_analysis_cache_key", None)
     if (not key or key != caching.generate_cache_key(path, track.rekordbox_signature)
             or not track.rekordbox_signature.endswith("|neural:" + cue_service.core_fingerprint())
-            or not caching.saved_measurements_match(
-                track.rekordbox_signature, analysis.read_collection_metadata(path))):
+            or not caching.saved_track_measurements_match(track, analysis.read_collection_metadata(path))):
         raise ValueError("Die Datei oder ihre Analysedaten haben sich geändert.")
     after = _summary(track)
     if previous and previous["usable"] and not after["usable"]:

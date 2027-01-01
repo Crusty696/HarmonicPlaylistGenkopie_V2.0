@@ -267,7 +267,7 @@ def test_build_and_ci_use_pinned_pyinstaller_and_hard_release_gates():
   ).read_text(encoding="utf-8")
 
   assert "pyinstaller==6.21.0" in requirements.casefold()
-  assert "-m PyInstaller" in build
+  assert '"!PYTHON_EXE!" tools\\build_verified_exe.py' in build
   assert "sys.version_info >= (3, 12, 1)" in build
   assert "Run release test gate" in release
   assert "Verify tag matches application version" in release
@@ -284,15 +284,64 @@ def test_build_and_ci_use_pinned_pyinstaller_and_hard_release_gates():
   assert "dist/HarmonicPlaylistGenerator.exe" not in installer_ci
 
 
-def test_build_preserves_existing_executable_until_new_build_is_published():
-  build = (ROOT / "build.bat").read_text(encoding="utf-8")
-  build_step = build.index('"!PYTHON_EXE!" -m PyInstaller --clean --noconfirm HPG.spec')
-  publish_step = build.index('move /y "dist\\HarmonicPlaylistGenerator.exe" "HarmonicPlaylistGenerator.exe"')
+@pytest.mark.parametrize("outcome", ["build_error", "missing", "native_error", "invalid_report",
+                                     "changed_candidate", "changed_target", "success"])
+def test_build_preserves_existing_executable_until_new_build_is_published(tmp_path, monkeypatch, outcome):
+  import json
+  import subprocess
+  from types import SimpleNamespace
+  from tools import build_verified_exe as builder
 
+  build = (ROOT / "build.bat").read_text(encoding="utf-8")
+  assert "rmdir /s" not in build.lower()
   assert 'del /q HarmonicPlaylistGenerator.exe' not in build
-  assert build_step < publish_step
-  assert "if errorlevel 1 (" in build[publish_step:]
-  assert 'if not exist "HarmonicPlaylistGenerator.exe" (' in build[publish_step:]
+  assert 'if errorlevel 1 (' in build.split('tools\\build_verified_exe.py', 1)[1]
+  target = tmp_path / builder.EXE
+  target.write_bytes(b"previous")
+  for name in ("dist", "build"):
+    (tmp_path / name).mkdir()
+    (tmp_path / name / builder.EXE).write_bytes(b"unrelated")
+  calls = []
+  def run(args, **options):
+    assert target.read_bytes() == b"previous"
+    calls.append(args)
+    if len(calls) == 1:
+      assert args[1:5] == ["-m", "PyInstaller", "--clean", "--noconfirm"]
+      assert args[-1] == "HPG.spec" and options["check"]
+      if outcome == "build_error":
+        raise subprocess.CalledProcessError(1, args)
+      if outcome != "missing":
+        dist = Path(args[args.index("--distpath") + 1])
+        dist.mkdir()
+        (dist / builder.EXE).write_bytes(b"built")
+      return
+    assert args[1] == "--hpg-native-smoke"
+    candidate = Path(args[0])
+    assert candidate.read_bytes() == b"built"
+    report = Path(args[2])
+    assert report.parent == Path(options["env"]["HPG_SMOKE_ROOT"])
+    if outcome == "changed_candidate":
+      candidate.write_bytes(b"other")
+    if outcome == "changed_target":
+      target.write_bytes(b"concurrent")
+    report.write_text(json.dumps({"format": "hpg_native_smoke", "ok": True, "checks": {
+        "spawn_ram_render": {"frames": 16000}, "offbeat_model": True,
+        "analysis_runtime": {"local_key": "11B" if outcome != "invalid_report" else None},
+    }}), encoding="utf-8")
+    return SimpleNamespace(returncode=int(outcome == "native_error"))
+
+  monkeypatch.setattr(builder.subprocess, "run", run)
+  if outcome == "success":
+    builder.build_and_publish(tmp_path)
+    assert target.read_bytes() == b"built"
+  else:
+    with pytest.raises((RuntimeError, subprocess.CalledProcessError)):
+      builder.build_and_publish(tmp_path)
+    assert target.read_bytes() == (b"concurrent" if outcome == "changed_target" else b"previous")
+  assert len(calls) == (1 if outcome in {"build_error", "missing"} else 2)
+  assert not list(tmp_path.glob(".hpg-build-*"))
+  for name in ("dist", "build"):
+    assert (tmp_path / name / builder.EXE).read_bytes() == b"unrelated"
 
 
 def test_release_and_main_ci_share_one_strong_installer_runtime_gate():
