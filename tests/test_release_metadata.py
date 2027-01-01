@@ -124,6 +124,12 @@ def test_pyinstaller_bundles_the_analysis_runtimes_and_their_versions(monkeypatc
   monkeypatch.setattr(cue_service.metadata, "version", lambda name: asked.append(name) or "1")
   cue_service._runtime_versions()
   assert set(asked) == bundled
+  # Ein neuer indirekter Decoder verändert die Kennung sämtlicher Analysen.
+  pins = _exact_requirement_pins(ROOT / "requirements.txt")
+  assert pins.get("soxr") == "1.1.0"
+  assert pins.get("audioread") == "3.1.0"
+  # tensorflow-cpu zieht unter Windows tensorflow-intel derselben Version nach.
+  assert bundled - {"tensorflow-intel"} <= pins.keys()
   assert {"onnxruntime", "tensorflow"} <= set(ast.literal_eval(values["hidden_imports"]))
   assert "datas += copy_metadata(_hpg_distribution)" in (ROOT / "HPG.spec").read_text(encoding="utf-8")
 
